@@ -43,6 +43,8 @@ KEYCLOAK_VERSION = PINS["keycloak"]["default"]
 NODE = PINS["kubernetes"]["node_images"][KUBERNETES_VERSION]
 KEYCLOAK = PINS["keycloak"]["images"][KEYCLOAK_VERSION]
 KIND_VERSION = PINS["tools"]["kind"]["version"]
+# Protocol mapper implementations the operator reconciles; see keycloak-permissions.md.
+OPERATOR_MAPPER_TYPES = ("oidc-audience-mapper", "oidc-hardcoded-claim-mapper", "oidc-usermodel-attribute-mapper", "oidc-usermodel-realm-role-mapper")
 
 
 def wait(label, check, seconds=120):
@@ -188,6 +190,17 @@ class System:
         for scope in self.api("GET", "/admin/realms/master/client-scopes"):
             if scope["name"] == "kc-admin-api":
                 self.api("PUT", f'/admin/realms/master/clients/{identity["id"]}/default-client-scopes/{scope["id"]}')
+
+    def delegate_client_mappers(self, realm):
+        # Keycloak 26.8.2 and later reserve protocol mapper writes for realm
+        # managers unless the realm delegates exact mapper types. A realm
+        # administrator grants that here; the constrained identity cannot.
+        version = tuple(map(int, self.api("GET", "/admin/serverinfo")["systemInfo"]["version"].split(".")))
+        if version < (26, 8, 2):
+            return
+        attributes = self.api("GET", "/admin/realms/" + realm).get("attributes", {})
+        attributes["allowedProtocolMapperTypesForClientAdministrators"] = ",".join(OPERATOR_MAPPER_TYPES)
+        self.api("PUT", "/admin/realms/" + realm, {"attributes": attributes})
 
     def authorization_cleaned(self, client_id):
         # This fixture has no unowned authorization objects. Complete cleanup
@@ -850,6 +863,8 @@ class System:
         roles = [self.api("GET", f'/admin/realms/master/clients/{proxy["id"]}/roles/{permission}') for permission in permissions]
         self.api("POST", f'/admin/realms/master/users/{user["id"]}/role-mappings/clients/{proxy["id"]}', roles)
         self.api("POST", f'/admin/realms/master/clients/{identity["id"]}/scope-mappings/clients/{proxy["id"]}', roles)
+        if "manage-clients" in permissions and "manage-realm" not in permissions:
+            self.delegate_client_mappers(realm)
         constrained = self.access_token({"client_id": name, "client_secret": credential, "grant_type": "client_credentials"})
         self.api("DELETE", "/admin/realms/" + realm, token=constrained, expected=(403,))
         self.api("PUT", "/admin/realms/" + realm, {"sslRequired": "none"}, token=constrained, expected=(403,))
