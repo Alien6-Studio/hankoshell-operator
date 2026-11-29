@@ -1,8 +1,8 @@
 {
   "result": "pass",
   "scope": "installed operational smoke; not production HA",
-  "revision": "d6ccb42eb9560d7fbd57e928a4549594b1643ded",
-  "image_digest": "sha256:284349411d10e99fd30f651b18981435133051c58a145fe658d1ec166ebc3612",
+  "revision": "49053ac3320488c79fdd7586e8afabb2fb14213b",
+  "image_digest": "sha256:5f1641b88e51d7e194a2ad917c1891e4d9393ed1eaf39584b935dc9050dd6048",
   "kubernetes": "1.37.0",
   "keycloak": "26.8.2",
   "checks": [
@@ -43,6 +43,6 @@
     "projection_create_refused": true
   },
   "harness_sha256": "55b445a125f773f33f66a909cb490a61e2321b307a21c9e562c606e9934e7b02",
-  "system_harness_sha256": "527dfd16f9d0d296c399a36bbc39ea43a2da3cc49c1366bb37d24b40502ed8b8",
+  "system_harness_sha256": "67a846b4ad5819f22a6db4573d1e3b726c2617b8647933a3540c40f4c97362d2",
   "privacy_harness_sha256": "ee97e808453939efc2a48a62807330b879ec5b777c1b4636aa8fadc56e44ef8b"
 }
