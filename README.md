@@ -5,7 +5,7 @@ Declare application identity and access in Kubernetes; keep Keycloak in sync.
 [![CI](https://github.com/Alien6-Studio/hankoshell-operator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Alien6-Studio/hankoshell-operator/actions/workflows/ci.yml)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/hankoshell-operator)](https://artifacthub.io/packages/search?repo=hankoshell-operator)
 [![Version](https://img.shields.io/github/v/release/Alien6-Studio/hankoshell-operator)](https://github.com/Alien6-Studio/hankoshell-operator/releases)
-[![Go](https://img.shields.io/badge/go-1.27.3-00ADD8.svg)](go.mod)
+[![Go](https://img.shields.io/badge/go-1.27.4-00ADD8.svg)](go.mod)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.35%E2%80%931.37-326CE5.svg)](docs/support-window.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -218,7 +218,7 @@ See the [support window](docs/support-window.md),
 
 ## Develop and contribute
 
-Use Go 1.27.3, Python 3.12+, Helm and the pinned tools in [CONTRIBUTING.md](CONTRIBUTING.md).
+Use Go 1.27.4, Python 3.12+, Helm and the pinned tools in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
 python3 -m pip install -r tools/requirements.txt
