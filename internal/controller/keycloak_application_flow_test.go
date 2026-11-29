@@ -29,8 +29,10 @@ func TestRealKeycloakApplicationProtocolsAndFlows(t *testing.T) {
 	// Bootstrap supplies only test users and the dedicated account's existing
 	// target-realm manage-clients grant. No realm-admin, global admin, user
 	// management, impersonation or identity-provider authority enters the operator.
+	// Restricted providers delegate only the operator's mapper types instead.
 	operator, _ := f.serviceClient("application-protocol-operator")
 	f.grantClientRoles("application-protocol-operator", "managed", []string{"manage-clients"})
+	f.allowClientMappers("managed", operatorMapperTypes...)
 	denied, _ := f.serviceClient("application-protocol-no-role")
 	username, password := fixtureProtocolUser(f)
 	kube := newFakeClient(t)

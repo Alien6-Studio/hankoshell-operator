@@ -44,7 +44,7 @@ type CapabilityEvidence struct {
 }
 
 func KeycloakEvidence() CapabilityEvidence {
-	return CapabilityEvidence{Supported: Capabilities{true, true, true}, Source: "adapter-and-real-qualification", Window: "26.7.5,26.8.1"}
+	return CapabilityEvidence{Supported: Capabilities{true, true, true}, Source: "adapter-and-real-qualification", Window: "26.7.5,26.8.2"}
 }
 
 type State struct {

@@ -180,6 +180,15 @@ class System:
             raise ValueError("Expected exactly one provider client")
         return self.api("GET", f'/admin/realms/{realm}/clients/{clients[0]["id"]}')
 
+    def admin_client(self, representation):
+        # Keycloak 26.8.2 and later refuse administrative tokens without the
+        # built-in Admin API scope. Earlier providers have no such scope.
+        self.api("POST", "/admin/realms/master/clients", representation)
+        identity = self.client("master", representation["clientId"])
+        for scope in self.api("GET", "/admin/realms/master/client-scopes"):
+            if scope["name"] == "kc-admin-api":
+                self.api("PUT", f'/admin/realms/master/clients/{identity["id"]}/default-client-scopes/{scope["id"]}')
+
     def authorization_cleaned(self, client_id):
         # This fixture has no unowned authorization objects. Complete cleanup
         # disables Authorization Services; Keycloak then returns 404 for the
@@ -292,7 +301,7 @@ class System:
         self.token = self.access_token({"client_id": "admin-cli", "grant_type": "password", "username": "fixture-admin", "password": self.password})
         self.token_at = time.monotonic()
         self.api("POST", "/admin/realms", {"realm": "managed", "enabled": True})
-        self.api("POST", "/admin/realms/master/clients", {"clientId": "system-operator", "secret": self.credential,
+        self.admin_client({"clientId": "system-operator", "secret": self.credential,
             "protocol": "openid-connect", "enabled": True, "publicClient": False, "serviceAccountsEnabled": True,
             "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False})
         client, proxy = self.client("master", "system-operator"), self.client("master", "managed-realm")
@@ -355,7 +364,7 @@ class System:
         self.api("POST", f"/admin/realms/{realm}/clients", {"clientId": "organization-app", "enabled": True, "publicClient": True})
         app = self.client(realm, "organization-app")
         self.api("POST", f'/admin/realms/{realm}/clients/{app["id"]}/roles', {"name": "access"})
-        self.api("POST", "/admin/realms/master/clients", {
+        self.admin_client({
             "clientId": "organization-operator", "secret": credential, "protocol": "openid-connect",
             "enabled": True, "publicClient": False, "serviceAccountsEnabled": True,
             "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False})
@@ -664,7 +673,7 @@ class System:
         credential = secrets.token_hex(32)
         self.sensitive.extend((reader_secret, credential))
         base = "/admin/realms/managed"
-        self.api("POST", "/admin/realms/master/clients", {
+        self.admin_client({
             "clientId": "system-inventory", "secret": reader_secret, "enabled": True,
             "protocol": "openid-connect", "publicClient": False, "serviceAccountsEnabled": True,
             "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False})
@@ -833,7 +842,7 @@ class System:
     def adoption_identity(self, name, realm, permissions):
         credential = secrets.token_hex(32)
         self.sensitive.append(credential)
-        self.api("POST", "/admin/realms/master/clients", {"clientId": name, "secret": credential,
+        self.admin_client({"clientId": name, "secret": credential,
             "protocol": "openid-connect", "enabled": True, "publicClient": False, "serviceAccountsEnabled": True,
             "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False})
         identity, proxy = self.client("master", name), self.client("master", realm + "-realm")

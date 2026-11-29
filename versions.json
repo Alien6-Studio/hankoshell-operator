@@ -1,6 +1,6 @@
 {
   "release": {
-    "version": "1.2.3",
+    "version": "1.2.4",
     "status": "ready"
   },
   "go": {
@@ -118,13 +118,13 @@
   },
   "keycloak": {
     "versions": [
-      "26.8.1",
+      "26.8.2",
       "26.7.5"
     ],
-    "default": "26.8.1",
+    "default": "26.8.2",
     "images": {
       "26.7.5": "quay.io/keycloak/keycloak:26.7.5@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85",
-      "26.8.1": "quay.io/keycloak/keycloak:26.8.1@sha256:a78d6b79572168cb25886b80a8b5b8d4ed4390743e3eecb810538683e209dd6b"
+      "26.8.2": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3"
     }
   },
   "api": {
@@ -136,6 +136,6 @@
     "version": "v0.46.0"
   },
   "chart": {
-    "version": "1.2.3"
+    "version": "1.2.4"
   }
 }

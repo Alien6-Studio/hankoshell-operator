@@ -95,7 +95,7 @@ client() {
     jq -e 'if length == 1 then .[0] else error("Expected exactly one client") end'
 }
 identity() {
-  local name=$1 secret=$2 id user role entry roles='[]'
+  local name=$1 secret=$2 id scope user role entry roles='[]'
   shift 2
   jq -n --arg name "$name" --rawfile secret "$secret" \
     '{clientId:$name,secret:$secret,enabled:true,protocol:"openid-connect",publicClient:false,
@@ -103,6 +103,9 @@ identity() {
     >"$STATE/identity.json"
   api POST /admin/realms/master/clients --data-binary "@$STATE/identity.json" >/dev/null
   id="$(client master "$name" | jq -er .id)"
+  # Keycloak 26.8.2 and later require this built-in scope on Admin API tokens.
+  scope="$(api GET /admin/realms/master/client-scopes | jq -r '.[] | select(.name == "kc-admin-api") | .id')"
+  [[ -z "$scope" ]] || api PUT "/admin/realms/master/clients/$id/default-client-scopes/$scope" >/dev/null
   user="$(api GET "/admin/realms/master/clients/$id/service-account-user" | jq -er .id)"
   for role in "$@"; do
     entry="$(api GET "/admin/realms/master/clients/$PROXY/roles/$role")"

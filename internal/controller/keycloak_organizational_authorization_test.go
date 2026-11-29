@@ -350,7 +350,7 @@ func (e *organizationAuthorizationExperiment) permissionUpdate(permission, pid, 
 	evaluation := map[string]any{"userId": e.users["europe"], "clientId": strings.Split(e.base, "/")[5], "resources": []any{map[string]any{"_id": rid, "scopes": []any{map[string]any{"id": sid}}}}}
 	status, _ := organizationRequest(f, e.actor, http.MethodPost, e.base+"/policy/evaluate", evaluation)
 	want := http.StatusOK
-	if f.version == "26.8.1" {
+	if f.version == "26.8.2" {
 		// The patched endpoint also requires authority to view the subject.
 		// Preserve this denial without broadening the policy writer's grants.
 		want = http.StatusForbidden

@@ -1,5 +1,12 @@
 # Helm chart changelog
 
+## 1.2.4
+
+hankoShell Helm chart 1.2.4 ships operator 1.2.4, which qualifies Keycloak
+26.8.2 and accepts the bounded-delegation extension 0.1.1. Templates, values
+and CRDs are unchanged. Review the Keycloak 26.8.2 prerequisites in the
+[operator release notes](CHANGELOG.md) before upgrading the provider.
+
 ## 1.2.3
 
 hankoShell Helm chart 1.2.3 ships operator 1.2.3 and its updated CRDs, including

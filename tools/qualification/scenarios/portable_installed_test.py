@@ -100,7 +100,7 @@ class Portable(installed.Installed):
     def authority(self, name, permissions):
         credential = secrets.token_urlsafe(40)
         self.sensitive.append(credential)
-        self.api("POST", "/admin/realms/master/clients", {"clientId": name, "secret": credential,
+        self.admin_client({"clientId": name, "secret": credential,
             "enabled": True, "protocol": "openid-connect", "publicClient": False, "serviceAccountsEnabled": True,
             "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False})
         client, proxy = self.client("master", name), self.client("master", "portable-realm")

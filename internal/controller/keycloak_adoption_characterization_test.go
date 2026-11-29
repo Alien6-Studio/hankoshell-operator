@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -261,6 +262,7 @@ func TestRealKeycloakAdoptionCharacterization(t *testing.T) {
 
 	f.run("client owner-only preservation and SAML inventory", func(t *testing.T) {
 		writer, writerKC := adoptionScopedWriter(f, "client-owner-writer", "manage-clients")
+		var delegated []string // Mapper types this realm already delegates to client administrators.
 		for _, kind := range []string{"spa", "web", "m2m", "saml"} {
 			name, protocol := "existing-"+kind, "openid-connect"
 			if kind == "saml" {
@@ -304,6 +306,11 @@ func TestRealKeycloakAdoptionCharacterization(t *testing.T) {
 				mapper := adoptionClone(t, mappers[0])
 				mapper["config"].(map[string]any)[applications.OwnerAttribute] = "probe-" + kind
 				mapperPath := path + "/protocol-mappers/models/" + mapper["id"].(string)
+				if mapperType := mapper["protocolMapper"].(string); f.clientMappersRestricted() && !slices.Contains(delegated, mapperType) {
+					fixtureEqual(t, "undelegated protocol mapper ownership-only PUT", writer.request(http.MethodPut, mapperPath, mapper, nil), http.StatusForbidden)
+					delegated = append(delegated, mapperType)
+					f.allowClientMappers("managed", delegated...)
+				}
 				fixtureEqual(t, "protocol mapper ownership-only PUT", writer.request(http.MethodPut, mapperPath, mapper, nil), http.StatusNoContent)
 				fixtureEqual(t, "protocol mapper UUID and semantics preserved", reader.read(mapperPath), mapper)
 			}

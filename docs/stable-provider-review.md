@@ -47,7 +47,7 @@ each cell: **168 observed outcomes and 270 assertions**. They bind revision
 corpus/harness hashes and provider pins. These are historical laboratory
 evidence, not qualification of later modified surfaces or production reports.
 Their explicit `qualificationWindow` remains frozen with the reports. Current
-CI separately runs the versions in `versions.json`, including Keycloak 26.8.1;
+CI separately runs the versions in `versions.json`, including Keycloak 26.8.2;
 rotating a fixture never relabels the historical observations.
 Each cell has 15 lossless and 13 unsupported outcomes. The reports preserve
 negative/restart/cleanup checks and explicit operational bindings; Hub is off.

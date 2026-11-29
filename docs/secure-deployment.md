@@ -1567,7 +1567,7 @@ Reproduce a single cell using a fresh OCI archive and evidence from its CI run:
 
 ```sh
 make workload-installed-test \
-  KEYCLOAK_VERSION=26.8.1 KUBERNETES_VERSION=1.37.0 \
+  KEYCLOAK_VERSION=26.8.2 KUBERNETES_VERSION=1.37.0 \
   OCI_ARCHIVE="$archive_path" OCI_EVIDENCE="$evidence_directory" \
   DIGEST="$scanned_digest" REVISION="$source_revision"
 ```
@@ -1753,7 +1753,7 @@ snapshots and must be reviewed before promoting new pins. See [support policy](s
 | Component | Exact qualification versions | Default |
 | --- | --- | --- |
 | kubernetes | `1.35.0`, `1.36.2`, `1.37.0` | `1.37.0` |
-| keycloak | `26.7.5`, `26.8.1` | `26.8.1` |
+| keycloak | `26.7.5`, `26.8.2` | `26.8.2` |
 <!-- support-window:end -->
 
 ## Executable CRD and RBAC review inventory

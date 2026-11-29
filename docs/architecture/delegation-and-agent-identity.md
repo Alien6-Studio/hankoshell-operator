@@ -57,7 +57,7 @@ it neither overwrites nor merges Hanko's configuration. Enabling `declarative-ui
 is an explicit server choice, independent of operator reconciliation. See the
 [extension administration guide](https://github.com/Alien6-Studio/keycloak-bounded-delegation/blob/v0.1.0-rc.2/docs/administration.md)
 for native permissions, writer conflicts and safe withdrawal.
-Hanko's current matrix includes 26.7.5 and 26.8.1; existing 26.8.0 capability replies remain readable. The operator and extension retain separate qualification reports.
+Hanko's current matrix includes 26.7.5 and 26.8.2; existing 26.8.0 and 26.8.1 capability replies remain readable. The operator and extension retain separate qualification reports.
 
 ## Provider rollout
 
@@ -68,7 +68,10 @@ The software-v1 grant format remains unchanged; task authorization stays explici
 
 Operator 1.2.0 also accepts the qualified extension **0.1.0**, alongside
 rc.2, with the same initial-development contract marker and every existing
-capability guard. Other versions, including 0.1.1, are refused until reviewed.
+capability guard. Operator 1.2.3 and earlier refuse 0.1.1.
+
+Later builds also accept the reviewed extension **0.1.1**, which keeps the same
+contract and adds the Keycloak 26.8.2 SDK. Other versions are refused until reviewed.
 The published operator 1.1.0 remains pinned to rc.2; use a consumer build that
 explicitly supports 0.1.0 before replacing its provider. The extension's default
 qualification source remains independently pinned in `extensions/keycloak-bounded-delegation.json`.
@@ -228,7 +231,7 @@ enables preview features as a consequence of these tests.
 | Reuse of subject / actor inputs | Accepted | Accepted |
 | Exchange depth | Five successive exchanges accepted without actor history | Six real exchanges build nested `act` without a configured depth bound |
 | Expired input | Subject rejected | Actor rejected |
-| Output expiration bounded by input expiration | No: exchanged token can outlive short subject token | No: after changing requester lifespan, output can outlive already issued actor token |
+| Output expiration bounded by input expiration | 26.7.5: no, exchanged token can outlive short subject token; 26.8.2: bounded by the subject token expiry | No: after changing requester lifespan, output can outlive already issued actor token |
 | Refresh token from tested transient exchange | Rejected | Rejected |
 | Stop future issuance | Disabling client exchange rejects new exchanges | Removing FGAP permission removes `may_act` from newly authorized tokens |
 | Revoke an already authorized input | Disabling exchange does not invalidate offline verification of an issued token | Old consented subject remains exchangeable after FGAP permission removal |
@@ -252,7 +255,7 @@ Run the focused tests locally for each version:
 
 ```sh
 KEYCLOAK_VERSION=26.7.5 go test -tags=keycloak_integration -race -count=1 -timeout=6m -run '^TestRealKeycloak(StandardTokenExchange|DelegationPreview)$' -v ./internal/controller
-KEYCLOAK_VERSION=26.8.1 go test -tags=keycloak_integration -race -count=1 -timeout=6m -run '^TestRealKeycloak(StandardTokenExchange|DelegationPreview)$' -v ./internal/controller
+KEYCLOAK_VERSION=26.8.2 go test -tags=keycloak_integration -race -count=1 -timeout=6m -run '^TestRealKeycloak(StandardTokenExchange|DelegationPreview)$' -v ./internal/controller
 ```
 
 The existing `make keycloak-integration-test` and its two-version CI matrix
@@ -381,6 +384,6 @@ the unsupported capability result until provider enforcement is proven;
 intersection/depth/TTL proof, including composite escalation and replay negatives.
 [#71](https://github.com/Alien6-Studio/hankoshell-operator/issues/71) then requires
 installed Pod-to-resource proof and recovery/ownership isolation on Kubernetes
-1.35.0, 1.36.2 and 1.37.0 × Keycloak 26.7.5 and 26.8.1. The installed audit above
+1.35.0, 1.36.2 and 1.37.0 × Keycloak 26.7.5 and 26.8.2. The installed audit above
 records all six installed CI cells and six operator-HA CI cells. Direct provider tests remain a separate layer;
 neither result closes the RFC's protected integration/review gates.

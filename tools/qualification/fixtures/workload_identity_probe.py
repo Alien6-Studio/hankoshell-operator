@@ -345,7 +345,7 @@ except urllib.error.HTTPError as e:
                                     ("flow-reader", ["view-realm"])):
             secret = secrets.token_hex(32)
             self.sensitive.append(secret)
-            self.api("POST", "/admin/realms/master/clients", {"clientId": profile, "secret": secret,
+            self.admin_client({"clientId": profile, "secret": secret,
                 "protocol": "openid-connect", "enabled": True, "publicClient": False, "serviceAccountsEnabled": True,
                 "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False})
             client = self.client("master", profile)
@@ -689,7 +689,7 @@ except urllib.error.HTTPError as e:
             self.api("PUT", path, payload)
             self.report["external_discovery_override"] = self.api("GET", path)
             self.check("external_discovery_override", self.assertion(foreign_token),
-                       200 if self.args.keycloak_version == "26.8.1" else (400, 401))
+                       200 if self.args.keycloak_version == "26.8.2" else (400, 401))
             logs = run(["docker", "logs", self.external_name], include_stderr=True)
             safe_report({"fixture_logs": logs}, self.sensitive)
         finally:

@@ -81,7 +81,7 @@ prevent acquisition or authentication changes.
 
 ## 4. Native Keycloak capability and qualification boundary
 
-The current qualification targets are **26.7.5 and 26.8.1**. Stable 26.x sources
+The current qualification targets are **26.7.5 and 26.8.2**. Stable 26.x sources
 from 26.7.5 are eligible; discovery overrides require 26.8+. Native read-back
 remains mandatory, and eligibility does not qualify an untested version.
 Qualification uses their pinned official images and real Kubernetes
@@ -295,7 +295,7 @@ spec:
   dependentReaderRef: dependent-client-reader # mandatory distinct inventory identity
   keycloakAlias: cluster-one
   provider: Kubernetes
-  qualifiedKeycloakVersion: "26.8.1" # explicit source qualification for override
+  qualifiedKeycloakVersion: "26.8.2" # explicit source qualification for override
   kubernetes:
     issuer: https://approved-kubernetes-issuer.example
     discoveryURL: https://approved-discovery.example # optional, native 26.8+ within 26.x
@@ -1118,12 +1118,12 @@ separate explicit Manage transition. Names and matching mappings confer no owner
 ### Installed-system and migration qualification
 
 Workload Identity is qualified for Kubernetes **1.35.0 / 1.36.2 / 1.37.0** and
-Keycloak **26.7.5 / 26.8.1** within these separate required layers:
+Keycloak **26.7.5 / 26.8.2** within these separate required layers:
 
 | Layer | Cells | Proof |
 |---|---|---|
 | Native capability | Both Keycloak versions × all three Kubernetes versions, 57 checks per cell | Native assertion, authenticator, permission and controller contract behavior |
-| General installed regression | Kubernetes 1.37.0 / Keycloak 26.8.1, 20 checks | Existing full Helm/scanned-image regression plus configuration-only Clone checkpoint restart/failure |
+| General installed regression | Kubernetes 1.37.0 / Keycloak 26.8.2, 20 checks | Existing full Helm/scanned-image regression plus configuration-only Clone checkpoint restart/failure |
 | Installed workload runtime | Both Keycloak versions × all three Kubernetes versions | Real Pod projection, controller trust/binding, live client_assertion token grant, same-token native UMA resource ALLOW/DENY, kubelet rotation, real expiry, SA UID replacement, owned-client containment, no automatic reactivation and leakage inspection |
 | Deep installed migration/recovery | Kubernetes 1.37.0 with each Keycloak version | Reviewed same-client cutover, unchanged UUID/credential, Secret fallback, return, all five journal checkpoints and external fault recovery |
 

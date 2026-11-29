@@ -31,7 +31,7 @@ func TestFleetRolloutControllerDecisionsAndOverrideRace(t *testing.T) {
 			case "provider-version":
 				f.nativeVersion = "99.0.0"
 			case "older-minor", "next-patch", "next-minor", "next-patch-denied":
-				f.nativeVersion = map[string]string{"older-minor": "26.0.0", "next-patch": "26.8.2", "next-minor": "26.10.0", "next-patch-denied": "26.8.2"}[boundary]
+				f.nativeVersion = map[string]string{"older-minor": "26.0.0", "next-patch": "26.8.3", "next-minor": "26.10.0", "next-patch-denied": "26.8.3"}[boundary]
 				reason = "FleetPlanApplied"
 				if boundary == "next-patch-denied" {
 					f.nativeRoles = []string{"view-realm"}
@@ -42,7 +42,7 @@ func TestFleetRolloutControllerDecisionsAndOverrideRace(t *testing.T) {
 				if err := f.client.Get(context.Background(), client.ObjectKey{Name: "fleet-trust", Namespace: "auth"}, cm); err != nil {
 					t.Fatal(err)
 				}
-				raw, _ := json.Marshal(map[string]any{"version": "hanko.sh/fleet-rollout/v1alpha1", "providers": []any{map[string]any{"target": f.plan.Target, "endpoint": f.tenant.Spec.HubEndpoint, "version": "26.8.1"}}})
+				raw, _ := json.Marshal(map[string]any{"version": "hanko.sh/fleet-rollout/v1alpha1", "providers": []any{map[string]any{"target": f.plan.Target, "endpoint": f.tenant.Spec.HubEndpoint, "version": "26.8.2"}}})
 				cm.Data["rollout.json"] = string(raw)
 				if err := f.client.Update(context.Background(), cm); err != nil {
 					t.Fatal(err)

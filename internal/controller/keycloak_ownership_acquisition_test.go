@@ -36,6 +36,7 @@ func TestRealKeycloakOwnershipAcquisition(t *testing.T) {
 	f.grantClientRoles("ownership-reader", "managed", []string{"view-realm", "view-clients", "view-authorization"})
 	_, clientSecret := f.serviceClient("ownership-client-writer")
 	f.grantClientRoles("ownership-client-writer", "managed", []string{"view-realm", "manage-clients"})
+	f.allowClientMappers("managed", operatorMapperTypes...)
 	_, roleSecret := f.serviceClient("ownership-role-writer")
 	f.grantClientRoles("ownership-role-writer", "managed", []string{"manage-realm"})
 	roleClient := f.client("master", "ownership-role-writer")
