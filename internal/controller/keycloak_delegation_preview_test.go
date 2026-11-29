@@ -151,6 +151,15 @@ func TestRealKeycloakDelegationPreview(t *testing.T) {
 		f.grantClientRoles("preview-claim-writer", "managed", []string{"manage-clients"})
 		// Permission above has been withdrawn. These are real signed tokens
 		// issued via an administrative mapper, not proof of native consent.
+		if f.clientMappersRestricted() {
+			// Without an explicit realm delegation of the hardcoded-claim
+			// mapper, client administration alone can no longer mint the claim.
+			fixtureEqual(t, "undelegated manage-clients cannot mint may_act", f.identityStatus("preview-claim-writer", writer, http.MethodPost, e.actor.path()+"/protocol-mappers/models", map[string]any{
+				"name": "fixture-may-act", "protocol": "openid-connect", "protocolMapper": "oidc-hardcoded-claim-mapper",
+				"config": map[string]string{"claim.name": "may_act", "claim.value": "{}", "jsonType.label": "JSON", "access.token.claim": "true"},
+			}), http.StatusForbidden)
+			f.allowClientMappers("managed", "oidc-hardcoded-claim-mapper")
+		}
 		current := actor
 		for depth := 1; depth <= 6; depth++ {
 			client := e.client("chain-"+strings.Repeat("x", depth), false, e.actor.name)

@@ -279,7 +279,7 @@ class Scale(installed.Installed):
         temporary.replace(self.args.output / "progress.json")
 
     def provision(self):
-        self.api("POST", "/admin/realms/master/clients", {"clientId": "system-operator", "secret": self.credential, "protocol": "openid-connect",
+        self.admin_client({"clientId": "system-operator", "secret": self.credential, "protocol": "openid-connect",
             "enabled": True, "publicClient": False, "serviceAccountsEnabled": True, "standardFlowEnabled": False, "fullScopeAllowed": False})
         identity = self.client("master", "system-operator")
         user = self.api("GET", f'/admin/realms/master/clients/{identity["id"]}/service-account-user')

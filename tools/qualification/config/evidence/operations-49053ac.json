@@ -1,10 +1,10 @@
 {
   "result": "pass",
   "scope": "installed operational smoke; not production HA",
-  "revision": "bec50ddee39bca741bcdd4ea581322a4a783b524",
-  "image_digest": "sha256:96267964d9bba475cfb27a8015823a42d67410bd8e0270e109d07a8e007ea8c5",
+  "revision": "49053ac3320488c79fdd7586e8afabb2fb14213b",
+  "image_digest": "sha256:5f1641b88e51d7e194a2ad917c1891e4d9393ed1eaf39584b935dc9050dd6048",
   "kubernetes": "1.37.0",
-  "keycloak": "26.8.0",
+  "keycloak": "26.8.2",
   "checks": [
     "real Helm upgrade enables mandatory mTLS on two Restricted replicas",
     "runbook public image/status/reason/lease jsonpath commands",
@@ -43,6 +43,6 @@
     "projection_create_refused": true
   },
   "harness_sha256": "55b445a125f773f33f66a909cb490a61e2321b307a21c9e562c606e9934e7b02",
-  "system_harness_sha256": "cb44b7acb40a47c60d439fb929ff33bcafe92e4e105e03dffd6c9546b16da8e1",
+  "system_harness_sha256": "67a846b4ad5819f22a6db4573d1e3b726c2617b8647933a3540c40f4c97362d2",
   "privacy_harness_sha256": "ee97e808453939efc2a48a62807330b879ec5b777c1b4636aa8fadc56e44ef8b"
 }

@@ -562,7 +562,9 @@ class Delegation(installed.Installed):
         if self.ha_only:
             scale.Scale.await_leader(self)
         self.trust()
-        self.api("PUT", "/admin/realms/managed", {"attributes": {"oauth.bounded-delegation.profile": "software-v1"}})
+        # A realm PUT replaces the attribute map; keep the fixture's mapper delegation.
+        attributes = self.api("GET", "/admin/realms/managed").get("attributes", {})
+        self.api("PUT", "/admin/realms/managed", {"attributes": {**attributes, "oauth.bounded-delegation.profile": "software-v1"}})
         for index, (name, account) in enumerate(IDENTITIES.items()):
             self.workload_anchors[name] = self.workload_pod("delegation-" + str(index), account)
             self.create_hsa(name)

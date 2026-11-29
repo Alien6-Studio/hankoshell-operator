@@ -121,7 +121,7 @@ func TestRealKeycloakStandardTokenExchange(t *testing.T) {
 		f.admin(http.MethodPut, e.api.path(), map[string]any{"enabled": true}, nil)
 	})
 
-	f.run("subject expiry does not bound exchanged token expiry", func(t *testing.T) {
+	f.run("subject expiry bound on exchanged token expiry is version specific", func(t *testing.T) {
 		short := e.client("short-subject", false, e.actor.name)
 		// Leave room for bounded HTTPS requests on a contended CI runner.
 		f.admin(http.MethodPut, short.path(), map[string]any{"attributes": map[string]string{"access.token.lifespan": "20"}}, nil)
@@ -132,6 +132,13 @@ func TestRealKeycloakStandardTokenExchange(t *testing.T) {
 		f.requireNoError(err)
 		outputExpires, err := claims.GetExpirationTime()
 		f.requireNoError(err)
+		if f.version != "26.7.5" {
+			// The patched provider caps the output at the subject token expiry.
+			if outputExpires.After(expires.Time) {
+				t.Fatal("expected exchanged token expiry to be bounded by short subject expiry")
+			}
+			return
+		}
 		if !outputExpires.After(expires.Time) {
 			t.Fatal("expected native exchange lifespan to exceed short subject lifespan")
 		}
@@ -341,6 +348,10 @@ func (e *exchangeExperiment) characterizePermissions() {
 	mapperPath := e.actor.path() + "/protocol-mappers/models"
 	mapper := map[string]any{"name": "permission-probe", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
 		"config": map[string]string{"included.client.audience": e.api.name, "access.token.claim": "true"}}
+	if f.clientMappersRestricted() {
+		fixtureEqual(f.t, "undelegated writer creates mapper", f.identityStatus("exchange-config-writer", writer, http.MethodPost, mapperPath, mapper), http.StatusForbidden)
+		f.allowClientMappers("managed", "oidc-audience-mapper")
+	}
 	fixtureEqual(f.t, "writer creates mapper", f.identityStatus("exchange-config-writer", writer, http.MethodPost, mapperPath, mapper), http.StatusCreated)
 	var mappers []map[string]any
 	f.admin(http.MethodGet, mapperPath, nil, &mappers)

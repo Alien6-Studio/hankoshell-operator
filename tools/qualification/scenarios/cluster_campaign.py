@@ -83,6 +83,9 @@ class Campaign(observer.Observer):
         if len(clients) != 1:
             raise ValueError("Ambiguous isolated operator client")
         identity = clients[0]["id"]
+        for scope in self.provider("GET", "/admin/realms/master/client-scopes"):
+            if scope["name"] == "kc-admin-api":  # Required on administrative tokens from Keycloak 26.8.2.
+                self.provider("PUT", f"/admin/realms/master/clients/{identity}/default-client-scopes/{scope['id']}")
         user = self.provider("GET", f"/admin/realms/master/clients/{identity}/service-account-user")["id"]
         for obj in objects:
             if obj["kind"] != "HankoRealm":

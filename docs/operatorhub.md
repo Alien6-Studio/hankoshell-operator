@@ -4,6 +4,7 @@ OperatorHub accepted **1.2.0** in the [upstream contribution](https://github.com
 **1.2.3**, with service-account realm roles and the installation approval wait,
 was accepted in [community-operators#9835](https://github.com/k8s-operatorhub/community-operators/pull/9835)
 on 2026-11-09; it supersedes the 1.2.1 submission and replaces 1.2.0 in the alpha channel.
+The **1.2.4** catalogue update, which qualifies Keycloak 26.8.2, is being prepared.
 See the [OperatorHub listing](https://operatorhub.io/operator/hankoshell-operator)
 for the version currently available.
 

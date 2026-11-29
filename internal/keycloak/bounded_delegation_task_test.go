@@ -15,8 +15,9 @@ func TestTaskCapabilityCannotBeInferredOrWeakened(t *testing.T) {
 		MaxDepth: 1, MaxTTLSeconds: 600}
 	data, _ := json.Marshal(valid)
 	stable := strings.Replace(string(data), "0.1.0-rc.2", "0.1.0", 1)
-	for _, body := range []string{string(data), stable, `{}`, strings.Replace(string(data), `"enabled":true`, `"enabled":false`, 1),
-		strings.Replace(string(data), "0.1.0-rc.2", "0.1.1", 1),
+	patch := strings.Replace(strings.Replace(string(data), "0.1.0-rc.2", "0.1.1", 1), `"26.8.1"`, `"26.8.2"`, 1)
+	for _, body := range []string{string(data), stable, patch, `{}`, strings.Replace(string(data), `"enabled":true`, `"enabled":false`, 1),
+		strings.Replace(string(data), "0.1.0-rc.2", "0.1.2", 1),
 		strings.Replace(string(data), "0.1.0-rc.2", "0.1.0-SNAPSHOT", 1),
 		strings.Replace(string(data), "0.1.0-rc.2", "0.1.0-rc.1", 1),
 		strings.Replace(string(data), "0.1.0-rc.2", "0.1.0-rc.3", 1),
@@ -24,7 +25,7 @@ func TestTaskCapabilityCannotBeInferredOrWeakened(t *testing.T) {
 		strings.Replace(string(data), `"onlineRequired":true`, `"onlineRequired":false`, 1),
 		strings.Replace(string(data), `"singleUseApproval":true`, `"singleUseApproval":false`, 1),
 		strings.Replace(string(data), `"maxDepth":1`, `"maxDepth":4`, 1),
-		strings.Replace(string(data), `"26.8.1"`, `"26.8.2"`, 1),
+		strings.Replace(string(data), `"26.8.1"`, `"26.8.3"`, 1),
 		strings.Replace(string(data), `"enabled":true`, `"enabled":true,"enabled":false`, 1),
 		strings.TrimSuffix(string(data), "}") + `,"extra":true}`} {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,7 +38,7 @@ func TestTaskCapabilityCannotBeInferredOrWeakened(t *testing.T) {
 		client.httpClient = server.Client()
 		_, err := client.taskDelegationCapability(context.Background(), "managed")
 		server.Close()
-		if (err == nil) != (body == string(data) || body == stable) {
+		if (err == nil) != (body == string(data) || body == stable || body == patch) {
 			t.Fatal("task capability accepted a missing or weakened invariant")
 		}
 	}
