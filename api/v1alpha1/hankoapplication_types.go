@@ -24,6 +24,25 @@ type HankoApplication struct {
 	Status HankoApplicationStatus `json:"status,omitempty"`
 }
 
+// OAuthConsentScope is an inert consent label. It cannot define mappers or grant roles.
+type OAuthConsentScope struct {
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9._-]{0,62}:[a-z][a-z0-9._-]{0,62}$`
+	Name string `json:"name"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=160
+	ConsentText string `json:"consentText"`
+}
+
+type ApplicationOAuthConsent struct {
+	// +kubebuilder:validation:XValidation:rule="self == true",message="delegated permissions require user consent"
+	Required bool `json:"required"`
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	OptionalScopes []OAuthConsentScope `json:"optionalScopes"`
+}
+
 // HankoApplicationSpec defines the desired application identity.
 // +kubebuilder:validation:XValidation:rule="!has(self.runtimeBindings) || size(self.runtimeBindings) == 0 || !has(self.mode) || self.mode == 'Manage'",message="runtimeBindings require Manage mode"
 // +kubebuilder:validation:XValidation:rule="!has(self.runtimeBindings) || self.runtimeBindings.all(b, !has(b.credentials) || ((!has(self.protocol) || self.protocol == 'oidc') && (!has(self.type) || self.type == 'web' || self.type == 'm2m')))",message="runtime credentials require confidential OIDC web or m2m clients"
@@ -33,7 +52,11 @@ type HankoApplication struct {
 // +kubebuilder:validation:XValidation:rule="(!has(self.protocol) || self.protocol == 'oidc') ? !has(self.saml) : has(self.saml)",message="saml configuration is required only for protocol saml"
 // +kubebuilder:validation:XValidation:rule="!has(self.protocol) || self.protocol != 'saml' || (!has(self.type) && !has(self.webOrigins) && (!has(self.redirectURIs) || size(self.redirectURIs) == 0) && (!has(self.postLogoutRedirectURIs) || size(self.postLogoutRedirectURIs) == 0) && (!has(self.tokenClaims) || size(self.tokenClaims) == 0) && (!has(self.identityMappings) || size(self.identityMappings) == 0) && !has(self.realmRoleScopes) && !has(self.secretRotationPolicy) && (!has(self.clientSecretProjections) || size(self.clientSecretProjections) == 0))",message="SAML rejects OIDC types, callbacks, claims, mappings, scopes, rotation and secret projections"
 // +kubebuilder:validation:XValidation:rule="!has(self.attributes) || self.attributes.all(k, !k.matches('(?i)^(saml|hanko[.]).*') && !k.matches('(?i)^(protocol|login_theme|post[.]logout[.]redirect[.]uris)$') && !k.matches('(?i).*(private|password|secret|credential|access_token|bearer).*'))",message="native attributes cannot override protocol, SAML, ownership or managed theme/logout settings"
+// +kubebuilder:validation:XValidation:rule="!has(self.oauthConsent) || (has(self.type) && self.type in ['web', 'spa'] && (!has(self.protocol) || self.protocol == 'oidc') && (!has(self.mode) || self.mode == 'Manage'))",message="interactive consent requires a managed OIDC web or SPA application"
 type HankoApplicationSpec struct {
+	// OAuthConsent requests the named optional scopes approved for this client by its realm.
+	OAuthConsent *ApplicationOAuthConsent `json:"oauthConsent,omitempty"`
+
 	// RealmRef references the HankoRealm this application belongs to.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1

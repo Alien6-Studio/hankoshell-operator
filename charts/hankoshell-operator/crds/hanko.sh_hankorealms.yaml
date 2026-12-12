@@ -262,6 +262,33 @@ spec:
                   login page.
                 maxLength: 255
                 type: string
+              oauthConsentScopes:
+                description: |-
+                  OAuthConsentScopes reserves each consent-only OAuth scope for a single named application.
+                  Application administrators cannot grant themselves an existing shared realm scope.
+                items:
+                  properties:
+                    clientID:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    consentText:
+                      maxLength: 160
+                      minLength: 1
+                      type: string
+                    name:
+                      pattern: ^[a-z][a-z0-9._-]{0,62}:[a-z][a-z0-9._-]{0,62}$
+                      type: string
+                  required:
+                  - clientID
+                  - consentText
+                  - name
+                  type: object
+                maxItems: 128
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               otpRequired:
                 description: OTPRequired forces TOTP for all realm users when true.
                 type: boolean

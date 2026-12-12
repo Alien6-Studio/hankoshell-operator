@@ -88,6 +88,31 @@ FGAP policy are isolated test prerequisites. The writer's inability to modify
 realm security, create users and impersonate is verified independently. Its
 realm-wide client/mapper powers remain a material trust boundary.
 
+### Optional permissions for interactive OIDC applications
+
+A realm administrator reserves each custom permission name, consent label and client in the realm. The application's administrator then requests those permissions. For example, these entries belong in the specs of the corresponding existing resources.
+
+```yaml
+# HankoRealm.spec
+oauthConsentScopes:
+  - name: report:read
+    consentText: Read reports
+    clientID: reporting-ui
+```
+
+```yaml
+# HankoApplication.spec for reporting-ui
+oauthConsent:
+  required: true
+  optionalScopes:
+    - name: report:read
+      consentText: Read reports
+```
+
+The operator checks the realm and application identities before changing the provider. It creates a consent-only OIDC definition, enables native user consent and attaches the permission as optional. It confirms the provider settings before updating the application's `OAuthConsentReady` condition for the current generation. Existing applications require no migration. Existing definitions with another owner produce a conflict.
+
+To revoke the application's managed optional permissions, remove `oauthConsent` while the application is in Manage mode and wait for `OAuthConsentReady` to clear. Removing a realm approval also withdraws the managed attachments on reconciliation. Newly requested tokens then use the updated grants. The provider retains the consent requirement and inert definitions after detachment. Revoke active grants before rolling the controller or its CRDs back to a version that predates these fields.
+
 ## Workload identity qualification
 
 The [workload identity contract](architecture/workload-identity.md#13-permission-model)
@@ -550,12 +575,17 @@ using the dedicated client's credentials.
 | client-roles | GET,PUT,DELETE | `/admin/realms/{realm}/clients/{client}/roles/{role}` | view-clients / manage-clients |
 | client-roles | GET | `/admin/realms/{realm}/clients/{client}/roles/{role}/composites` | view-clients |
 | client-scopes | GET,POST,DELETE | `/admin/realms/{realm}/clients/{client}/scope-mappings/realm` | view-clients / manage-clients and permission to map the realm role |
+| oauth-client-scopes | GET | `/admin/realms/{realm}/default-default-client-scopes` | view-clients or manage-clients |
+| oauth-client-scopes | GET | `/admin/realms/{realm}/default-optional-client-scopes` | view-clients or manage-clients |
+| oauth-client-scopes | POST | `/admin/realms/{realm}/client-scopes` | manage-clients |
+| oauth-client-scopes | GET | `/admin/realms/{realm}/client-scopes/{scope}/protocol-mappers/models` | view-clients or manage-clients |
+| oauth-client-scopes | GET | `/admin/realms/{realm}/client-scopes/{scope}/scope-mappings` | view-clients or manage-clients |
 | oauth-client-scopes | GET | `/admin/realms/{realm}/client-scopes` | view-clients or manage-clients |
 | oauth-client-scopes | GET | `/admin/realms/{realm}/client-scopes/{scope}` | view-clients or manage-clients |
 | oauth-client-scopes | GET | `/admin/realms/{realm}/clients/{client}/default-client-scopes` | view-clients or manage-clients |
 | oauth-client-scopes | GET | `/admin/realms/{realm}/clients/{client}/optional-client-scopes` | view-clients or manage-clients |
 | oauth-client-scopes | PUT,DELETE | `/admin/realms/{realm}/clients/{client}/default-client-scopes/{scope}` | manage-clients |
-| oauth-client-scopes | DELETE | `/admin/realms/{realm}/clients/{client}/optional-client-scopes/{scope}` | manage-clients |
+| oauth-client-scopes | PUT,DELETE | `/admin/realms/{realm}/clients/{client}/optional-client-scopes/{scope}` | manage-clients |
 | protocol-mappers | GET,POST | `/admin/realms/{realm}/clients/{client}/protocol-mappers/models` | view-clients / manage-clients |
 | protocol-mappers | PUT,DELETE | `/admin/realms/{realm}/clients/{client}/protocol-mappers/models/{mapper}` | manage-clients |
 | identity-providers | GET,POST | `/admin/realms/{realm}/identity-provider/instances` | view-identity-providers / manage-identity-providers |

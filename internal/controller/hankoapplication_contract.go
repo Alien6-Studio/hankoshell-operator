@@ -15,6 +15,7 @@ import (
 	"github.com/Alien6-Studio/hankoshell-operator/internal/keycloak"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -300,6 +301,19 @@ func (r *HankoApplicationReconciler) reconcileApplicationContract(ctx context.Co
 			if err = r.reconcileApplicationMappings(ctx, app, kc); err != nil {
 				return r.applicationContractError(ctx, app, patch, &plan, &state, iamcontract.SafeError(err))
 			}
+		}
+		// Record cleanup intent before the first provider write. A restart followed
+		// by removal of the spec must still revoke any partially applied grants.
+		if app.Spec.OAuthConsent != nil && meta.FindStatusCondition(app.Status.Conditions, oauthConsentReady) == nil {
+			meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{Type: oauthConsentReady,
+				Status: metav1.ConditionUnknown, ObservedGeneration: app.Generation, Reason: "Reconciling", Message: "Checking delegated OAuth consent."})
+			if err := r.Status().Patch(ctx, app, patch); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		if err = r.reconcileOAuthConsent(ctx, app, kc, credentialGuard); err != nil {
+			return r.applicationContractError(ctx, app, patch, &plan, &state, iamcontract.SafeError(err))
 		}
 		if applications.Protocol(app.Spec.Protocol) == "oidc" {
 			if err = r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {

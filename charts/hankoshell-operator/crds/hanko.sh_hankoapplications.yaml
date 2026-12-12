@@ -234,6 +234,41 @@ spec:
                 - Manage
                 - Observe
                 type: string
+              oauthConsent:
+                description: OAuthConsent requests the named optional scopes approved
+                  for this client by its realm.
+                properties:
+                  optionalScopes:
+                    items:
+                      description: OAuthConsentScope is an inert consent label. It
+                        cannot define mappers or grant roles.
+                      properties:
+                        consentText:
+                          maxLength: 160
+                          minLength: 1
+                          type: string
+                        name:
+                          pattern: ^[a-z][a-z0-9._-]{0,62}:[a-z][a-z0-9._-]{0,62}$
+                          type: string
+                      required:
+                      - consentText
+                      - name
+                      type: object
+                    maxItems: 16
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  required:
+                    type: boolean
+                    x-kubernetes-validations:
+                    - message: delegated permissions require user consent
+                      rule: self == true
+                required:
+                - optionalScopes
+                - required
+                type: object
               postLogoutRedirectURIs:
                 description: PostLogoutRedirectURIs is the list of allowed URIs after
                   logout.
@@ -617,6 +652,10 @@ spec:
               rule: '!has(self.attributes) || self.attributes.all(k, !k.matches(''(?i)^(saml|hanko[.]).*'')
                 && !k.matches(''(?i)^(protocol|login_theme|post[.]logout[.]redirect[.]uris)$'')
                 && !k.matches(''(?i).*(private|password|secret|credential|access_token|bearer).*''))'
+            - message: interactive consent requires a managed OIDC web or SPA application
+              rule: '!has(self.oauthConsent) || (has(self.type) && self.type in [''web'',
+                ''spa''] && (!has(self.protocol) || self.protocol == ''oidc'') &&
+                (!has(self.mode) || self.mode == ''Manage''))'
           status:
             description: HankoApplicationStatus describes the observed state of the
               application.

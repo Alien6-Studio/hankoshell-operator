@@ -21,9 +21,23 @@ type HankoRealm struct {
 	Status HankoRealmStatus `json:"status,omitempty"`
 }
 
+type RealmOAuthConsentScope struct {
+	OAuthConsentScope `json:",inline"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ClientID string `json:"clientID"`
+}
+
 // HankoRealmSpec defines the desired state of a Keycloak realm.
 // +kubebuilder:validation:XValidation:rule="!(has(self.iamProfileRef) && has(self.securityProfile))",message="iamProfileRef and securityProfile are mutually exclusive"
 type HankoRealmSpec struct {
+	// OAuthConsentScopes reserves each consent-only OAuth scope for a single named application.
+	// Application administrators cannot grant themselves an existing shared realm scope.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=128
+	OAuthConsentScopes []RealmOAuthConsentScope `json:"oauthConsentScopes,omitempty"`
+
 	// DisplayName is the human-readable realm name shown on the login page.
 	// +kubebuilder:validation:MaxLength=255
 	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]*$`
