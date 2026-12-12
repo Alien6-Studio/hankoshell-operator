@@ -2,8 +2,8 @@ apiVersion: v2
 name: hankoshell-operator
 description: Manage Keycloak sign-in, service accounts and access policies from Kubernetes
 type: application
-version: "1.2.4"
-appVersion: "1.2.4"
+version: "1.2.5"
+appVersion: "1.2.5"
 kubeVersion: ">=1.35.0-0 <1.38.0-0"
 keywords:
   - oidc
@@ -24,15 +24,11 @@ annotations:
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"
   artifacthub.io/changes: |
-    - kind: changed
-      description: Qualify Keycloak 26.8.2 in place of 26.8.1; review its Admin API scope and protocol mapper prerequisites before upgrading the provider.
     - kind: added
-      description: Accept the bounded-delegation Keycloak extension 0.1.1.
-    - kind: security
-      description: Build with Go 1.27.4, which fixes GO-2026-6859 in net/http.
+      description: Reconcile optional OIDC consent scopes reserved by the realm for an interactive client.
   artifacthub.io/images: |
     - name: hankoshell-operator
-      image: ghcr.io/alien6-studio/hankoshell-operator:1.2.4
+      image: ghcr.io/alien6-studio/hankoshell-operator:1.2.5
       platforms:
         - linux/amd64
         - linux/arm64
