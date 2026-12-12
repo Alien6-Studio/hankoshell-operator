@@ -60,7 +60,7 @@ func TestPublicDiscoveryIsBoundedUnauthenticatedAndMatchesCurrentCluster(t *test
 				i.QualifiedVersion = "26.7.5"
 				switch name {
 				case "26.8 override":
-					i.QualifiedVersion = "26.8.1"
+					i.QualifiedVersion = "26.8.2"
 				case "legacy override":
 					i.QualifiedVersion = "26.8.0"
 				case "future override":

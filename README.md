@@ -5,7 +5,7 @@ Declare application identity and access in Kubernetes; keep Keycloak in sync.
 [![CI](https://github.com/Alien6-Studio/hankoshell-operator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Alien6-Studio/hankoshell-operator/actions/workflows/ci.yml)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/hankoshell-operator)](https://artifacthub.io/packages/search?repo=hankoshell-operator)
 [![Version](https://img.shields.io/github/v/release/Alien6-Studio/hankoshell-operator)](https://github.com/Alien6-Studio/hankoshell-operator/releases)
-[![Go](https://img.shields.io/badge/go-1.27.3-00ADD8.svg)](go.mod)
+[![Go](https://img.shields.io/badge/go-1.27.4-00ADD8.svg)](go.mod)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.35%E2%80%931.37-326CE5.svg)](docs/support-window.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -54,7 +54,7 @@ Install the versioned OCI chart:
 
 ```sh
 helm upgrade --install hankoshell-operator \
-  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.2.2 \
+  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.2.4 \
   --namespace auth --create-namespace \
   --values operator-values.yaml --wait --timeout 5m
 ```
@@ -69,12 +69,16 @@ Install through the [OperatorHub alpha channel](docs/operatorhub.md) for an exis
 Keycloak deployment in one namespace. Check the guide for catalogue availability
 and the required administrator preparation.
 Bounded software and agent delegation require the qualified Keycloak extension
-0.1.0-rc.2; follow the [coordinated provider rollout](docs/architecture/delegation-and-agent-identity.md#provider-rollout).
+0.1.0-rc.2, 0.1.0 or 0.1.1; follow the [coordinated provider rollout](docs/architecture/delegation-and-agent-identity.md#provider-rollout).
 
-Operator **1.2.1** applies the [OAuth access rights declared for service
-accounts](docs/service-account-oauth-scopes.md). Removing a declared right prevents
-new tokens from receiving it. Existing identities and credentials are preserved
-when upgrading from 1.2.0. [Theme Studio sign-in and email
+Operator **1.2.4** applies its qualification to Keycloak 26.8.2, whose Admin API and protocol
+mapper rules need [administrator preparation](docs/keycloak-permissions.md), and
+accepts extension 0.1.1. Operator 1.2.3 applies the realm roles a machine-to-machine application
+declares in `serviceAccountRealmRoles` to its service account, which requires
+`manage-users` (see [permissions](docs/keycloak-permissions.md)), and waits for
+the administrator approval when installed through OLM instead of exiting. Operator 1.2.1
+applies the [OAuth access rights declared for service
+accounts](docs/service-account-oauth-scopes.md). [Theme Studio sign-in and email
 branding](docs/theme-studio-projects.md) remains available.
 Install the matching controller, chart and CRDs when upgrading.
 
@@ -202,7 +206,7 @@ establish production compatibility.
 | Component | Exact qualification versions | Default |
 | --- | --- | --- |
 | kubernetes | `1.35.0`, `1.36.2`, `1.37.0` | `1.37.0` |
-| keycloak | `26.7.5`, `26.8.1` | `26.8.1` |
+| keycloak | `26.7.5`, `26.8.2` | `26.8.2` |
 <!-- support-window:end -->
 
 Keycloak upgrades are not tied to this exact patch list. Fleet rollout accepts
@@ -216,7 +220,7 @@ See the [support window](docs/support-window.md),
 
 ## Develop and contribute
 
-Use Go 1.27.3, Python 3.12+, Helm and the pinned tools in [CONTRIBUTING.md](CONTRIBUTING.md).
+Use Go 1.27.4, Python 3.12+, Helm and the pinned tools in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
 python3 -m pip install -r tools/requirements.txt

@@ -196,5 +196,5 @@ Qualification window: [support policy](docs/support-window.md), [compatibility p
 | Component | Exact qualification versions | Default |
 | --- | --- | --- |
 | kubernetes | `1.35.0`, `1.36.2`, `1.37.0` | `1.37.0` |
-| keycloak | `26.7.5`, `26.8.1` | `26.8.1` |
+| keycloak | `26.7.5`, `26.8.2` | `26.8.2` |
 <!-- support-window:end -->

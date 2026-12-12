@@ -731,7 +731,7 @@ cleanup also removes its roles, mappers and credentials. See the
 
 The operator and chart keep their own development SemVer (`1.0.0`); they do not share the
 cluster's version number. Kubernetes libraries are upgraded together:
-`k8s.io/{api,apimachinery,client-go,apiextensions-apiserver}` **v0.37.1** and
+`k8s.io/{api,apimachinery,client-go,apiextensions-apiserver}` **v0.37.2** and
 `controller-runtime` **v0.25.2**, following its
 [compatibility table](https://github.com/kubernetes-sigs/controller-runtime#compatibility).
 
@@ -1371,7 +1371,7 @@ The Helm chart can receive a packaging revision independently of the operator.
 For example, chart 1.2.2 keeps appVersion 1.2.1 and selects the existing signed
 1.2.1 image by its immutable digest. OperatorHub CSV versions follow appVersion.
 
-The **Chart release** workflow runs from a signed `chart-vVERSION` tag on
+The **Chart packaging** workflow runs from a signed `chart-vVERSION` tag on
 qualified protected main, with the existing release-environment approval. It
 authenticates the public predecessor and freshly scans its exact image without
 rebuilding, signing or publishing an operator image. Only README and approved
@@ -1381,10 +1381,17 @@ label. The chart checksums and timestamped receipt bind the chart source,
 operator source and unchanged image explicitly. A committed chart checkpoint
 preserves the original bytes on retry. Conflicting published content is refused.
 
-Chart-only releases use the separate GitHub tag/name and do not change GitHub's
-latest operator release. Verify the public chart, receipt and Artifact Hub
-description after publication. Future operator releases select their chart
-version explicitly, above any previously published chart revision.
+Chart packaging publishes to the Helm OCI registry and Artifact Hub. GitHub
+Releases remain reserved for operator versions. The packaging workflow has
+read-only GitHub contents permission and cannot create a product release. Its
+signed source tag identifies the packaging revision; it does not announce an
+operator version. Signed checksums and the timestamped receipt remain in the
+public OCI delivery checkpoint at
+`ghcr.io/alien6-studio/charts/hankoshell-operator:chart-delivery-candidate-VERSION`.
+Use the verification tools from the matching signed source tag to inspect a
+historical package. Verify the public chart, receipt and Artifact Hub description
+after publication. Future operator releases select their chart version explicitly,
+above any previously published chart revision.
 
 ## Upgrade and rollback procedure
 
@@ -1560,7 +1567,7 @@ Reproduce a single cell using a fresh OCI archive and evidence from its CI run:
 
 ```sh
 make workload-installed-test \
-  KEYCLOAK_VERSION=26.8.1 KUBERNETES_VERSION=1.37.0 \
+  KEYCLOAK_VERSION=26.8.2 KUBERNETES_VERSION=1.37.0 \
   OCI_ARCHIVE="$archive_path" OCI_EVIDENCE="$evidence_directory" \
   DIGEST="$scanned_digest" REVISION="$source_revision"
 ```
@@ -1746,7 +1753,7 @@ snapshots and must be reviewed before promoting new pins. See [support policy](s
 | Component | Exact qualification versions | Default |
 | --- | --- | --- |
 | kubernetes | `1.35.0`, `1.36.2`, `1.37.0` | `1.37.0` |
-| keycloak | `26.7.5`, `26.8.1` | `26.8.1` |
+| keycloak | `26.7.5`, `26.8.2` | `26.8.2` |
 <!-- support-window:end -->
 
 ## Executable CRD and RBAC review inventory

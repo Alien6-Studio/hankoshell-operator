@@ -1,7 +1,7 @@
 # Keycloak administrative permissions
 
 This is the permission contract for **the current development operator**, verified against
-real Keycloak **26.8.1 and 26.7.5** over verified HTTPS with `client_credentials`.
+real Keycloak **26.8.2 and 26.7.5** over verified HTTPS with `client_credentials`.
 It covers the Admin REST API used by the operator. Kubernetes permissions and
 Hub/Continuum credentials are separate; see [secure deployment](secure-deployment.md).
 
@@ -40,6 +40,14 @@ account user, and include those same roles in the credential client's permitted
 role scopes. Effective token roles are the intersection of user mappings and
 client scopes, including composites and inherited group roles.
 
+From Keycloak **26.8.2**, the Admin REST API also refuses, with HTTP 401, any token
+that lacks the built-in `kc-admin-api` client scope. Keycloak assigns it only to
+its own `admin-cli` and `security-admin-console` clients. Add `kc-admin-api` to the
+credential client's **default** client scopes before moving a provider to 26.8.2 or
+later, including for inventory readers and tenant connections. The scope grants no
+role: the permission profiles below are unchanged. Earlier versions have no such
+scope and need no change. The operator never assigns this scope to itself.
+
 Provision the credential through your secret manager into an existing Kubernetes
 Secret. For the chart's default connection, set `keycloak.url` and reference
 `keycloak.credentialsSecret` with keys `client-id` and `client-secret`.
@@ -66,19 +74,19 @@ See [runtime target RBAC and consent](architecture/application-identity.md#runti
 behavior. The first #69 implementation adds typed intent and a refusal before
 provider execution, with no additional operator grant. Manage, Observe and import
 refusals leave native client state and Admin Event counts unchanged on both pinned
-versions, including the isolated 26.8.1 preview profile. The standard exchange
+versions, including the isolated 26.8.2 preview profile. The standard exchange
 fixture qualifies these operations for characterization only:
 
 | Operation | Endpoint in `/admin/realms/{realm}` | Qualified authority |
 | --- | --- | --- |
 | Exchange switch / client token lifetime | `PUT /clients/{id}` | `manage-clients`; `view-clients` and no-role writes denied |
-| Audience mapper create/delete | `POST /clients/{id}/protocol-mappers/models`, `DELETE .../{mapper}` | `manage-clients`; reader deletion denied |
+| Audience mapper create/delete | `POST /clients/{id}/protocol-mappers/models`, `DELETE .../{mapper}` | `manage-clients`, on 26.8.2 only once the realm delegates the mapper type; reader deletion denied |
 | Client scope create/delete | `POST /client-scopes`, `DELETE /client-scopes/{id}` | `manage-clients` |
 | Optional scope attach/detach | `PUT,DELETE /clients/{id}/optional-client-scopes/{scope}` | `manage-clients` |
 | User/role/composite setup for negative experiments | Existing users, roles, composites and scope-mapping endpoints | Disposable administrator fixture setup; no new production role-mapping profile qualified |
 | Native preview FGAP enablement | `PUT /` with `adminPermissionsEnabled` | External administrator prerequisite; no added `manage-realm` grant |
 | Preview actor policy and delegate permission | `POST /clients/{admin-permissions}/authz/resource-server/policy/client`, `POST,GET,DELETE .../permission/scope[/...]` | External administrator fixture; scoped FGAP administration remains unqualified |
-| Preview hardcoded `may_act` mapper | `POST /clients/{id}/protocol-mappers/models` | `manage-clients`; this can bypass native consent/FGAP claim issuance without an additional client policy |
+| Preview hardcoded `may_act` mapper | `POST /clients/{id}/protocol-mappers/models` | `manage-clients`, refused by 26.8.2 until the realm delegates `oidc-hardcoded-claim-mapper`; where allowed, this can bypass native consent/FGAP claim issuance without an additional client policy |
 | `may-act` client-policy enforcement | Not exercised | Unqualified; no production operation or grant |
 
 Runtime `client_credentials`, authorization-code + PKCE and token-exchange requests
@@ -165,7 +173,7 @@ It must resolve to the writer's exact endpoint, public CA and native realm.
 The controller never invokes that route, but a stolen credential can; it is not
 a credential-confidential identity. The real-provider qualification must prove
 native secret-read authority and application route denial separately. On
-26.8.1, the native client-secret endpoint instead requires `manage-clients`.
+26.8.2, the native client-secret endpoint instead requires `manage-clients`.
 These application restrictions do not reduce the credential's native powers.
 The existing single-manager architecture loads these distinct credentials in
 one process/pod: compromise gives their practical union, together with any
@@ -173,6 +181,24 @@ other credentials held by the manager. Adding a separate
 inventory service would require a new authenticated freshness protocol, so
 The trust controller does not claim deployment/process isolation. See the accepted
 [dependency-reader exception](architecture/workload-identity.md#dependency-inventory-permission-boundary).
+
+## Protocol mappers from Keycloak 26.8.2
+
+Keycloak 26.8.2 reserves protocol mapper creation, update and deletion for
+callers that may manage the realm. An identity holding only `manage-clients`
+receives 403, so token claims, audiences and realm-role mappers of applications
+and service accounts stop reconciling; clients without mapper changes still do.
+Choose one prerequisite per target realm before upgrading:
+
+- keep the common profile, which already holds `manage-realm` with `manage-clients`; or
+- for a client-only identity, have a realm administrator set the realm attribute
+  `allowedProtocolMapperTypesForClientAdministrators` (Realm settings, "Allowed
+  protocol mapper types for client administrators") to the types the operator
+  reconciles: `oidc-audience-mapper,oidc-hardcoded-claim-mapper,oidc-usermodel-attribute-mapper,oidc-usermodel-realm-role-mapper`.
+
+The delegation lets every client administrator of that realm shape those claims;
+list only the types in use. The operator never sets this attribute and preserves
+it when it reconciles the realm. Keycloak 26.7.5 has no such restriction.
 
 ## Permission and capability matrix
 
@@ -186,8 +212,9 @@ roles already authorize the corresponding reads; redundant `view-*` and
 | Existing realm configuration, IAM/password/brute-force/session policy and TOTP required-action defaults | `manage-realm` | Each managed target realm | Common profile |
 | Realm roles and composite realm roles | `manage-realm` | Each managed target realm | Common profile |
 | Event/audit configuration, including default realm reconciliation | `manage-events` | Each managed target realm | Common profile |
-| Applications, client roles, protocol mappers and realm-role client scopes | `manage-clients` plus `manage-realm` for realm-role reconciliation/closure | All clients in each target realm | Common profile |
+| Applications, client roles, protocol mappers and realm-role client scopes | `manage-clients` plus `manage-realm` for realm-role reconciliation/closure and, on 26.8.2, protocol mapper writes unless the realm delegates the mapper types | All clients in each target realm | Common profile |
 | Machine/service-account clients, secret read/set/rotation | `manage-clients` | All clients in each target realm | Included in common profile; no `manage-users` needed just to create a machine client |
+| Service-account realm roles declared by `serviceAccountRealmRoles` | `manage-users` plus permission to map the role | Service-account user of each owned m2m client | Yes; only when the field is used |
 | Resource-server enablement, scopes/resources, role/client policies and scope permissions | Common profile's `manage-clients`; referenced realm roles need `view-realm` or `manage-realm` | All resource servers in target realm | No additional `manage-authorization` role needed |
 | Organization principals in resource-server permissions | `manage-clients` + explicitly provisioned `view-users` | Client authorization and user/group reads throughout the target realm | Yes; not part of the common profile |
 | Identity providers, broker trust settings and IdP mappers | `manage-identity-providers` | All providers in target realm | Yes |
@@ -211,8 +238,9 @@ are present; arbitrary source configurations remain outside this Clone subset.
 
 The operator does not provision user passwords, user membership or invitations,
 perform user impersonation, manage SMTP delivery, or manage administrative role
-bindings. Machine-client service accounts use client configuration and credentials;
-there is no service-account-user role-mapping API in normal reconciliation.
+bindings. Machine-client service accounts use client configuration and credentials.
+The only service-account-user role mappings are the realm roles a managed m2m
+`HankoApplication` declares in `serviceAccountRealmRoles`; they need `manage-users`.
 
 ### Version-dependent read authority
 
@@ -221,11 +249,11 @@ versions. **Both versions omit `systemInfo.version`** without master realm manag
 `status.keycloakVersion` can therefore be empty. An unprivileged service account
 is denied discovery on both.
 Do not grant master management simply to populate a diagnostic field.
-**26.7.5 also allows `view-clients` to read real client secrets**, while 26.8.1
+**26.7.5 also allows `view-clients` to read real client secrets**, while 26.8.2
 requires `manage-clients`. The suite verifies the returned value against the real
 secret without printing it, and rejects secret rotation for the read account on
 both versions. On 26.7.5, the built-in-role import profile is read-only for writes
-but **is not a credential-confidential identity**. Use 26.8.1 for the tested secret
+but **is not a credential-confidential identity**. Use 26.8.2 for the tested secret
 read boundary, or separately qualify a finer administration policy; do not assume
 a `view-*` role excludes secrets. Import/Observe still omits credentials from CRDs,
 logs, events and Kubernetes Secrets on both versions.
@@ -296,7 +324,7 @@ the organization writer. Use one writer for each Kubernetes/provider object.
 Existing client, resource, scope, permission and journal routes are unchanged and
 listed in the operation inventory below. `query-groups` can list groups but
 cannot supply the exact individual ownership reads: it is not a substitute for
-`view-users`. Real HTTPS tests on 26.7.5 and 26.8.1 prove this profile succeeds
+`view-users`. Real HTTPS tests on 26.7.5 and 26.8.2 prove this profile succeeds
 and that user creation/modification, group creation/hierarchy/membership writes,
 impersonation, realm creation and master-client administration are denied.
 
@@ -394,7 +422,8 @@ repairs descriptions under that same role and is denied to a no-role identity.
 Declared realm-role scope writes additionally need `manage-realm`; the legacy
 manifest migration fixture verifies this profile. `view-realm` alone does not
 permit those scope writes on the qualified versions. Optional inbound broker
-mappers still need `manage-identity-providers`.
+mappers still need `manage-identity-providers`. `serviceAccountRealmRoles` needs
+`manage-users`; without it reconciliation reports `ServiceAccountRoles=False`.
 
 Public OIDC discovery and SAML metadata GETs need no Admin API role. They use the
 configured verified CA transport, bounded gateway and no administrative bearer
@@ -515,7 +544,7 @@ not undo deleted realms or secret rotations.
 Reproduce the required CI qualification (Docker required):
 
 ```sh
-make keycloak-integration-test KEYCLOAK_VERSION=26.8.1
+make keycloak-integration-test KEYCLOAK_VERSION=26.8.2
 make keycloak-integration-test KEYCLOAK_VERSION=26.7.5
 ```
 
@@ -535,8 +564,8 @@ production database/cluster tests or proof of fine-grained admin-policy support.
 See the [qualification limits](secure-deployment.md#keycloak-compatibility).
 The observed differences are consistent with the official client-secret checks
 in [26.7.5](https://github.com/keycloak/keycloak/blob/26.7.5/services/src/main/java/org/keycloak/services/resources/admin/ClientResource.java)
-and [26.8.1](https://github.com/keycloak/keycloak/blob/26.8.1/services/src/main/java/org/keycloak/services/resources/admin/ClientResource.java),
-and native [creator grants](https://github.com/keycloak/keycloak/blob/26.8.1/services/src/main/java/org/keycloak/services/resources/admin/RealmsAdminResource.java).
+and [26.8.2](https://github.com/keycloak/keycloak/blob/26.8.2/services/src/main/java/org/keycloak/services/resources/admin/ClientResource.java),
+and native [creator grants](https://github.com/keycloak/keycloak/blob/26.8.2/services/src/main/java/org/keycloak/services/resources/admin/RealmsAdminResource.java).
 Real CI assertions, not documentation alone, define the qualified contract.
 
 ## Complete Admin API operation inventory
@@ -569,7 +598,7 @@ using the dedicated client's credentials.
 | realm-roles | GET | `/admin/realms/{realm}/roles/{role}/composites/realm` | view-realm or manage-realm |
 | clients | GET,POST | `/admin/realms/{realm}/clients` | view-clients / manage-clients |
 | clients | GET,PUT,DELETE | `/admin/realms/{realm}/clients/{client}` | view-clients / manage-clients |
-| credentials | GET | `/admin/realms/{realm}/clients/{client}/client-secret` | 26.8.1: manage-clients; 26.7.5: view-clients also exposes secrets |
+| credentials | GET | `/admin/realms/{realm}/clients/{client}/client-secret` | 26.8.2: manage-clients; 26.7.5: view-clients also exposes secrets |
 | credentials | POST | `/admin/realms/{realm}/clients/{client}/client-secret` | manage-clients |
 | client-roles | GET,POST | `/admin/realms/{realm}/clients/{client}/roles` | view-clients / manage-clients |
 | client-roles | GET,PUT,DELETE | `/admin/realms/{realm}/clients/{client}/roles/{role}` | view-clients / manage-clients |
@@ -586,8 +615,8 @@ using the dedicated client's credentials.
 | oauth-client-scopes | GET | `/admin/realms/{realm}/clients/{client}/optional-client-scopes` | view-clients or manage-clients |
 | oauth-client-scopes | PUT,DELETE | `/admin/realms/{realm}/clients/{client}/default-client-scopes/{scope}` | manage-clients |
 | oauth-client-scopes | PUT,DELETE | `/admin/realms/{realm}/clients/{client}/optional-client-scopes/{scope}` | manage-clients |
-| protocol-mappers | GET,POST | `/admin/realms/{realm}/clients/{client}/protocol-mappers/models` | view-clients / manage-clients |
-| protocol-mappers | PUT,DELETE | `/admin/realms/{realm}/clients/{client}/protocol-mappers/models/{mapper}` | manage-clients |
+| protocol-mappers | GET,POST | `/admin/realms/{realm}/clients/{client}/protocol-mappers/models` | view-clients / manage-clients; 26.8.2 writes: also manage-realm or a realm-delegated mapper type |
+| protocol-mappers | PUT,DELETE | `/admin/realms/{realm}/clients/{client}/protocol-mappers/models/{mapper}` | manage-clients; 26.8.2: also manage-realm or a realm-delegated mapper type |
 | identity-providers | GET,POST | `/admin/realms/{realm}/identity-provider/instances` | view-identity-providers / manage-identity-providers |
 | identity-providers | GET | `/admin/realms/{realm}/identity-provider/instances/{alias}` | view-identity-providers or manage-identity-providers |
 | workload-trust-flow | GET | `/admin/realms/{realm}/authentication/flows` | view-realm |
@@ -629,6 +658,7 @@ using the dedicated client's credentials.
 | bounded-delegation | GET | `/admin/realms/{realm}/clients/{client}/service-account-user` | view-clients and view-users; UID-verified software client only |
 | bounded-delegation | GET | `/admin/realms/{realm}/users/{user}/role-mappings/realm/composite` | view-users; verified software service-account ID only |
 | bounded-delegation | GET | `/admin/realms/{realm}/users/{user}/groups` | view-users; verified software service-account ID only, max=129 |
+| service-account-roles | GET,POST,DELETE | `/admin/realms/{realm}/users/{user}/role-mappings/realm` | view-users / manage-users and permission to map the realm role; service account of the owned m2m client only |
 <!-- admin-operation-contract:end -->
 
 
@@ -669,7 +699,7 @@ independently prove zero provider writes.
 
 Read-only means mutation authority is absent, not credential confidentiality:
 **Keycloak 26.7.5 view-clients can read the client-secret endpoint**, while the
-qualified 26.8.1 behavior requires manage-clients there. The operator never calls
+qualified 26.8.2 behavior requires manage-clients there. The operator never calls
 that endpoint in inventory and cannot make 26.7.5's role narrower. view-users also
 has broader visibility than the structural subset the operator actually reads.
 These are explicit native permission limitations, not extra operator behavior.
@@ -694,7 +724,7 @@ after normalized endpoint and realm UUID match the reviewed source.
 
 This is the leaf profile, not the full-family HankoImport profile above. CI tests
 actual production acquisition with separate reader/client-writer/role-writer clients
-on HTTPS 26.7.5/26.8.1. Bootstrap administration only provisions fixtures and roles.
+on HTTPS 26.7.5/26.8.2. Bootstrap administration only provisions fixtures and roles.
 Every ownership PUT is client or role metadata; no credential retrieval/rotation
 or child mutation is part of acquisition. Reader PUT and unrelated writer realm
 creation/user mutation are denied. The native 26.7.5 view-clients credential-read
@@ -724,7 +754,7 @@ explicit qualified client/ServiceAccount Manage, not during acquisition.
 | Adopted realm-role definitions/composites | view-realm, view-clients for client-composite visibility | manage-realm | Broader target-realm security/lifecycle authority is inseparable from this legacy role-definition permission. This profile cannot honestly claim target-realm DELETE/security PUT denial. It has no global realm creation or other-realm authority. |
 
 `view-clients` on the Organization profile is necessary to observe foreign client
-role mappings consistently through both reader and writer on 26.8.1; without it,
+role mappings consistently through both reader and writer on 26.8.2; without it,
 caller-dependent provider representations fail the acquisition comparison.
 It does not authorize the operator to modify those clients. The native 26.7.5
 credential-visibility limitation of view-clients remains: the inventory transport
@@ -739,7 +769,7 @@ does not use user/member reads; destructive Organization safety uses only bounde
 
 ### Dedicated HankoRole writer: target-realm exception
 
-**Adopted HankoRole Manage remains enabled.** On Keycloak 26.7.5 and 26.8.1,
+**Adopted HankoRole Manage remains enabled.** On Keycloak 26.7.5 and 26.8.2,
 `manage-realm` is the currently qualified built-in authority for creating,
 updating, deleting and composing realm-role definitions. Keycloak does not
 currently provide a qualified built-in role-definition-only permission.
@@ -796,7 +826,7 @@ from the trust writer (`manage-identity-providers` plus `view-realm`) and the
 read-only dependent inventory identity. No `manage-realm`, `manage-users`,
 `realm-admin`, impersonation, master authority or unrelated-realm authority is
 required. Real HTTPS qualification checks those excluded boundaries on 26.7.5 and
-26.8.1. The separate installed matrix exercises these identities on all six
+26.8.2. The separate installed matrix exercises these identities on all six
 supported Kubernetes/Keycloak combinations; deep migration/recovery runs on
 Kubernetes 1.37.0 with each Keycloak version. Runtime workloads obtain tokens
 without a client secret, and independent native UMA resource decisions prove
@@ -814,7 +844,7 @@ The separate `view-clients` dependent reader remains application-read-only on
 necessary metadata list/get routes and explicitly refuses credential endpoints.
 On **26.7.5 its credential can nevertheless read target-realm client secrets**;
 it is not credential-confidential. Compromising that reader can expose those
-secrets. The stricter native 26.8.1 boundary is separately qualified. No additional
+secrets. The stricter native 26.8.2 boundary is separately qualified. No additional
 role is granted to the trust writer for inventory.
 
 The existing manager shares these separate credentials in one process/pod. A

@@ -1,8 +1,75 @@
 # Changelog
 
-## 1.2.1
+## 1.2.4
 
 <!-- release-notes:start -->
+### Release overview
+
+hankoShell Operator 1.2.4 qualifies Keycloak 26.8.2 and accepts the
+bounded-delegation extension 0.1.1. Custom resources and CRDs are unchanged.
+
+### Keycloak 26.8.2
+
+- Keycloak 26.8.2 replaces 26.8.1 in the qualification window; 26.7.5 remains.
+  Existing 26.8.0 and 26.8.1 declarations stay readable.
+- Before upgrading Keycloak to 26.8.2, add the built-in `kc-admin-api` client
+  scope to the operator's credential client and to every inventory or tenant
+  connection client; without it the Admin API answers 401.
+- On 26.8.2 an identity holding only `manage-clients` can no longer write
+  protocol mappers. Grant `manage-realm` or delegate the operator's mapper types
+  in the realm settings; see [Keycloak permissions](docs/keycloak-permissions.md).
+- Keycloak 26.8.2 bounds a standard token exchange by its subject token expiry.
+
+These prerequisites come from Keycloak and apply to every operator version.
+
+### Bounded delegation
+
+- The reviewed extension 0.1.1 is accepted alongside 0.1.0-rc.2 and 0.1.0.
+
+### Dependencies
+
+- Go 1.27.4, which fixes GO-2026-6859 in `net/http`, and refreshed reviewed
+  dependencies.
+<!-- release-notes:end -->
+
+## 1.2.3
+
+### Release overview
+
+hankoShell Operator 1.2.3 lets machine-to-machine applications grant declared
+realm roles to their own service account and lets an OperatorHub installation
+wait for the administrator approval instead of exiting.
+
+### OLM installation approval
+
+- When the bundle is installed before the Subscription supplies the approved
+  contract SHA-256, the operator serves its probes only and reports the pending
+  approval; it starts no controller and opens no Kubernetes or Keycloak client.
+- Supplying the approved Subscription configuration rolls out a pod that verifies
+  the installation protections and starts.
+- Every other incomplete verification configuration still fails startup.
+- The bundle declares `minKubeVersion` 1.34.0; the qualified window remains
+  Kubernetes 1.35–1.37.
+- The chart references the Keycloak credentials Secret as optional at pod
+  creation. A started operator still refuses to run without the credentials.
+
+### Service account realm roles
+
+- Declare `serviceAccountRealmRoles` on an m2m `HankoApplication`; each role must
+  also appear in `realmRoleScopes`.
+- Only declared and previously granted roles are changed; other mappings are kept.
+- Platform-reserved roles are rejected.
+
+Using the field requires `manage-users` for the operator's Keycloak identity; see
+[Keycloak permissions](docs/keycloak-permissions.md). Applications that do not
+declare it are unchanged.
+
+### Dependencies
+
+- Kubernetes client libraries v0.37.2 and refreshed Go base image.
+
+## 1.2.1
+
 ### Release overview
 
 hankoShell Operator 1.2.1 makes declared OAuth access rights effective for
@@ -17,7 +84,6 @@ service accounts using client secrets.
 Existing scope declarations now take effect. Review their intended access
 rights and the [upgrade guidance](docs/service-account-oauth-scopes.md) before
 upgrading. Tokens already issued keep their rights until they expire.
-<!-- release-notes:end -->
 
 ## 1.2.0
 

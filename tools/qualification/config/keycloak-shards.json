@@ -22,6 +22,7 @@
     "TestRealKeycloakResourceServerAggregateAcquisition"
   ],
   "protocols": [
+    "TestRealKeycloakApplicationConsent",
     "TestRealKeycloakApplicationProtocolsAndFlows",
     "TestRealKeycloakCompatibility",
     "TestRealKeycloakDelegationPreview",
@@ -30,6 +31,7 @@
     "TestRealKeycloakPermissionProfiles",
     "TestRealKeycloakServiceAccountAuthenticationRoundTrip",
     "TestRealKeycloakServiceAccountOAuthScopes",
+    "TestRealKeycloakServiceAccountRealmRoles",
     "TestRealKeycloakStandardTokenExchange",
     "TestRealKeycloakWorkloadTrustController",
     "TestRealKeycloakWorkloadTrustRequiredInventoryPermissions"

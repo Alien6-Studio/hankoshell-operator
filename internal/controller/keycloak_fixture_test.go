@@ -368,6 +368,7 @@ func (f *keycloakFixture) serviceClient(name string) (*keycloak.Client, string) 
 		"publicClient": false, "serviceAccountsEnabled": true, "standardFlowEnabled": false,
 		"directAccessGrantsEnabled": false, "fullScopeAllowed": false,
 	}, nil)
+	f.allowAdminAPI("master", name)
 	kc, err := keycloak.NewWithTLS(f.baseURL, name, secret, f.ca)
 	if err != nil {
 		f.t.Fatal(err)
@@ -414,5 +415,44 @@ func (f *keycloakFixture) requireNoError(err error) {
 	f.t.Helper()
 	if err != nil {
 		f.t.Fatal(f.redact([]byte(fmt.Sprint(err))))
+	}
+}
+
+// operatorMapperTypes are the protocol mapper implementations reconciled by the
+// operator, plus none that it only inventories.
+var operatorMapperTypes = []string{"oidc-audience-mapper", "oidc-hardcoded-claim-mapper", "oidc-usermodel-attribute-mapper", "oidc-usermodel-realm-role-mapper"}
+
+// clientMappersRestricted reports whether the provider reserves protocol mapper
+// writes for realm managers unless the realm delegates exact mapper types.
+func (f *keycloakFixture) clientMappersRestricted() bool { return f.version != "26.7.5" }
+
+// allowClientMappers delegates the listed mapper types to client administrators
+// of realm, preserving its other attributes. Unrestricted providers need nothing.
+func (f *keycloakFixture) allowClientMappers(realm string, types ...string) {
+	f.t.Helper()
+	if !f.clientMappersRestricted() {
+		return
+	}
+	var current struct {
+		Attributes map[string]string `json:"attributes"`
+	}
+	f.admin(http.MethodGet, "/admin/realms/"+realm, nil, &current)
+	if current.Attributes == nil {
+		current.Attributes = map[string]string{}
+	}
+	current.Attributes["allowedProtocolMapperTypesForClientAdministrators"] = strings.Join(types, ",")
+	f.admin(http.MethodPut, "/admin/realms/"+realm, map[string]any{"attributes": current.Attributes}, nil)
+}
+
+// allowAdminAPI assigns the built-in Admin API scope that Keycloak 26.8.2 and
+// later require on administrative tokens. Earlier providers have no such scope.
+func (f *keycloakFixture) allowAdminAPI(realm, name string) {
+	f.t.Helper()
+	var scopes []map[string]any
+	f.admin(http.MethodGet, "/admin/realms/"+realm+"/client-scopes", nil, &scopes)
+	for _, scope := range scopes {
+		if scope["name"] == "kc-admin-api" {
+			f.admin(http.MethodPut, "/admin/realms/"+realm+"/clients/"+f.client(realm, name)["id"].(string)+"/default-client-scopes/"+scope["id"].(string), nil, nil)
+		}
 	}
 }

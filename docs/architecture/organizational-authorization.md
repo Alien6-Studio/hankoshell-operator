@@ -82,12 +82,12 @@ authority would need a separate RFC; a noun alone does not justify a 17th CRD.
 
 The committed
 [real-server experiment](../../internal/controller/keycloak_organizational_authorization_test.go)
-uses the existing digest-pinned HTTPS fixtures for **26.7.5 and 26.8.1**. It is
+uses the existing digest-pinned HTTPS fixtures for **26.7.5 and 26.8.2**. It is
 included in the full real Keycloak suite, including race checking:
 
 ```sh
 make keycloak-integration-test KEYCLOAK_VERSION=26.7.5
-make keycloak-integration-test KEYCLOAK_VERSION=26.8.1
+make keycloak-integration-test KEYCLOAK_VERSION=26.8.2
 ```
 
 To run just this characterization, set the version and use
@@ -101,9 +101,9 @@ Tokens/passwords remain in memory and are redacted; no real user is provisioned.
 The original characterization covered 26.7.5 and 26.8.0. The current matrix
 retains its authorization semantics and checks the additional subject-read
 restriction introduced in
-[26.8.1](https://github.com/keycloak/keycloak/blob/26.8.1/services/src/main/java/org/keycloak/authorization/admin/PolicyEvaluationService.java):
+[26.8.2](https://github.com/keycloak/keycloak/blob/26.8.2/services/src/main/java/org/keycloak/authorization/admin/PolicyEvaluationService.java):
 
-| Characterization | 26.7.5 | 26.8.1 |
+| Characterization | 26.7.5 | 26.8.2 |
 | --- | --- | --- |
 | Typed policy `policy/group` | groups[{id: UUID, extendChildren: boolean}], groupsClaim unset | Same |
 | Generic `policy/{id}` | Group definitions serialized in config.groups | Same |
@@ -149,7 +149,7 @@ management grants. The roles/routes tested are:
 | --- | --- | --- |
 | Client/resource-server reads, scopes/resources, policy/group CRUD, scope-permission CRUD | manage-clients | All clients/resource servers in the target realm, not a single client. |
 | GET groups/{id}, group-by-path/{path}, complete non-brief groups list with owner attributes | view-users | Users/groups throughout the target realm; not group-only read authority. |
-| POST authz/resource-server/policy/evaluate for a known fixture subject | manage-clients + view-users on 26.8.1; manage-clients on 26.7.5 | Administrative simulation requires subject-read authority on the patched server; not an operator reconciliation call or public per-user API. |
+| POST authz/resource-server/policy/evaluate for a known fixture subject | manage-clients + view-users on 26.8.2; manage-clients on 26.7.5 | Administrative simulation requires subject-read authority on the patched server; not an operator reconciliation call or public per-user API. |
 | Real UMA request | Subject's own bearer token | Runtime provider membership and the requested audience/resource/scope; no admin role. |
 | Fixture creation, membership, role mapping, rename/reparent and native Organization setup | Bootstrap only | Provisioning is not new ResourceServer authority. |
 
@@ -419,7 +419,7 @@ Unit/adversarial tests cover observed resource/action intersection, exact scope-
 coverage, overlapping alternatives, native/unknown gaps, deterministic order and
 truncation, graph cycles/depth, forged and historical status and missing optional
 reads. Kubernetes 1.35.0/1.36.2/1.37.0 qualifies bounded status admission/round-trip
-and the existing quiescent dependency watcher. HTTPS Keycloak 26.7.5/26.8.1 qualifies
+and the existing quiescent dependency watcher. HTTPS Keycloak 26.7.5/26.8.2 qualifies
 production-controller direct/descendant paths against actual UMA decisions,
 realm/client mapping/composite origins, privilege failure, Observe, native-policy
 preservation, rename/reparent and cleanup. The scanned-image installed system

@@ -7,19 +7,24 @@ post-publication community review. Machine rules live in
 [compatibility-policy.json](../tools/qualification/config/contracts/compatibility-policy.json); exact versions and immutable
 fixture checksums live only in [versions.json](../versions.json).
 
-Upstream review, 2026-10-24: Kubernetes 1.35, 1.36 and 1.37 are maintained
+Upstream review, 2026-11-29: Kubernetes 1.35, 1.36 and 1.37 are maintained
 [release series](https://kubernetes.io/releases/). Their fixture patches are
 compatibility samples; deploy current upstream security patches. Keycloak
-[26.8.1](https://www.keycloak.org/2026/10/keycloak-2681-released) supplies security
-fixes and replaces 26.8.0 in the current matrix. The retained 26.7.5 cell measures
-older-minor compatibility, not an upstream backport commitment. Existing 26.8.0
-workload declarations remain readable; new installations should use the patched provider.
+26.8.2 supplies security fixes and replaces 26.8.1 in the current matrix. Its
+[upgrade notes](https://github.com/keycloak/keycloak/blob/26.8.2/docs/documentation/upgrading/topics/changes/changes-26_8_2.adoc)
+change administrative behavior: the Admin API requires the `kc-admin-api` client
+scope, protocol mapper writes need `manage-realm` or an explicit realm delegation,
+and exchanged tokens no longer outlive their subject token. Apply the
+prerequisites in [keycloak-permissions.md](keycloak-permissions.md) before
+upgrading. The retained 26.7.5 cell measures older-minor compatibility, not an
+upstream backport commitment. Existing 26.8.0 and 26.8.1 workload declarations
+remain readable; new installations should use the patched provider.
 
 <!-- support-window:start -->
 | Component | Exact qualification versions | Default |
 | --- | --- | --- |
 | kubernetes | `1.35.0`, `1.36.2`, `1.37.0` | `1.37.0` |
-| keycloak | `26.7.5`, `26.8.1` | `26.8.1` |
+| keycloak | `26.7.5`, `26.8.2` | `26.8.2` |
 <!-- support-window:end -->
 
 ## Window rules

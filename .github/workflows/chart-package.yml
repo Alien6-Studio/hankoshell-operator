@@ -1,4 +1,4 @@
-name: Chart release
+name: Chart packaging
 on:
   workflow_dispatch:
     inputs:
@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
       actions: read
       pull-requests: read
       packages: write
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Install reviewed chart publishing and verification tools
@@ -70,7 +70,7 @@ jobs:
           python3 -m tools.bootstrap.install helm attest trivy --directory "$RUNNER_TEMP/chart-tools"
           GOBIN="$RUNNER_TEMP/chart-tools" go install "oras.land/oras/cmd/oras@$(python3 -m tools.versions get tools oras)"
           bash tools/bootstrap/install_cosign.sh "$RUNNER_TEMP/chart-tools/cosign"
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -104,7 +104,7 @@ jobs:
           python3 -m tools.release.chart_revision save --root "$RUNNER_TEMP/chart-delivery" \
             --helm "$RUNNER_TEMP/chart-tools/helm" --oras "$RUNNER_TEMP/chart-tools/oras" \
             --cosign "$RUNNER_TEMP/chart-tools/cosign" --attest "$RUNNER_TEMP/chart-tools/attest"
-      - name: Publish the chart and its complete GitHub release
+      - name: Publish the chart to the Helm registry
         run: |
           printf '%s' "$GH_TOKEN" | "$RUNNER_TEMP/chart-tools/helm" registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           python3 -m tools.release.chart_revision publish --root "$RUNNER_TEMP/chart-delivery" \

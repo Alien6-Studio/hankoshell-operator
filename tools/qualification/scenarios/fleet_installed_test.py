@@ -165,7 +165,7 @@ class Fleet(installed.Installed):
         for name, realm in [("system-operator", "managed"), ("tenant-a", "managed"), ("tenant-b", "managed-b")]:
             credential = secrets.token_hex(32)
             self.sensitive.append(credential)
-            self.api("POST", "/admin/realms/master/clients", {"clientId": name, "secret": credential,
+            self.admin_client({"clientId": name, "secret": credential,
                 "protocol": "openid-connect", "enabled": True, "publicClient": False, "serviceAccountsEnabled": True,
                 "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False})
             kc, proxy = self.client("master", name), self.client("master", realm + "-realm")
