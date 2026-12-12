@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {"kind":"HankoApplication","path":"spec.oauthConsent.optionalScopes","type":"array","bounds":{"maxItems":16},"object":{"spec":{"realmRef":"realm","clientID":"reports","type":"spa","protocol":"oidc","mode":"Manage","oauthConsent":{"required":true,"optionalScopes":[{"name":"reports:read","consentText":"Read reports"}]}}}},
+    {"kind":"HankoApplication","path":"spec.oauthConsent.optionalScopes[].name","type":"string","bounds":{"minLength":3,"maxLength":127,"pattern":"^[a-z][a-z0-9._-]{0,62}:[a-z][a-z0-9._-]{0,62}$"},"object":{"spec":{"realmRef":"realm","clientID":"reports","type":"spa","protocol":"oidc","mode":"Manage","oauthConsent":{"required":true,"optionalScopes":[{"name":"reports:read","consentText":"Read reports"}]}}}},
+    {"kind":"HankoApplication","path":"spec.oauthConsent.optionalScopes[].consentText","type":"string","bounds":{"minLength":1,"maxLength":160},"object":{"spec":{"realmRef":"realm","clientID":"reports","type":"spa","protocol":"oidc","mode":"Manage","oauthConsent":{"required":true,"optionalScopes":[{"name":"reports:read","consentText":"Read reports"}]}}}},
+    {"kind":"HankoRealm","path":"spec.oauthConsentScopes","type":"array","bounds":{"maxItems":128},"object":{"spec":{"oauthConsentScopes":[{"name":"reports:read","consentText":"Read reports","clientID":"reports"}]}}},
+    {"kind":"HankoRealm","path":"spec.oauthConsentScopes[].name","type":"string","bounds":{"minLength":3,"maxLength":127,"pattern":"^[a-z][a-z0-9._-]{0,62}:[a-z][a-z0-9._-]{0,62}$"},"object":{"spec":{"oauthConsentScopes":[{"name":"reports:read","consentText":"Read reports","clientID":"reports"}]}}},
+    {"kind":"HankoRealm","path":"spec.oauthConsentScopes[].consentText","type":"string","bounds":{"minLength":1,"maxLength":160},"object":{"spec":{"oauthConsentScopes":[{"name":"reports:read","consentText":"Read reports","clientID":"reports"}]}}},
+    {"kind":"HankoRealm","path":"spec.oauthConsentScopes[].clientID","type":"string","bounds":{"minLength":1,"maxLength":253},"object":{"spec":{"oauthConsentScopes":[{"name":"reports:read","consentText":"Read reports","clientID":"reports"}]}}}
+  ]
+}
