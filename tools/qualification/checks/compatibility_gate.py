@@ -17,30 +17,34 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def changes(before, after, path=""):
-    result = []
+PRESENCE_KEYWORDS = ("type", "format", "default", "x-kubernetes-list-type", "x-kubernetes-list-map-keys",
+                     "x-kubernetes-map-type", "x-kubernetes-preserve-unknown-fields", "nullable",
+                     "uniqueItems", "x-kubernetes-embedded-resource", "x-kubernetes-int-or-string")
+VALUE_KEYWORDS = ("pattern", "x-kubernetes-validations", "oneOf", "anyOf", "allOf", "not", "multipleOf")
+LOWER_BOUNDS = ("minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties")
+UPPER_BOUNDS = ("maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties")
 
-    def changed(rule, old, new, field=path):
-        result.append({"path": field or "$", "rule": rule, "old_hash": digest(old), "new_hash": digest(new)})
 
-    for key in ("type", "format", "default", "x-kubernetes-list-type", "x-kubernetes-list-map-keys",
-                "x-kubernetes-map-type", "x-kubernetes-preserve-unknown-fields", "nullable",
-                "uniqueItems", "x-kubernetes-embedded-resource", "x-kubernetes-int-or-string"):
+def tighter(key, old, new):
+    return new > old if key in LOWER_BOUNDS else new < old
+
+
+def keyword_changes(before, after, changed):
+    for key in PRESENCE_KEYWORDS:
         if before.get(key) != after.get(key) or (key in before) != (key in after):
             changed(key, {"present": key in before, "value": before.get(key)}, {"present": key in after, "value": after.get(key)})
-    for key in ("pattern", "x-kubernetes-validations", "oneOf", "anyOf", "allOf", "not", "multipleOf"):
+    for key in VALUE_KEYWORDS:
         if before.get(key) != after.get(key):
             changed(key, before.get(key), after.get(key))
-    for key, tighter in (("minimum", lambda old, new: new > old), ("exclusiveMinimum", lambda old, new: new > old),
-                         ("minLength", lambda old, new: new > old), ("minItems", lambda old, new: new > old),
-                         ("minProperties", lambda old, new: new > old), ("maximum", lambda old, new: new < old),
-                         ("exclusiveMaximum", lambda old, new: new < old), ("maxLength", lambda old, new: new < old),
-                         ("maxItems", lambda old, new: new < old), ("maxProperties", lambda old, new: new < old)):
-        if key in after and (key not in before or tighter(before[key], after[key])):
+    for key in LOWER_BOUNDS + UPPER_BOUNDS:
+        if key in after and (key not in before or tighter(key, before[key], after[key])):
             changed(key, before.get(key), after[key])
     old_enum, new_enum = before.get("enum"), after.get("enum")
     if new_enum is not None and (old_enum is None or any(item not in new_enum for item in old_enum)):
         changed("enum-narrowed", old_enum, new_enum)
+
+
+def property_changes(before, after, path, changed, result):
     for field in sorted(set(after.get("required", [])) - set(before.get("required", []))):
         changed("required-added", False, True, path + "." + field if path else field)
     old_properties, new_properties = before.get("properties", {}), after.get("properties", {})
@@ -54,6 +58,9 @@ def changes(before, after, path=""):
             changed("field-removed", old_properties[field], None, child)
         else:
             result.extend(changes(old_properties[field], new_properties[field], child))
+
+
+def nested_changes(before, after, path, changed, result):
     if "items" in before:
         if "items" not in after:
             changed("items-removed", before["items"], None)
@@ -64,6 +71,17 @@ def changes(before, after, path=""):
         result.extend(changes(old_map, new_map, path + "{}"))
     elif old_map != new_map:
         changed("additionalProperties", old_map, new_map)
+
+
+def changes(before, after, path=""):
+    result = []
+
+    def changed(rule, old, new, field=path):
+        result.append({"path": field or "$", "rule": rule, "old_hash": digest(old), "new_hash": digest(new)})
+
+    keyword_changes(before, after, changed)
+    property_changes(before, after, path, changed, result)
+    nested_changes(before, after, path, changed, result)
     return result
 
 
@@ -176,6 +194,32 @@ def check(root=ROOT):
     return {"state": "compared", "stable_comparisons": len(baseline["stable_schemas"])}
 
 
+def announced_notice(root, policy, notice, warning):
+    identifier = notice.get("id", "")
+    if (not re.fullmatch(r"[A-Z][A-Z0-9_-]{2,63}", identifier) or not warning or identifier not in warning
+            or identifier not in (root / "CHANGELOG.md").read_text()
+            or not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9]\d*", notice.get("review", ""))
+            or not any(r["version"] == notice.get("announced_in") and date.fromisoformat(r["published_on"]) <= date.today() for r in policy["public_releases"])):
+        return False
+    try:
+        migration = local_file(root, notice.get("migration_note"))
+    except ValueError:
+        return False
+    return migration.suffix == ".md" and bool(migration.read_text().strip())
+
+
+def version_record(root, policy, kind, version):
+    deprecated = version.get("deprecated", False)
+    warning = version.get("deprecationWarning")
+    if warning is not None and not deprecated:
+        raise ValueError("Deprecation warning without deprecated version: " + kind)
+    key = kind + "/" + version["name"]
+    if deprecated and not any(announced_notice(root, policy, notice, warning) for notice in policy["notices"]
+                              if notice.get("schema") == key and notice.get("path") == "$version"):
+        raise ValueError("Unannounced or undocumented version deprecation: " + key)
+    return {k: version.get(k) for k in ("name", "served", "storage", "deprecated", "deprecationWarning")}
+
+
 def check_versions(root, policy):
     """Refuse unimplemented multi-version conversion and unannounced deprecation."""
     result = {}
@@ -188,33 +232,7 @@ def check_versions(root, policy):
         strategy = spec.get("conversion", {}).get("strategy", "None")
         if len(storage) != 1 or not storage[0]["served"] or len(served) != 1 or strategy != "None":
             raise ValueError(spec["names"]["kind"] + ": API version changes require an explicit conversion design and migration qualification")
-        records = []
-        for version in versions:
-            deprecated = version.get("deprecated", False)
-            warning = version.get("deprecationWarning")
-            if warning is not None and not deprecated:
-                raise ValueError("Deprecation warning without deprecated version: " + spec["names"]["kind"])
-            key = spec["names"]["kind"] + "/" + version["name"]
-            if deprecated:
-                notices = [n for n in policy["notices"] if n.get("schema") == key and n.get("path") == "$version"]
-                announced = False
-                for notice in notices:
-                    identifier = notice.get("id", "")
-                    if (not re.fullmatch(r"[A-Z][A-Z0-9_-]{2,63}", identifier) or not warning or identifier not in warning
-                            or identifier not in (root / "CHANGELOG.md").read_text()
-                            or not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9]\d*", notice.get("review", ""))
-                            or not any(r["version"] == notice.get("announced_in") and date.fromisoformat(r["published_on"]) <= date.today() for r in policy["public_releases"])):
-                        continue
-                    try:
-                        migration = local_file(root, notice.get("migration_note"))
-                    except ValueError:
-                        continue
-                    announced = migration.suffix == ".md" and bool(migration.read_text().strip())
-                    if announced:
-                        break
-                if not announced:
-                    raise ValueError("Unannounced or undocumented version deprecation: " + key)
-            records.append({k: version.get(k) for k in ("name", "served", "storage", "deprecated", "deprecationWarning")})
+        records = [version_record(root, policy, spec["names"]["kind"], version) for version in versions]
         result[spec["names"]["kind"]] = {"strategy": strategy, "versions": records}
     if not result:
         raise ValueError("Missing CRD conversion inventory")
