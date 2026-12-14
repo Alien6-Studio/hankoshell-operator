@@ -186,71 +186,28 @@ func (c *Client) ObserveAuthorization(ctx context.Context, model AuthorizationMo
 
 // ReconcileAuthorization converges the Keycloak Authorization Services graph.
 // Existing same-named objects are rejected unless their IDs are present in the
-// supplied ownership set.
-//
-//nolint:gocognit,cyclop // Dependency-ordered reconciliation is intentionally explicit.
-func (c *Client) ReconcileAuthorization(ctx context.Context, model AuthorizationModel, owned AuthorizationManagedObjects) (AuthorizationState, error) { // NOSONAR -- every ownership boundary remains visible.
+// supplied ownership set. Dependency-ordered reconciliation is intentionally
+// explicit: every ownership boundary stays visible in the phase helpers, and
+// any conflict aborts before a foreign object can be adopted or deleted.
+func (c *Client) ReconcileAuthorization(ctx context.Context, model AuthorizationModel, owned AuthorizationManagedObjects) (AuthorizationState, error) {
 	clientID, enabled, serviceAccountEnabled, representation, err := c.authorizationClientState(ctx, model.Realm, model.ApplicationRef)
 	if err != nil {
 		return AuthorizationState{}, err
 	}
+	target := authorizationReconcileTarget{clientID: clientID, enabled: enabled, serviceAccountEnabled: serviceAccountEnabled, representation: representation}
 	c, err = c.authorizationWriter(ctx, model, clientID)
 	if err != nil {
 		return AuthorizationState{}, err
 	}
-	if !enabled && !serviceAccountEnabled {
-		return AuthorizationState{}, fmt.Errorf("backing application %q must enable a service account; use HankoApplication type m2m", model.ApplicationRef)
-	}
-	if owned.ResourceServerID != "" && owned.ResourceServerID != clientID {
-		return AuthorizationState{}, fmt.Errorf("%w: backing application changed", ErrAuthorizationOwnershipConflict)
-	}
-	if !boundedDelegationInProgress(ctx, model.OwnerUID) {
-		if _, err := ownedBoundedDocument(representation, model.OwnerUID); err != nil {
-			return AuthorizationState{}, err
-		}
-	}
-	if model.OwnerUID != "" {
-		journal, found, err := c.readAuthorizationOwnership(ctx, model, clientID)
-		if err != nil {
-			return AuthorizationState{}, err
-		}
-		if found {
-			owned = journal
-		} else {
-			if enabled {
-				return AuthorizationState{}, ErrAuthorizationOwnershipConflict
-			}
-			owned.ResourceServerID = clientID
-			if err := authorizationOwnershipBudget(model, owned); err != nil {
-				return AuthorizationState{}, err
-			}
-			if err := c.saveAuthorizationOwnership(ctx, model, owned); err != nil {
-				return AuthorizationState{}, err
-			}
-		}
-	}
-	if err := authorizationOwnershipBudget(model, owned); err != nil {
+	if err := checkAuthorizationReconcileTarget(ctx, model, owned, target); err != nil {
 		return AuthorizationState{}, err
 	}
-	// Only a current native journal can authorize this read-only shortcut.
-	// Delegation cleanup and phase checkpoints still use their full path.
-	attributes, _ := representation["attributes"].(map[string]any)
-	_, hasDelegation := attributes[BoundedDelegationAttribute]
-	if enabled && model.OwnerUID != "" && !hasDelegation && !boundedDelegationInProgress(ctx, model.OwnerUID) {
-		settled := AuthorizationState{ResourceServerID: clientID, ManagedObjects: owned,
-			Observation: AuthorizationObservation{Enabled: true, Complete: true}}
-		if err := c.observeAuthorizationGraph(ctx, model, &settled, owned, authorizationBase(model.Realm, clientID)); err != nil {
-			return AuthorizationState{}, err
-		}
-		// An equal desired projection does not prove that obsolete owned
-		// references have retired. Every owned entry must still be observed.
-		if !settled.Drifted && settled.Observation.Complete &&
-			len(owned.Scopes) == len(settled.Observation.Scopes) &&
-			len(owned.Resources) == len(settled.Observation.Resources) &&
-			len(owned.Policies) == len(settled.Observation.Policies) &&
-			len(owned.Permissions) == len(settled.Observation.Permissions) {
-			return settled, nil
-		}
+	owned, err = c.establishAuthorizationReconcileOwnership(ctx, model, owned, target)
+	if err != nil {
+		return AuthorizationState{}, err
+	}
+	if settled, ok, err := c.settledAuthorizationReconcile(ctx, model, owned, target); err != nil || ok {
+		return settled, err
 	}
 	ctx, err = c.authorizationAdoptionContext(ctx, model, clientID)
 	if err != nil {
@@ -261,54 +218,10 @@ func (c *Client) ReconcileAuthorization(ctx context.Context, model Authorization
 			return AuthorizationState{}, err
 		}
 	}
-	if !enabled {
-		if err := c.setAuthorizationEnabled(ctx, model.Realm, clientID, true); err != nil {
-			return AuthorizationState{}, err
-		}
-	} else if owned.ResourceServerID == "" {
-		return AuthorizationState{}, fmt.Errorf("%w: authorization is already enabled for application %q", ErrAuthorizationOwnershipConflict, model.ApplicationRef)
+	if err := c.enableAuthorizationForReconcile(ctx, model, owned, target); err != nil {
+		return AuthorizationState{}, err
 	}
-
-	progress := owned
-	progress.ResourceServerID = clientID
-	checkpoint := c.authorizationProgress(ctx, model, &progress)
-	base := authorizationBase(model.Realm, clientID)
-	scopeRefs, scopeIDs, err := c.reconcileAuthorizationScopes(ctx, base, model.Scopes, owned.Scopes, checkpoint)
-	if err != nil {
-		return AuthorizationState{ResourceServerID: clientID, ManagedObjects: progress}, err
-	}
-	resourceRefs, resourceIDs, err := c.reconcileAuthorizationResources(ctx, base, model.Resources, scopeIDs, owned.Resources, checkpoint)
-	if err != nil {
-		return AuthorizationState{ResourceServerID: clientID, ManagedObjects: progress}, err
-	}
-	policyRefs, policiesByPermission, err := c.reconcileAuthorizationPolicies(ctx, base, model, owned.Policies, checkpoint)
-	if err != nil {
-		return AuthorizationState{ResourceServerID: clientID, ManagedObjects: progress}, err
-	}
-	permissionRefs, err := c.reconcileAuthorizationPermissions(ctx, base, model.Permissions, authorizationPermissionBindings{scopeIDs: scopeIDs, resourceIDs: resourceIDs, policyIDs: policiesByPermission}, owned.Permissions, checkpoint)
-	if err != nil {
-		return AuthorizationState{ResourceServerID: clientID, ManagedObjects: progress}, err
-	}
-	for _, stale := range []struct {
-		collection string
-		owned      []AuthorizationManagedReference
-		keep       []AuthorizationManagedReference
-	}{
-		{collection: base + authorizationPermissionPath, owned: owned.Permissions, keep: permissionRefs},
-		{collection: base + authorizationPolicyPath, owned: owned.Policies, keep: policyRefs},
-		{collection: base + authorizationResourcePath, owned: owned.Resources, keep: resourceRefs},
-		{collection: base + authorizationScopePath, owned: owned.Scopes, keep: scopeRefs},
-	} {
-		if err := c.deleteStaleAuthorizationRefs(ctx, stale.collection, stale.owned, keepAuthorizationIDs(stale.keep)); err != nil {
-			return AuthorizationState{ResourceServerID: clientID, ManagedObjects: progress}, err
-		}
-	}
-
-	result := AuthorizationState{ResourceServerID: clientID, ManagedObjects: AuthorizationManagedObjects{ResourceServerID: clientID, Scopes: scopeRefs, Resources: resourceRefs, Policies: policyRefs, Permissions: permissionRefs}}
-	if err := c.saveAuthorizationOwnership(ctx, model, result.ManagedObjects); err != nil {
-		return result, err
-	}
-	return result, nil
+	return c.reconcileAuthorizationGraph(ctx, model, owned, target)
 }
 
 // DeleteAuthorizationOwned recovers provider-journal ownership and removes only
