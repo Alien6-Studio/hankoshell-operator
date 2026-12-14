@@ -71,7 +71,11 @@ rc.2, with the same initial-development contract marker and every existing
 capability guard. Operator 1.2.3 and earlier refuse 0.1.1.
 
 Later builds also accept the reviewed extension **0.1.1**, which keeps the same
-contract and adds the Keycloak 26.8.2 SDK. Other versions are refused until reviewed.
+contract and adds the Keycloak 26.8.2 SDK. Operator 1.2.4 and earlier refuse 0.1.2.
+
+Operator 1.2.5 also accepts the reviewed extension **0.1.2**, which keeps the
+software-v1 contract, grant schema and administration API unchanged.
+Other versions are refused until reviewed.
 The published operator 1.1.0 remains pinned to rc.2; use a consumer build that
 explicitly supports 0.1.0 before replacing its provider. The extension's default
 qualification source remains independently pinned in `extensions/keycloak-bounded-delegation.json`.

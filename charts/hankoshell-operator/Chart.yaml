@@ -26,6 +26,8 @@ annotations:
   artifacthub.io/changes: |
     - kind: added
       description: Reconcile optional OIDC consent scopes reserved by the realm for an interactive client.
+    - kind: changed
+      description: Accept the reviewed bounded-delegation extension 0.1.2.
   artifacthub.io/images: |
     - name: hankoshell-operator
       image: ghcr.io/alien6-studio/hankoshell-operator:1.2.5

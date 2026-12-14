@@ -17,6 +17,15 @@ issued tokens retain their permissions until they expire. Install the updated
 HankoRealm and HankoApplication CRDs before declaring permissions. See the
 [Keycloak permissions guide](docs/keycloak-permissions.md) for the required
 provider access and rollback sequence.
+
+### Bounded delegation
+
+- The reviewed extension 0.1.2 is accepted alongside 0.1.0-rc.2, 0.1.0 and
+  0.1.1. Its software-v1 contract is unchanged.
+
+### Dependencies
+
+- Go 1.27.5 and refreshed reviewed dependencies.
 <!-- release-notes:end -->
 
 ## 1.2.4

@@ -76,7 +76,7 @@ This source review is distinct from runtime qualification of that optional polic
 
 The prototype lives in the standalone
 [keycloak-bounded-delegation repository](https://github.com/Alien6-Studio/keycloak-bounded-delegation),
-with its [own proposal draft](https://github.com/Alien6-Studio/keycloak-bounded-delegation/blob/main/docs/upstream-proposal.md).
+with its [upstream discussion plan](https://github.com/Alien6-Studio/keycloak-bounded-delegation/blob/main/docs/roadmap.md).
 The operator retains only its [reviewed consumer pin](../../extensions/keycloak-bounded-delegation.json)
 and adapter; the Java implementation is no longer duplicated here. A pure Java
 policy kernel has no Kubernetes, Hanko CRD, controller or Hub dependency. A
