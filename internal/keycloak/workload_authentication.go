@@ -58,9 +58,30 @@ func (s *ClientOwnershipSnapshot) AuthenticationTargetHash(method, alias, subjec
 	return (&ClientOwnershipSnapshot{Application: a, document: d, mappers: s.mappers}).AuthenticationStateHash()
 }
 
+// FederatedWorkload names the Keycloak client of a federated service account
+// and the Kubernetes identity its federated authenticator trusts.
+type FederatedWorkload struct {
+	Realm    string
+	ClientID string
+	UID      string
+	Alias    string
+	Subject  string
+}
+
+// AuthenticatorChange is the exact before/after transition of a service
+// account authenticator.
+type AuthenticatorChange struct {
+	Method     string
+	Expected   *ClientOwnershipSnapshot
+	BeforeHash string
+	AfterHash  string
+	Enable     bool
+}
+
 // CreateFederatedServiceAccount never retrieves a native client credential.
 // A reserved UUID and durable Attempted checkpoint precede this boundary.
-func (c *Client) CreateFederatedServiceAccount(ctx context.Context, realm, clientID, uuid, uid, alias, subject string, attributes map[string]string, verify func(context.Context) error) error {
+func (c *Client) CreateFederatedServiceAccount(ctx context.Context, workload FederatedWorkload, uuid string, attributes map[string]string, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if !validFederatedCreate(uuid, uid, alias, subject, attributes) || verify == nil || verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}
@@ -118,7 +139,9 @@ func (c *Client) verifyCreatedFederatedServiceAccount(ctx context.Context, realm
 // ApplyServiceAccountAuthenticator issues a partial update after exact before
 // state checks. All scopes, grants, mapper documents and unrelated attributes
 // remain untouched. Resending serviceAccountsEnabled would add a native scope.
-func (c *Client) ApplyServiceAccountAuthenticator(ctx context.Context, realm, clientID, uid, alias, subject, method string, expected *ClientOwnershipSnapshot, beforeHash, afterHash string, enable bool, verify func(context.Context) error) error {
+func (c *Client) ApplyServiceAccountAuthenticator(ctx context.Context, workload FederatedWorkload, change AuthenticatorChange, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
+	method, expected, beforeHash, afterHash, enable := change.Method, change.Expected, change.BeforeHash, change.AfterHash, change.Enable
 	if expected == nil || verify == nil || verify(ctx) != nil || (method != federatedJWTMethod && method != clientSecretMethod) {
 		return ErrApplicationPrecondition
 	}
@@ -246,7 +269,8 @@ func (c *Client) CheckFederatedServiceAccountOwned(ctx context.Context, realm, c
 // SyncFederatedServiceAccountAttributesIfOwned updates only explicitly desired,
 // qualified generic attributes. Native authentication, ownership, scopes and
 // generated credential metadata are never included in the partial payload.
-func (c *Client) SyncFederatedServiceAccountAttributesIfOwned(ctx context.Context, realm, clientID, uid, alias, subject string, attrs map[string]string, verify func(context.Context) error) error {
+func (c *Client) SyncFederatedServiceAccountAttributesIfOwned(ctx context.Context, workload FederatedWorkload, attrs map[string]string, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if len(attrs) == 0 {
 		return nil
 	}
@@ -289,7 +313,8 @@ func qualifiedFederatedAttributeTarget(s *ClientOwnershipSnapshot, uid, alias, s
 }
 
 // DeleteFederatedServiceAccountIfOwned preserves foreign/adopted dependencies.
-func (c *Client) DeleteFederatedServiceAccountIfOwned(ctx context.Context, realm, clientID, uid, alias, subject string, expected *Application, verify func(context.Context) error) error {
+func (c *Client) DeleteFederatedServiceAccountIfOwned(ctx context.Context, workload FederatedWorkload, expected *Application, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if expected == nil || verify == nil || verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}

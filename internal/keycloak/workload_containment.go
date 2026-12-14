@@ -36,7 +36,8 @@ func federatedWorkloadEnvelope(a *Application) bool {
 // DisableFederatedWorkloadIfOwned only submits an enabled=false partial native
 // update. No credential endpoint, adoption, deletion or automatic reactivation
 // is available through this boundary. Callers recheck local authority around it.
-func (c *Client) DisableFederatedWorkloadIfOwned(ctx context.Context, realm, clientID, uid, alias, subject string, expected *Application, verify func(context.Context) error) error {
+func (c *Client) DisableFederatedWorkloadIfOwned(ctx context.Context, workload FederatedWorkload, expected *Application, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if expected == nil || verify == nil || verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}

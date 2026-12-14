@@ -45,7 +45,7 @@ func (r *HankoServiceAccountReconciler) deleteFederatedServiceAccount(ctx contex
 		return nil
 	}
 	if s.native != nil {
-		if err := s.source.client.DeleteFederatedServiceAccountIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa), s.native, verify); err != nil {
+		if err := s.source.client.DeleteFederatedServiceAccountIfOwned(ctx, federatedWorkload(sa, s), s.native, verify); err != nil {
 			return r.authenticationTransitionResult(ctx, sa, s, nil, "AuthenticationCleanupConflict")
 		}
 	}
@@ -366,7 +366,7 @@ func (r *HankoServiceAccountReconciler) createFederatedAuthentication(ctx contex
 	if err := r.saveAuthenticationJournal(ctx, sa, j, verify); err != nil {
 		return err
 	}
-	if err := s.source.client.CreateFederatedServiceAccount(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, j.ClientUUID, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa), sa.Spec.Attributes, verify); err != nil {
+	if err := s.source.client.CreateFederatedServiceAccount(ctx, federatedWorkload(sa, s), j.ClientUUID, sa.Spec.Attributes, verify); err != nil {
 		return workloadbinding.Failure("AuthenticationCreateUnconfirmed")
 	}
 	native, err := s.source.client.ReadClientOwnership(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
@@ -406,7 +406,10 @@ func (r *HankoServiceAccountReconciler) convergeNativeAuthentication(ctx context
 			return err
 		}
 	}
-	if err := s.source.client.ApplyServiceAccountAuthenticator(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa), authenticationMethod(j.DesiredMode), native, j.NativeStateHash, j.AppliedStateHash, j.DesiredMode == "Kubernetes", verify); err != nil {
+	if err := s.source.client.ApplyServiceAccountAuthenticator(ctx, federatedWorkload(sa, s), keycloak.AuthenticatorChange{
+		Method: authenticationMethod(j.DesiredMode), Expected: native,
+		BeforeHash: j.NativeStateHash, AfterHash: j.AppliedStateHash, Enable: j.DesiredMode == "Kubernetes",
+	}, verify); err != nil {
 		return workloadbinding.Failure("AuthenticationApplyUnconfirmed")
 	}
 	return nil

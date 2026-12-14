@@ -183,10 +183,20 @@ func OrganizationOwned(attributes map[string][]string, name, namespace, uid stri
 	return true
 }
 
+// OrganizationAdopter is the HankoOrganization taking over a member, with
+// its adoption receipt.
+type OrganizationAdopter struct {
+	Name      string
+	Namespace string
+	UID       string
+	Receipt   string
+}
+
 // Each member has its own checkpoint. A fresh representation must still match;
 // existing exact receipts are idempotent. The controller handles lost ACK by
 // read-back, never rollback or an unconditional second PUT.
-func (c *Client) MarkOrganizationMemberAdoption(ctx context.Context, realm string, expected *OrganizationOwnershipSnapshot, native bool, name, namespace, uid, receipt string) error {
+func (c *Client) MarkOrganizationMemberAdoption(ctx context.Context, realm string, expected *OrganizationOwnershipSnapshot, native bool, adopter OrganizationAdopter) error {
+	name, namespace, uid, receipt := adopter.Name, adopter.Namespace, adopter.UID, adopter.Receipt
 	proof, err := adoption.ParseReceipt(receipt)
 	if err != nil || proof.TargetKind != "HankoOrganization" || proof.TargetUID != uid || expected == nil {
 		return ErrAdoptionPrecondition

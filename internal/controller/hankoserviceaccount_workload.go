@@ -315,6 +315,16 @@ func nativeWorkloadClientID(a *keycloak.Application) string {
 	}
 	return a.ID
 }
+
+// federatedWorkload identifies the Keycloak client and trusted subject of a
+// workload-bound service account.
+func federatedWorkload(sa *api.HankoServiceAccount, s *serviceAccountWorkloadSnapshot) keycloak.FederatedWorkload {
+	return keycloak.FederatedWorkload{
+		Realm: sa.Spec.RealmRef, ClientID: sa.Spec.ClientID, UID: string(sa.UID),
+		Alias: s.trust.trust.Spec.KeycloakAlias, Subject: workloadSubject(sa),
+	}
+}
+
 func workloadSubject(sa *api.HankoServiceAccount) string {
 	w := workloadBindingConfiguration(sa).Workload
 	return "system:serviceaccount:" + w.Namespace + ":" + w.ServiceAccountRef
@@ -377,7 +387,7 @@ func (r *HankoServiceAccountReconciler) containInvalidWorkload(ctx context.Conte
 		}
 		return nil
 	}
-	if err := s.source.client.DisableFederatedWorkloadIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa), s.native, verify); err != nil {
+	if err := s.source.client.DisableFederatedWorkloadIfOwned(ctx, federatedWorkload(sa, s), s.native, verify); err != nil {
 		return workloadbinding.Failure("ContainmentUnconfirmed")
 	}
 	return nil
@@ -546,7 +556,7 @@ func (r *HankoServiceAccountReconciler) activateFederatedWorkload(ctx context.Co
 	if err != nil || s.native == nil || !s.native.Enabled || !keycloak.FederatedWorkloadOwned(s.native, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa)) {
 		return r.workloadAccountStatus(ctx, sa, nil, nil, "NativeAuthenticationUnconfirmed")
 	}
-	if err := s.source.client.SyncFederatedServiceAccountAttributesIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa), sa.Spec.Attributes, r.authenticationVerifier(sa, s)); err != nil {
+	if err := s.source.client.SyncFederatedServiceAccountAttributesIfOwned(ctx, federatedWorkload(sa, s), sa.Spec.Attributes, r.authenticationVerifier(sa, s)); err != nil {
 		return r.workloadAccountStatus(ctx, sa, nil, nil, "ClientAttributesUnconfirmed")
 	}
 	owner := tokenClaimOwner{kind: "HankoServiceAccount", uid: string(sa.UID), federatedAlias: s.trust.trust.Spec.KeycloakAlias, federatedSubject: workloadSubject(sa), validate: r.authenticationVerifier(sa, s), namespace: sa.Namespace, name: sa.Name, generation: sa.Generation, realm: sa.Spec.RealmRef, clientID: sa.Spec.ClientID}

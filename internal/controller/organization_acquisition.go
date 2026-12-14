@@ -199,7 +199,9 @@ func (a *organizationAcquisition) acquireCheckpoint(ctx context.Context, before 
 		return nil, candidate, "Conflict", "AdoptionOwnershipConflict"
 	}
 	if !acquired {
-		_ = a.writer.MarkOrganizationMemberAdoption(ctx, current.Spec.RealmRef, fresh, native, current.Name, current.Namespace, string(current.UID), a.receipt)
+		_ = a.writer.MarkOrganizationMemberAdoption(ctx, current.Spec.RealmRef, fresh, native, keycloak.OrganizationAdopter{
+			Name: current.Name, Namespace: current.Namespace, UID: string(current.UID), Receipt: a.receipt,
+		})
 	}
 	after, err := readOrganizationAcquisition(ctx, a.reader, a.observer, current)
 	if err != nil || !before.SameSemantics(after) || !acquisitionTargetUnchanged(ctx, a.reader, current) {
