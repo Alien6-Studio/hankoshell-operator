@@ -12,7 +12,6 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
-import signal
 import tempfile
 import time
 
@@ -287,9 +286,12 @@ class Transactions(fleet.Fleet):
         wait("distinct already-due rotation trigger", trigger_ready, 5)
         self.control("api", None, reset=True)
         self.control("keycloak", None, reset=True)
-        target, rule = ("keycloak", {"method": "POST", "path": path}) if boundary == "native_rotation" else (
-            "api", {"method": "PATCH", "path": secret_path} if boundary == "secret_output" else
-            {"method": "PATCH", "path": root_path, "annotation": ROTATION, "step": "Committed"})
+        if boundary == "native_rotation":
+            target, rule = "keycloak", {"method": "POST", "path": path}
+        elif boundary == "secret_output":
+            target, rule = "api", {"method": "PATCH", "path": secret_path}
+        else:
+            target, rule = "api", {"method": "PATCH", "path": root_path, "annotation": ROTATION, "step": "Committed"}
         self.control(target, {**rule, "action": "lost-ack"})
         self.patch("hankoserviceaccount", name, {"spec": {"secretRotationPolicy": {
             "enabled": True, "intervalDays": 30, "forceRotateAt": force}}})
@@ -484,26 +486,7 @@ def main():
     if args.output.exists():
         raise ValueError("Transaction evidence output must be fresh")
     with tempfile.TemporaryDirectory(prefix="hankoshell-transactions-private-") as directory:
-        fixture, error = Transactions(args, Path(directory)), None
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        try:
-            fixture.qualify()
-            scale.checkout(args.revision)
-        except BaseException as caught:
-            error = caught
-            fixture.report.update(complete=False, failure_type=type(caught).__name__)
-            if isinstance(caught, Exception):
-                system.diagnostics.capture(fixture, caught)
-        finally:
-            try:
-                fixture.cleanup()
-                fixture.report["cleanup_complete"] = True
-            except Exception:
-                fixture.report.update(complete=False, cleanup_complete=False)
-                error = error or RuntimeError("Disposable transaction cleanup failed")
-            args.output.write_text(native.safe_report(fixture.public_evidence(), fixture.sensitive))
-        if error:
-            raise error
+        scale.qualify_disposable(Transactions(args, Path(directory)), args.revision, args.output, "Disposable transaction cleanup failed")
 
 
 if __name__ == "__main__":

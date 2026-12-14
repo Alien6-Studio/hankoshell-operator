@@ -10,7 +10,6 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
-import signal
 import tempfile
 import time
 
@@ -206,26 +205,7 @@ def main():
     system.publication.publish.contract.security.verify(args.evidence, args.revision, system.VERSION, args.digest, args.archive)
     args.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="hankoshell-recovery-private-") as directory:
-        fixture, error = Recovery(args, Path(directory)), None
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        try:
-            fixture.qualify()
-            scale.checkout(args.revision)
-        except BaseException as caught:
-            error = caught
-            fixture.report.update(complete=False, failure_type=type(caught).__name__)
-            if isinstance(caught, Exception):
-                system.diagnostics.capture(fixture, caught)
-        finally:
-            try:
-                fixture.cleanup()
-                fixture.report["cleanup_complete"] = True
-            except Exception:
-                fixture.report.update(complete=False, cleanup_complete=False)
-                error = error or RuntimeError("Disposable recovery cleanup failed")
-            (args.output / "report.json").write_text(native.safe_report(fixture.public_evidence(), fixture.sensitive))
-        if error:
-            raise error
+        scale.qualify_disposable(Recovery(args, Path(directory)), args.revision, args.output / "report.json", "Disposable recovery cleanup failed")
 
 
 if __name__ == "__main__":

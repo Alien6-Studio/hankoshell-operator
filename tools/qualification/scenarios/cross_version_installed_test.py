@@ -47,7 +47,7 @@ def predecessor(capture, reviewed, proof):
     if proof.get("fixture_sha256") != hashlib.sha256(capture.raw).hexdigest():
         raise ValueError("Actual installed artifact does not bind the captured objects")
     fixtures = capture.get("fixtures", [])
-    if (not 1 <= len(fixtures) <= 64 or not set(capture.get("schemas", {})) == {obj.get("kind") for obj in fixtures}
+    if (not 1 <= len(fixtures) <= 64 or set(capture.get("schemas", {})) != {obj.get("kind") for obj in fixtures}
             or not set(capture.get("schemas", {})) <= {"HankoApplication", "HankoRole", "HankoResourceServer"}):
         raise ValueError("Historical fixture inventory is incomplete or unsupported")
     seen = set()
@@ -62,7 +62,7 @@ def predecessor(capture, reviewed, proof):
     pending, ordered = list(fixtures), []
     while pending:
         progressed = False
-        for obj in list(pending):
+        for obj in pending.copy():
             spec = obj["spec"]
             dependencies = set(spec.get("composites", []) + spec.get("realmRoleScopes", [])) if obj["kind"] in ("HankoRole", "HankoApplication") else set()
             blocked = any(other is not obj and (other["kind"] == "HankoRole" and other["spec"].get("name") in dependencies

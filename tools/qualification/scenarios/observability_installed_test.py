@@ -114,9 +114,9 @@ def qualify(system):
                 "pod/" + name, ":8080", ":8081", "--address", "127.0.0.1"], stdout=log, stderr=subprocess.STDOUT)
             def ports():
                 log.seek(0)
-                return dict((int(remote), int(local)) for local, remote in re.findall(rb"Forwarding from 127.0.0.1:(\d+) -> (\d+)", log.read()))
+                return {int(remote): int(local) for local, remote in re.findall(rb"Forwarding from 127.0.0.1:(\d+) -> (\d+)", log.read())}
             try:
-                fixture.wait("metrics/health forward", lambda: len(ports()) == 2, 30)
+                fixture.wait("metrics/health forward", lambda ports=ports: len(ports()) == 2, 30)
                 bound = ports()
                 metrics_url = "https://localhost:" + str(bound[8080]) + "/metrics"
                 def context(client=None):
@@ -140,7 +140,7 @@ def qualify(system):
                         raise ValueError("Authorized metrics listener did not survive refusal probes")
                 active = bool(re.search(r"^hanko_operator_leader 1(?:\.0)?$", metrics, re.M))
                 if active:
-                    fixture.wait("complete leader inventory", lambda: scrape_complete(metrics_url, context(approved)), 60)
+                    fixture.wait("complete leader inventory", lambda metrics_url=metrics_url, context=context: scrape_complete(metrics_url, context(approved)), 60)
                     if 'hanko_operator_reconcile_total{kind="HankoApplication"' not in metrics or "hanko_operator_provider_requests_total" not in metrics:
                         raise ValueError("Registered controller/provider instrumentation is absent")
                 def status(path):

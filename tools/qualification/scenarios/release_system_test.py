@@ -87,6 +87,7 @@ def qualify_source_reuse():
         return eligibility.verify_qualification(repository, revision, docs.__getitem__, git, download)
 
     def corrupt_transport(*_args):
+        # Identity sentinel: the mutation loop corrupts the raw archive for this entry.
         pass
 
     if exercise()["qualified_revision"] != tested or exercise(manual=True)["qualified_revision"] != revision:

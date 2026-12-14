@@ -277,7 +277,7 @@ class System:
         # second network. Resolve it after all network mutations, then use the
         # exact IPv4 loopback endpoint for host writes and containerd aliases.
         address = run(["docker", "port", self.registry_name, "5000/tcp"])
-        if not re.fullmatch(r"127\.0\.0\.1:[0-9]+", address):
+        if not re.fullmatch(r"127\.0\.0\.1:\d+", address, re.ASCII):
             raise ValueError("Registry must be loopback-only")
         self.registry = address
         directory = "/etc/containerd/certs.d/" + self.registry
@@ -314,7 +314,8 @@ class System:
              "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=keycloak.auth.svc",
              "-addext", "subjectAltName=DNS:keycloak.auth.svc,DNS:localhost",
              "-addext", "basicConstraints=critical,CA:true"])
-        self.http = ssl.create_default_context(cafile=str(cert))
+        self.http = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.http.load_verify_locations(cafile=str(cert))
         self.http.minimum_version = ssl.TLSVersion.TLSv1_3
         self.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "auth", "labels": {
             POD_SECURITY_KUBERNETES_IO_ENFORCE: "restricted", POD_SECURITY_KUBERNETES_IO_ENFORCE_VERSION: V1_37}}},
@@ -782,13 +783,13 @@ class System:
         pairs = (("hankoserviceaccount", "clientID", "system-adopt-m2m", before),
                  ("hankorole", "name", "system-adopt-role", role_before))
         for kind, field, value, original in pairs:
-            wait("imported lossless leaf candidate", lambda: imported(kind, field, value) is not None and
+            wait("imported lossless leaf candidate", lambda kind=kind, field=field, value=value: imported(kind, field, value) is not None and
                  imported(kind, field, value).get("status", {}).get("adoptionCandidate", {}).get("approvable") is True)
             target = imported(kind, field, value)
             name, uid = target["metadata"]["name"], target["metadata"]["uid"]
             previous_observation = target.get("status", {}).get("lastReconciled")
             self.kubectl("annotate", kind, name, "-n", "auth", "hanko.sh/reconcile-request=" + str(time.time_ns()))
-            wait("fresh installed leaf observation", lambda: self.get(kind, name).get("status", {}).get("lastReconciled") not in (None, previous_observation)
+            wait("fresh installed leaf observation", lambda kind=kind, name=name, previous_observation=previous_observation: self.get(kind, name).get("status", {}).get("lastReconciled") not in (None, previous_observation)
                  and self.get(kind, name).get("status", {}).get("adoptionCandidate", {}).get("approvable") is True)
             target = self.get(kind, name)
             candidate = target["status"]["adoptionCandidate"]
@@ -799,7 +800,7 @@ class System:
                          "hanko.sh/adoption-contract=hanko.sh/adoption-contract/v1alpha1",
                          "hanko.sh/adoption-candidate=" + candidate["candidateHash"])
             try:
-                wait("installed ownership receipt", lambda: self.get(kind, name).get("status", {}).get("adoptionReceipt", {}).get("state") == "Verified")
+                wait("installed ownership receipt", lambda kind=kind, name=name: self.get(kind, name).get("status", {}).get("adoptionReceipt", {}).get("state") == "Verified")
             except RuntimeError:
                 status = self.get(kind, name).get("status", {})
                 observed = status.get("adoptionCandidate", {})
@@ -842,7 +843,7 @@ class System:
                 raise ValueError("Imported latch allowed destructive authority")
             self.kubectl("label", kind, name, "-n", "auth", "hanko.sh/imported-by-")
             self.kubectl("annotate", kind, name, "-n", "auth", "hanko.sh/adoption-source-", "hanko.sh/adoption-contract-", "hanko.sh/adoption-candidate-")
-            wait("explicit adopted Manage", lambda: self.get(kind, name)["metadata"].get("finalizers") and self.ready(kind, name))
+            wait("explicit adopted Manage", lambda kind=kind, name=name: self.get(kind, name)["metadata"].get("finalizers") and self.ready(kind, name))
             current = self.client("managed", value) if kind == "hankoserviceaccount" else self.api("GET", base + ROLES_2 + value)
             if current["id"] != original["id"] or current.get("attributes", {}).get("locale") != ("en" if kind == "hankoserviceaccount" else ["fr"]):
                 raise ValueError("Adopted Manage lost native metadata or replaced UUID")
@@ -857,7 +858,7 @@ class System:
             self.kubectl("rollout", "restart", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth")
             self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_120S)
             if kind == "hankoserviceaccount":
-                wait("adopted service native-field repair", lambda: self.client("managed", value).get("attributes", {}).get("locale") == "fr" and self.ready(kind, name))
+                wait("adopted service native-field repair", lambda value=value, kind=kind, name=name: self.client("managed", value).get("attributes", {}).get("locale") == "fr" and self.ready(kind, name))
                 reference = self.get(kind, name)["status"]["secretRef"]["secretRef"]
                 if base64.b64decode(self.get("secret", reference["name"])["data"][reference["key"]]).decode() != credential:
                     raise ValueError("Post-Manage recovery changed the service credential")
@@ -865,16 +866,16 @@ class System:
                 if self.api("GET", base + "/clients?" + urlencode({"clientId": value})):
                     raise ValueError("Safe adopted client cleanup left its owned node")
             else:
-                wait("adopted role drift repair", lambda: self.api("GET", base + ROLES_2 + value).get("description") == "Reviewed leaf" and self.role_reconciled(name))
+                wait("adopted role drift repair", lambda value=value, name=name: self.api("GET", base + ROLES_2 + value).get("description") == "Reviewed leaf" and self.role_reconciled(name))
                 if (self.api("GET", base + ROLES_2 + value + "/composites") != role_composites_before or
                         self.api("GET", base + "/roles/system-foreign-composite") != foreign_composite):
                     raise ValueError("Adopted role lost its foreign composite")
                 self.kubectl("delete", kind, name, "-n", "auth", WAIT_FALSE)
-                wait("adopted role unproven cleanup refusal", lambda: self.cleanup_conflict(kind, name))
+                wait("adopted role unproven cleanup refusal", lambda kind=kind, name=name: self.cleanup_conflict(kind, name))
                 self.api("GET", base + ROLES_2 + value)
                 # Explicit Observe withdraws provider deletion consent.
                 self.kubectl("patch", kind, name, "-n", "auth", TYPE_MERGE, "-p", '{"spec":{"mode":"Observe"}}')
-                wait("Observe releases adopted role finalizer", lambda: not self.exists(kind, name))
+                wait("Observe releases adopted role finalizer", lambda kind=kind, name=name: not self.exists(kind, name))
                 if self.api("GET", base + ROLES_2 + value)["id"] != original["id"]:
                     raise ValueError("Observe removed or replaced the adopted role")
         if self.api("GET", base) != realm_before or self.get("hankorealm", "managed")["metadata"].get("finalizers"):
@@ -1404,7 +1405,7 @@ class System:
         for name in ("writer", "viewer"):
             self.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoRole", "metadata": {"name": "public-" + name, "namespace": "auth"},
                         "spec": {"realmRef": "managed", "name": "public-" + name}})
-            wait("public auxiliary owned role", lambda: self.role_reconciled("public-" + name))
+            wait("public auxiliary owned role", lambda name=name: self.role_reconciled("public-" + name))
         # Parent roles precede scoped clients; the resource server follows its
         # backing client. Logical fixture references are rebound explicitly.
         ordered = sorted(corpus["fixtures"], key=lambda f: {"HankoRole": 0, "HankoApplication": 1, "HankoResourceServer": 2}[f["kind"]])
@@ -1433,7 +1434,7 @@ class System:
             name = "public-" + fixture["name"]
             self.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": fixture["kind"],
                         "metadata": {"name": name, "namespace": "auth"}, "spec": spec})
-            wait("installed public corpus evaluated/applied/observed", lambda: self.iam_reconciled(fixture["kind"].lower(), name))
+            wait("installed public corpus evaluated/applied/observed", lambda fixture=fixture, name=name: self.iam_reconciled(fixture["kind"].lower(), name))
             objects.append((fixture["kind"].lower(), name))
             if fixture["kind"] == "HankoApplication" and spec.get("protocol", "oidc") == "oidc":
                 secret = self.get("secret", "hanko-app-" + spec["clientID"])["data"]["client_secret"]
@@ -1445,7 +1446,7 @@ class System:
         self.kubectl("rollout", "restart", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth")
         self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_120S)
         for kind, name in objects:
-            wait("public corpus readiness after restart", lambda: self.iam_reconciled(kind, name))
+            wait("public corpus readiness after restart", lambda kind=kind, name=name: self.iam_reconciled(kind, name))
             if self.get(kind, name)["metadata"]["uid"] != owners[(kind, name)]:
                 raise ValueError("Public corpus object was recreated")
         if any(self.client("managed", name)["id"] != identity for name, identity in before.items()):

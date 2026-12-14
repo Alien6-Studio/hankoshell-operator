@@ -50,16 +50,25 @@ STATUS_REASONS = {"Reconciled", "Observed", "ReconcileFailed", "OwnershipConflic
                   "ParentPending", "ParentNotReady", "ReadBackFailed", "CapabilityUnsupported", "ConfigurationInvalid"}
 
 
+PROFILE_SECONDS = {"smoke": 90, "scale": 300}
+
+
+def bucket(value, known):
+    if value in known:
+        return value
+    return "Other" if value else "Missing"
+
+
 def status_counts(objects):
     """Fixed buckets only: never retain remote reasons, messages or identities."""
     phases, reasons = {}, {}
     for obj in objects:
         status = obj.get("status", {})
         phase = status.get("phase")
-        phase = phase if phase in STATUS_PHASES else "Other" if phase else "Missing"
+        phase = bucket(phase, STATUS_PHASES)
         phases[phase] = phases.get(phase, 0) + 1
         reason = next((c.get("reason") for c in status.get("conditions", []) if c.get("type") == "Synced"), None)
-        reason = reason if reason in STATUS_REASONS else "Other" if reason else "Missing"
+        reason = bucket(reason, STATUS_REASONS)
         reasons[reason] = reasons.get(reason, 0) + 1
     return {"phases": phases, "synced_reasons": reasons}
 
@@ -89,7 +98,7 @@ def parameters(args):
         raise ValueError("Fixture counts exceed reviewed realm/object bounds")
     if counts["grants"] > counts["applications"] or not 1 <= args.workers <= 8:
         raise ValueError("Grants need distinct applications and workers must be 1..8")
-    seconds = args.seconds if args.seconds is not None else (90 if args.profile == "smoke" else 300 if args.profile == "scale" else 86400)
+    seconds = args.seconds if args.seconds is not None else PROFILE_SECONDS.get(args.profile, 86400)
     if not 60 <= seconds <= 604800 or args.profile == "soak" and seconds < 86400:
         raise ValueError("Soak requires at least 86400 measured seconds; short runs remain smoke/scale")
     return counts, seconds
@@ -132,6 +141,38 @@ def checkout(revision):
         raise ValueError("Scale qualification requires the exact clean source; use an isolated worktree for soak")
 
 
+def interrupt(*_):
+    raise KeyboardInterrupt()
+
+
+def dispose(fixture, report_path):
+    """Clean up the disposable environment and always write the redacted report."""
+    try:
+        fixture.cleanup()
+        fixture.report["cleanup_complete"] = True
+    except Exception:
+        fixture.report.update(complete=False, cleanup_complete=False)
+    report_path.write_text(native.safe_report(fixture.public_evidence(), fixture.sensitive))
+    return fixture.report["cleanup_complete"]
+
+
+def qualify_disposable(fixture, revision, report_path, cleanup_failure):
+    """Qualify, then dispose; the qualification failure wins over a cleanup failure."""
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        fixture.qualify()
+        checkout(revision)
+    except BaseException as caught:
+        fixture.report.update(complete=False, failure_type=type(caught).__name__)
+        if isinstance(caught, Exception):
+            system.diagnostics.capture(fixture, caught)
+        raise
+    finally:
+        cleaned = dispose(fixture, report_path)
+    if not cleaned:
+        raise RuntimeError(cleanup_failure)
+
+
 class Metrics:
     def __init__(self, fixture):
         self.fixture, self.forwards = fixture, {}
@@ -158,7 +199,8 @@ class Metrics:
         fixture.sensitive.append(key.read_text().strip())
         fixture.apply(fixture.secret("scale-metrics-server", {"tls.crt": server.read_text(), "tls.key": server_key.read_text()}),
                       fixture.secret("scale-metrics-ca", {CA_CRT: ca.read_text()}))
-        self.context = ssl.create_default_context(cafile=str(ca))
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.context.load_verify_locations(cafile=str(ca))
         self.context.minimum_version = ssl.TLSVersion.TLSv1_3
         self.context.load_cert_chain(client, client_key)
         fixture.install_values["metrics"] = {"enabled": True,
@@ -194,7 +236,7 @@ class Metrics:
                 process = subprocess.Popen([str(fixture.args.kubectl), "--kubeconfig", str(fixture.config), "port-forward", "-n", "auth", "pod/" + name,
                                             ":8080", "--address", "127.0.0.1"], stdout=stream, stderr=subprocess.STDOUT)
                 self.forwards[uid] = (process, stream, log)
-                wait("scale metrics forwarding", lambda: re.search(r"Forwarding from 127.0.0.1:(\d+)", log.read_text()), 30)
+                wait("scale metrics forwarding", lambda log=log: re.search(r"Forwarding from 127.0.0.1:(\d+)", log.read_text()), 30)
             process, _, log = self.forwards[uid]
             port = re.search(r"Forwarding from 127.0.0.1:(\d+)", log.read_text())[1]
             if process.poll() is not None:
@@ -560,26 +602,7 @@ def main():
     system.publication.publish.contract.security.verify(args.evidence, args.revision, system.VERSION, args.digest, args.archive)
     args.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="hankoshell-scale-private-") as directory:
-        fixture, error = Scale(args, Path(directory)), None
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        try:
-            fixture.qualify()
-            checkout(args.revision)
-        except BaseException as caught:
-            error = caught
-            fixture.report.update(complete=False, failure_type=type(caught).__name__)
-            if isinstance(caught, Exception):
-                system.diagnostics.capture(fixture, caught)
-        finally:
-            try:
-                fixture.cleanup()
-                fixture.report["cleanup_complete"] = True
-            except Exception:
-                fixture.report.update(complete=False, cleanup_complete=False)
-                error = error or RuntimeError("Disposable scale cleanup failed")
-            (args.output / "report.json").write_text(native.safe_report(fixture.public_evidence(), fixture.sensitive))
-        if error:
-            raise error
+        qualify_disposable(Scale(args, Path(directory)), args.revision, args.output / "report.json", "Disposable scale cleanup failed")
 
 
 if __name__ == "__main__":

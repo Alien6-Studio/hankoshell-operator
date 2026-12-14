@@ -70,7 +70,7 @@ def inspected_envelope(raw):
         if not isinstance(payload, str):
             return ""
         return base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True).decode()
-    except (ValueError, UnicodeError):
+    except ValueError:
         return ""
 
 

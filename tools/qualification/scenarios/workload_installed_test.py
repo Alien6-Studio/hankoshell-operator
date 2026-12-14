@@ -97,6 +97,12 @@ def snapshot_capture_valid(snapshot, capture, expected_name):
     return True
 
 
+def snapshot_labels(scope):
+    if scope == "unlabelled":
+        return {}
+    return {HANKO_SH_TENANT: "" if scope == "empty" else scope}
+
+
 class Installed(native.Fixture):
     def __init__(self, args, private):
         super().__init__(args, private)
@@ -859,7 +865,9 @@ class Installed(native.Fixture):
             "-days", str(getattr(self, "certificate_days", 1)), "-sha256", "-copy_extensions", "copy"])
         self.apply(self.secret("fixture-api-tls", {TLS_CRT: cert.read_text(), "tls.key": key.read_text()}))
         self.api_proxy = self.setup_proxy("fault-api", "https://kubernetes.default.svc", ca, 8444, "fixture-api-tls")
-        self.api_proxy_context = ssl.create_default_context(cafile=str(ca_path))
+        self.api_proxy_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.api_proxy_context.load_verify_locations(cafile=str(ca_path))
+        self.api_proxy_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     def configure_api_proxy(self):
         # Test-only transport configuration supplied externally after Helm install.
@@ -1072,7 +1080,7 @@ class Installed(native.Fixture):
     def snapshot_isolation(self):
         for scope in ("unlabelled", "empty", "tenant-a", "tenant-b"):
             name = "snapshot-" + scope
-            labels = {} if scope == "unlabelled" else {HANKO_SH_TENANT: "" if scope == "empty" else scope}
+            labels = snapshot_labels(scope)
             realm = object_value("HankoRealm", name, {}, labels={**labels, "hanko.sh/imported-by": "fixture-observe"})
             self.apply(realm,
                 object_value("HankoApplication", name, {"realmRef": name, "clientID": name, "type": "spa", "mode": "Observe"}, labels=labels),
@@ -1081,7 +1089,7 @@ class Installed(native.Fixture):
                 object_value("HankoKeycloakInstance", name, {"mode": "external", "adminRef": {"name": "workload-observer"}, "tlsCARef": "operator-ca"}, labels=labels))
         for scope in ("unlabelled", "empty", "tenant-a", "tenant-b"):
             name = "snapshot-" + scope
-            labels = {} if scope == "unlabelled" else {HANKO_SH_TENANT: "" if scope == "empty" else scope}
+            labels = snapshot_labels(scope)
             lost_ack = scope == "tenant-a" and self.args.deep_migration
             if lost_ack:
                 path = "/api/v1/namespaces/auth/configmaps"

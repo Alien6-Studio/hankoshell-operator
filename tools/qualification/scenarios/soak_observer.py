@@ -65,7 +65,8 @@ class Observer:
     def __init__(self, args):
         validate(args)
         self.args = args
-        self.context = ssl.create_default_context(cafile=str(SERVICE_ACCOUNT / "ca.crt"))
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.context.load_verify_locations(cafile=str(SERVICE_ACCOUNT / "ca.crt"))
         self.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.ledger = measure.Ledger()
         self.requests = 0
@@ -86,7 +87,7 @@ class Observer:
         for attempt in range(3):
             try:
                 return operation()
-            except (OSError, HTTPError, URLError) as error:
+            except OSError as error:
                 cause = error.reason if isinstance(error, URLError) else error
                 code = error.code if isinstance(error, HTTPError) else None
                 number = getattr(cause, "errno", None)
@@ -180,7 +181,7 @@ class Observer:
             if pod["spec"].get("hostNetwork") or len(pod["spec"]["containers"]) != 1:
                 raise ValueError("Qualification requires isolated operator Pods")
             uid = pod["metadata"]["uid"]
-            def scrape():
+            def scrape(pod=pod):
                 connection = PodConnection(self.args.metrics_hostname, pod["status"]["podIP"], context)
                 try:
                     connection.request("GET", "/metrics", headers={"Accept": "text/plain; version=0.0.4"})
