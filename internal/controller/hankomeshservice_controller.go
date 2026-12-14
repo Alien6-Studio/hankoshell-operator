@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
@@ -75,172 +74,42 @@ type resolvedMeshService struct {
 	egress                    []hankoshv1alpha1.ResolvedMeshServiceEgress
 }
 
-func (r *HankoMeshServiceReconciler) resolve(ctx context.Context, registration *hankoshv1alpha1.HankoMeshService) (resolvedMeshService, error) { // NOSONAR -- immutable Kubernetes identity resolution is deliberately fail closed.
-	namespaced := func(name string) types.NamespacedName {
-		return types.NamespacedName{Name: name, Namespace: registration.Namespace}
-	}
-	var tenant hankoshv1alpha1.HankoTenant
-	if err := r.Get(ctx, namespaced(registration.Spec.TenantRef), &tenant); err != nil {
-		return resolvedMeshService{}, fmt.Errorf("resolve Hanko tenant %q: %w", registration.Spec.TenantRef, err)
-	}
-	if tenant.Status.Phase != "Synced" || tenant.Status.ObservedGeneration != tenant.Generation || tenant.Status.TenantID == "" || tenant.Status.ClusterID == "" {
-		return resolvedMeshService{}, fmt.Errorf("hanko tenant %q has no Synced Hub identity for generation %d", tenant.Name, tenant.Generation)
-	}
-
-	var identity hankoshv1alpha1.HankoServiceAccount
-	identityReader := client.Reader(r.Client)
-	if r.APIReader != nil {
-		identityReader = r.APIReader
-	}
-	if err := identityReader.Get(ctx, namespaced(registration.Spec.IdentityRef), &identity); err != nil {
-		return resolvedMeshService{}, fmt.Errorf("resolve Hanko identity %q: %w", registration.Spec.IdentityRef, err)
-	}
-	bindingRevision := ""
-	if workloadbinding.KubernetesMode(&identity) {
-		if r.APIReader == nil || r.APIReader.Get(ctx, namespaced(registration.Spec.IdentityRef), &identity) != nil {
-			return resolvedMeshService{}, workloadbinding.Failure("StaleSource")
-		}
-		binding, err := r.WorkloadTrust.requireActiveWorkloadBinding(ctx, &identity)
-		if err != nil {
-			return resolvedMeshService{}, err
-		}
-		bindingRevision = binding.plan.Revision()
-		w := identity.Spec.Authentication.Kubernetes.Workload
-		if w.Namespace != registration.Namespace || w.ServiceAccountRef != registration.Spec.WorkloadServiceAccountRef {
-			return resolvedMeshService{}, workloadbinding.Failure("MeshWorkloadMismatch")
-		}
-	}
-	if identity.Status.Phase != "Ready" || identity.Status.ObservedGeneration != identity.Generation {
-		return resolvedMeshService{}, fmt.Errorf("hanko identity %q has no Ready status for generation %d", identity.Name, identity.Generation)
-	}
-	if err := validateResolvedMeshIdentifier("workload ID", identity.Spec.ClientID); err != nil {
-		return resolvedMeshService{}, err
-	}
-
-	var resourceServer hankoshv1alpha1.HankoResourceServer
-	if err := r.Get(ctx, namespaced(registration.Spec.ResourceServerRef), &resourceServer); err != nil {
-		return resolvedMeshService{}, fmt.Errorf("resolve Hanko resource server %q: %w", registration.Spec.ResourceServerRef, err)
-	}
-	if resourceServer.Status.Phase != "Ready" || resourceServer.Status.ObservedGeneration != resourceServer.Generation {
-		return resolvedMeshService{}, fmt.Errorf("hanko resource server %q has no Ready status for generation %d", resourceServer.Name, resourceServer.Generation)
-	}
-	if identity.Spec.RealmRef != resourceServer.Spec.RealmRef {
-		return resolvedMeshService{}, fmt.Errorf("hanko identity and resource server belong to different realms %q and %q", identity.Spec.RealmRef, resourceServer.Spec.RealmRef)
-	}
-	if err := validateMeshTenantOwnership(&tenant, &identity, &resourceServer); err != nil {
-		return resolvedMeshService{}, err
-	}
-	if err := validateResolvedAudience(resourceServer.Spec.Audience); err != nil {
-		return resolvedMeshService{}, err
-	}
-
-	var service corev1.Service
-	if err := r.Get(ctx, namespaced(registration.Spec.ServiceRef), &service); err != nil {
-		return resolvedMeshService{}, fmt.Errorf("resolve Kubernetes Service %q: %w", registration.Spec.ServiceRef, err)
-	}
-	if service.UID == "" {
-		return resolvedMeshService{}, fmt.Errorf("kubernetes Service %q has no immutable UID", service.Name)
-	}
-	if service.Spec.Type == corev1.ServiceTypeExternalName {
-		return resolvedMeshService{}, errors.New("externalName Services cannot be registered for Continuum transport")
-	}
-	if len(service.Spec.Selector) == 0 {
-		return resolvedMeshService{}, errors.New("registered Kubernetes Service requires a non-empty pod selector")
-	}
-	ports, err := resolveMeshPorts(registration.Spec.Ports, service.Spec.Ports)
+// resolve binds the registration to immutable Kubernetes identities. Every
+// phase fails closed: any missing, stale, ambiguous or mismatching source
+// aborts resolution instead of producing a partial result.
+func (r *HankoMeshServiceReconciler) resolve(ctx context.Context, registration *hankoshv1alpha1.HankoMeshService) (resolvedMeshService, error) {
+	tenant, err := r.resolveMeshTenant(ctx, registration)
 	if err != nil {
 		return resolvedMeshService{}, err
 	}
-	enforcementMode := registration.Spec.EnforcementMode
-	if enforcementMode == "" {
-		enforcementMode = "bidirectional"
+	identity, bindingRevision, err := r.resolveMeshIdentity(ctx, registration)
+	if err != nil {
+		return resolvedMeshService{}, err
 	}
-	if enforcementMode != "bidirectional" && enforcementMode != "ingressOnly" && enforcementMode != "egressOnly" && enforcementMode != "auditOnly" {
-		return resolvedMeshService{}, fmt.Errorf("unsupported enforcement mode %q", enforcementMode)
+	resourceServer, err := r.resolveMeshResourceServer(ctx, registration, tenant, identity)
+	if err != nil {
+		return resolvedMeshService{}, err
 	}
-	if (enforcementMode == "ingressOnly" || enforcementMode == "auditOnly") && len(registration.Spec.Egress) != 0 {
-		return resolvedMeshService{}, fmt.Errorf("%s mesh service cannot declare caller egress", enforcementMode)
+	service, ports, err := r.resolveMeshService(ctx, registration)
+	if err != nil {
+		return resolvedMeshService{}, err
+	}
+	enforcementMode, err := resolveMeshEnforcementMode(registration)
+	if err != nil {
+		return resolvedMeshService{}, err
 	}
 	resolvedEgress, err := r.resolveEgress(ctx, registration)
 	if err != nil {
 		return resolvedMeshService{}, err
 	}
-
-	var workloadAccount corev1.ServiceAccount
-	reader := client.Reader(r.Client)
-	if workloadbinding.KubernetesMode(&identity) {
-		reader = r.APIReader
+	workloadAccount, err := r.resolveMeshWorkloadAccount(ctx, registration, identity)
+	if err != nil {
+		return resolvedMeshService{}, err
 	}
-	if err := reader.Get(ctx, namespaced(registration.Spec.WorkloadServiceAccountRef), &workloadAccount); err != nil {
-		return resolvedMeshService{}, fmt.Errorf("resolve Kubernetes ServiceAccount %q: %w", registration.Spec.WorkloadServiceAccountRef, err)
+	receiverNodeUIDs, err := r.resolveMeshReceiverNodes(ctx, registration, service, workloadAccount)
+	if err != nil {
+		return resolvedMeshService{}, err
 	}
-	if workloadbinding.KubernetesMode(&identity) && string(workloadAccount.UID) != identity.Spec.Authentication.Kubernetes.Workload.ExpectedUID {
-		return resolvedMeshService{}, workloadbinding.Failure("WorkloadUIDMismatch")
-	}
-	if workloadAccount.UID == "" {
-		return resolvedMeshService{}, fmt.Errorf("kubernetes ServiceAccount %q has no immutable UID", workloadAccount.Name)
-	}
-
-	var selectedPods corev1.PodList
-	if err := r.List(ctx, &selectedPods, client.InNamespace(registration.Namespace), client.MatchingLabels(service.Spec.Selector)); err != nil {
-		return resolvedMeshService{}, fmt.Errorf("list pods selected by Kubernetes Service %q: %w", service.Name, err)
-	}
-	receiverNodeNames := make(map[string]struct{})
-	for index := range selectedPods.Items {
-		pod := &selectedPods.Items[index]
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		if pod.Spec.HostNetwork {
-			return resolvedMeshService{}, fmt.Errorf("selected pod %q uses hostNetwork and cannot receive a workload mesh identity", pod.Name)
-		}
-		accountName := pod.Spec.ServiceAccountName
-		if accountName == "" {
-			accountName = "default"
-		}
-		if accountName != workloadAccount.Name {
-			return resolvedMeshService{}, fmt.Errorf("selected pod %q uses Kubernetes ServiceAccount %q instead of %q", pod.Name, accountName, workloadAccount.Name)
-		}
-		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning || !podReady(pod) {
-			continue
-		}
-		if pod.UID == "" {
-			return resolvedMeshService{}, fmt.Errorf("selected Ready pod %q has no immutable UID", pod.Name)
-		}
-		if pod.Spec.NodeName == "" {
-			return resolvedMeshService{}, fmt.Errorf("selected Ready pod %q is not assigned to a node", pod.Name)
-		}
-		receiverNodeNames[pod.Spec.NodeName] = struct{}{}
-	}
-	if len(receiverNodeNames) > 256 {
-		return resolvedMeshService{}, errors.New("registered Service spans more than 256 Ready receiver nodes")
-	}
-	nodeNames := make([]string, 0, len(receiverNodeNames))
-	for nodeName := range receiverNodeNames {
-		nodeNames = append(nodeNames, nodeName)
-	}
-	sort.Strings(nodeNames)
-	receiverNodeUIDs := make([]string, 0, len(nodeNames))
-	seenNodeUIDs := make(map[string]struct{}, len(nodeNames))
-	for _, nodeName := range nodeNames {
-		var node corev1.Node
-		if r.NodeReader == nil {
-			return resolvedMeshService{}, errors.New("direct Kubernetes Node reader is not configured")
-		}
-		if err := r.NodeReader.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
-			return resolvedMeshService{}, fmt.Errorf("resolve Kubernetes Node %q: %w", nodeName, err)
-		}
-		if node.UID == "" {
-			return resolvedMeshService{}, fmt.Errorf("kubernetes Node %q has no immutable UID", nodeName)
-		}
-		uid := string(node.UID)
-		if _, duplicate := seenNodeUIDs[uid]; duplicate {
-			return resolvedMeshService{}, errors.New("selected receiver Nodes have a duplicate immutable UID")
-		}
-		seenNodeUIDs[uid] = struct{}{}
-		receiverNodeUIDs = append(receiverNodeUIDs, uid)
-	}
-	sort.Strings(receiverNodeUIDs)
 
 	return resolvedMeshService{
 		tenantID:                  tenant.Status.TenantID,
@@ -259,7 +128,9 @@ func (r *HankoMeshServiceReconciler) resolve(ctx context.Context, registration *
 	}, nil
 }
 
-func (r *HankoMeshServiceReconciler) resolveEgress(ctx context.Context, registration *hankoshv1alpha1.HankoMeshService) ([]hankoshv1alpha1.ResolvedMeshServiceEgress, error) { // NOSONAR -- each authorization reference is independently validated.
+// resolveEgress validates each reviewed egress reference independently and
+// fails closed on the first duplicate, unreadable or non-exact Service.
+func (r *HankoMeshServiceReconciler) resolveEgress(ctx context.Context, registration *hankoshv1alpha1.HankoMeshService) ([]hankoshv1alpha1.ResolvedMeshServiceEgress, error) {
 	if len(registration.Spec.Egress) > 64 {
 		return nil, errors.New("mesh service contains more than 64 reviewed egress Services")
 	}
@@ -271,38 +142,13 @@ func (r *HankoMeshServiceReconciler) resolveEgress(ctx context.Context, registra
 			return nil, fmt.Errorf("duplicate reviewed egress Service %s/%s", requested.Namespace, requested.ServiceRef)
 		}
 		seen[key] = struct{}{}
-		reader := client.Reader(r.Client)
-		if requested.Namespace != registration.Namespace {
-			if r.EgressReader == nil {
-				return nil, errors.New("direct Kubernetes egress Service reader is not configured")
-			}
-			reader = r.EgressReader
-		}
-		var service corev1.Service
-		if err := reader.Get(ctx, types.NamespacedName{Namespace: requested.Namespace, Name: requested.ServiceRef}, &service); err != nil {
-			return nil, fmt.Errorf("resolve reviewed egress Service %s/%s: %w", requested.Namespace, requested.ServiceRef, err)
-		}
-		if service.UID == "" {
-			return nil, fmt.Errorf("reviewed egress Service %s/%s has no immutable UID", requested.Namespace, requested.ServiceRef)
-		}
-		if service.Spec.Type == corev1.ServiceTypeExternalName || service.Spec.ClusterIP == corev1.ClusterIPNone || service.Spec.ClusterIP == "" {
-			return nil, fmt.Errorf("reviewed egress Service %s/%s requires an exact ClusterIP", requested.Namespace, requested.ServiceRef)
-		}
-		ports, err := resolveMeshPorts(requested.Ports, service.Spec.Ports)
+		egress, err := r.resolveEgressService(ctx, registration, requested)
 		if err != nil {
-			return nil, fmt.Errorf("resolve reviewed egress Service %s/%s: %w", requested.Namespace, requested.ServiceRef, err)
+			return nil, err
 		}
-		resolved = append(resolved, hankoshv1alpha1.ResolvedMeshServiceEgress{
-			Namespace: requested.Namespace, ServiceName: requested.ServiceRef,
-			ServiceUID: string(service.UID), Ports: ports,
-		})
+		resolved = append(resolved, egress)
 	}
-	sort.Slice(resolved, func(left, right int) bool {
-		if resolved[left].Namespace != resolved[right].Namespace {
-			return resolved[left].Namespace < resolved[right].Namespace
-		}
-		return resolved[left].ServiceName < resolved[right].ServiceName
-	})
+	sortResolvedEgress(resolved)
 	return resolved, nil
 }
 
@@ -339,28 +185,17 @@ func validateMeshTenantOwnership(tenant *hankoshv1alpha1.HankoTenant, identity *
 	return nil
 }
 
-func resolveMeshPorts(requested []hankoshv1alpha1.MeshServicePort, available []corev1.ServicePort) ([]hankoshv1alpha1.MeshServicePort, error) { // NOSONAR -- port resolution rejects every ambiguous mapping explicitly.
+// resolveMeshPorts rejects every ambiguous mapping: out-of-range, unsupported
+// protocol, duplicate or not exposed by the Kubernetes Service.
+func resolveMeshPorts(requested []hankoshv1alpha1.MeshServicePort, available []corev1.ServicePort) ([]hankoshv1alpha1.MeshServicePort, error) {
 	if len(requested) == 0 || len(requested) > 64 {
 		return nil, errors.New("registered service requires between 1 and 64 exact ports")
 	}
 	seen := make(map[hankoshv1alpha1.MeshServicePort]struct{}, len(requested))
 	resolved := append([]hankoshv1alpha1.MeshServicePort(nil), requested...)
 	for _, port := range requested {
-		if port.Port < 1 || port.Port > 65535 || (port.Protocol != "TCP" && port.Protocol != "UDP") {
-			return nil, fmt.Errorf("invalid registered port %s/%d", port.Protocol, port.Port)
-		}
-		if _, exists := seen[port]; exists {
-			return nil, fmt.Errorf("duplicate registered port %s/%d", port.Protocol, port.Port)
-		}
-		seen[port] = struct{}{}
-		if !slices.ContainsFunc(available, func(servicePort corev1.ServicePort) bool {
-			protocol := servicePort.Protocol
-			if protocol == "" {
-				protocol = corev1.ProtocolTCP
-			}
-			return string(protocol) == port.Protocol && servicePort.Port == port.Port
-		}) {
-			return nil, fmt.Errorf("registered port %s/%d is not exposed by the Kubernetes Service", port.Protocol, port.Port)
+		if err := validateMeshPort(port, available, seen); err != nil {
+			return nil, err
 		}
 	}
 	sort.Slice(resolved, func(left, right int) bool {
