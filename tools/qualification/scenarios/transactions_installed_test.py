@@ -43,6 +43,26 @@ def configuration_writes(state, peer, key):
             if not route.endswith("/protocol/openid-connect/token")}
 
 
+def require_no_isolated_write(provider, baseline, peer, message):
+    for key in ("peer_counts", "peer_attempted_counts"):
+        if configuration_writes(provider, peer, key) != configuration_writes(baseline, peer, key):
+            raise ValueError(message)
+
+
+class SampleClock:
+    """Track monotonic and wall sampling gaps across both partition phases."""
+    def __init__(self):
+        self.started = self.monotonic = time.monotonic()
+        self.wall = time.time()
+
+    def tick(self, evidence):
+        now, wall = time.monotonic(), time.time()
+        gap = max(scale.measure.sampling_gap(self.monotonic, now), scale.measure.sampling_gap(self.wall, wall))
+        self.monotonic, self.wall = now, wall
+        evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap), 3)
+        return now
+
+
 def process_epoch(pod):
     statuses = pod.get("status", {}).get("containerStatuses", [])
     operator = next((s for s in statuses if s.get("name") == "manager"), None)
@@ -130,6 +150,53 @@ class Transactions(fleet.Fleet):
                 "one caller-source API partition with observed natural lease expiry; not arbitrary partitions or a fencing proof",
                 "delegation apply has a separate installed HA report; not every journal, replica clock skew or production HA"])
 
+    def await_handoff(self, path, before, holder, process, lease, evidence, clock):
+        pod_name, epoch = process
+        current = holder
+        while time.monotonic() - clock.started < 120:
+            clock.tick(evidence)
+            spec = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
+            current = spec.get("holderIdentity", "")
+            evidence["samples"] += 1
+            if current and current != holder:
+                break
+            if spec.get("renewTime") != lease.get("renewTime"):
+                raise ValueError("Partitioned holder continued lease renewal")
+            evidence["old_process_observed_alive"] |= process_epoch(self.get("pod", pod_name)) == epoch
+            native_role = self.api("GET", path)
+            # Re-read around the provider read: a legitimate new leader may
+            # have acquired its lease while the administrator was observing.
+            if native_role != before and self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") == holder:
+                raise ValueError("Provider changed before lease handoff")
+            time.sleep(1)
+        return current
+
+    def hold_partition(self, name, partition, current, evidence, clock):
+        peer, baseline, partition_rule = partition
+        started = clock.started
+        recovery_deadline, recovered = time.monotonic() + 180, False
+        # Keep the original caller isolated for the complete fault interval.
+        # A quick handoff alone cannot prove absence of a delayed stale write.
+        while time.monotonic() - started < PARTITION_SECONDS:
+            clock.tick(evidence)
+            evidence["samples"] += 1
+            if self.observe_control("api").get("rule") != partition_rule:
+                raise ValueError("Caller partition ended before the required observation interval")
+            if self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") != current:
+                raise ValueError("Lease holder changed during the measured partition interval")
+            if ready_current(self.get("hankorole", name)) and time.monotonic() <= recovery_deadline:
+                recovered = True
+            if not recovered and time.monotonic() >= recovery_deadline:
+                raise ValueError("New holder did not recover within the unchanged 180-second budget")
+            require_no_isolated_write(self.observe_control("keycloak"), baseline, peer, "Isolated holder attempted a delayed provider mutation")
+            time.sleep(max(0, min(2, PARTITION_SECONDS - (time.monotonic() - started))))
+        now = clock.tick(evidence)
+        if self.observe_control("api").get("rule") != partition_rule:
+            raise ValueError("Caller partition was not retained through the final sample")
+        if not recovered:
+            raise ValueError("New holder recovery was not observed under the partition")
+        return now
+
     def lease_partition(self):
         """Isolate only the live holder; let client-go expire and replace it."""
         name, path = "ha-partition-role", "/admin/realms/managed/roles/ha-partition-role"
@@ -157,68 +224,16 @@ class Transactions(fleet.Fleet):
         baseline = self.observe_control("keycloak")
         lease = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
         self.patch("hankorole", name, {"spec": {"description": "after-partition"}})
-        started = previous = time.monotonic()
-        previous_wall = time.time()
-        current = holder
-        while time.monotonic() - started < 120:
-            now = time.monotonic()
-            gap = scale.measure.sampling_gap(previous, now)
-            wall = time.time()
-            wall_gap = scale.measure.sampling_gap(previous_wall, wall)
-            previous_wall = wall
-            previous = now
-            evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap, wall_gap), 3)
-            spec = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
-            current = spec.get("holderIdentity", "")
-            evidence["samples"] += 1
-            if current and current != holder:
-                break
-            if spec.get("renewTime") != lease.get("renewTime"):
-                raise ValueError("Partitioned holder continued lease renewal")
-            evidence["old_process_observed_alive"] |= process_epoch(self.get("pod", pod_name)) == epoch
-            native_role = self.api("GET", path)
-            # Re-read around the provider read: a legitimate new leader may
-            # have acquired its lease while the administrator was observing.
-            if native_role != before and self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") == holder:
-                raise ValueError("Provider changed before lease handoff")
-            time.sleep(1)
+        clock = SampleClock()
+        started = clock.started
+        current = self.await_handoff(path, before, holder, (pod_name, epoch), lease, evidence, clock)
         if not current or current == holder or not evidence["old_process_observed_alive"]:
             raise ValueError("No observed live-holder partition and natural lease replacement")
         evidence["leader_handoff_seconds"] = round(time.monotonic() - started, 3)
-        recovery_deadline, recovered = time.monotonic() + 180, False
-        # Keep the original caller isolated for the complete fault interval.
-        # A quick handoff alone cannot prove absence of a delayed stale write.
-        while time.monotonic() - started < PARTITION_SECONDS:
-            now, wall = time.monotonic(), time.time()
-            gap = max(scale.measure.sampling_gap(previous, now), scale.measure.sampling_gap(previous_wall, wall))
-            previous, previous_wall = now, wall
-            evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap), 3)
-            evidence["samples"] += 1
-            if self.observe_control("api").get("rule") != partition_rule:
-                raise ValueError("Caller partition ended before the required observation interval")
-            if self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") != current:
-                raise ValueError("Lease holder changed during the measured partition interval")
-            if ready_current(self.get("hankorole", name)) and time.monotonic() <= recovery_deadline:
-                recovered = True
-            if not recovered and time.monotonic() >= recovery_deadline:
-                raise ValueError("New holder did not recover within the unchanged 180-second budget")
-            provider = self.observe_control("keycloak")
-            for key in ("peer_counts", "peer_attempted_counts"):
-                if configuration_writes(provider, peer, key) != configuration_writes(baseline, peer, key):
-                    raise ValueError("Isolated holder attempted a delayed provider mutation")
-            time.sleep(max(0, min(2, PARTITION_SECONDS - (time.monotonic() - started))))
-        now, wall = time.monotonic(), time.time()
-        gap = max(scale.measure.sampling_gap(previous, now), scale.measure.sampling_gap(previous_wall, wall))
-        evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap), 3)
-        if self.observe_control("api").get("rule") != partition_rule:
-            raise ValueError("Caller partition was not retained through the final sample")
-        if not recovered:
-            raise ValueError("New holder recovery was not observed under the partition")
+        now = self.hold_partition(name, (peer, baseline, partition_rule), current, evidence, clock)
         evidence["isolated_seconds"] = round(now - started, 3)
         provider = self.observe_control("keycloak")
-        for key in ("peer_counts", "peer_attempted_counts"):
-            if configuration_writes(provider, peer, key) != configuration_writes(baseline, peer, key):
-                raise ValueError("Isolated holder attempted provider mutation after authority loss")
+        require_no_isolated_write(provider, baseline, peer, "Isolated holder attempted provider mutation after authority loss")
         new_peer = self.get("pod", current.rsplit("_", 1)[0])["status"]["podIP"]
         route = "PUT " + path
         counts = [provider.get(key, {}).get(new_peer, {}).get(route, 0) - baseline.get(key, {}).get(new_peer, {}).get(route, 0)

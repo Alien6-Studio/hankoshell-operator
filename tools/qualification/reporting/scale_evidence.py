@@ -24,6 +24,38 @@ def label(labels, key):
     return match[1] if match else None
 
 
+def sample_value(raw):
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError("Invalid numeric metric; response withheld") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("Non-finite or negative measurement")
+    return value
+
+
+def record_sample(result, name, labels, value):
+    if name in COUNTERS:
+        key = COUNTERS[name]
+        result[key] = result.get(key, 0) + value
+    elif name in GAUGES:
+        result[GAUGES[name]] = value
+    elif name == "hanko_operator_reconcile_total":
+        kind = label(labels, "kind")
+        if kind in KINDS:
+            result["reconciles"][kind] = result["reconciles"].get(kind, 0) + value
+    elif name == "hanko_operator_reconcile_duration_seconds_bucket":
+        kind, bound = label(labels, "kind"), label(labels, "le")
+        if kind in KINDS and bound:
+            buckets = result["latency"].setdefault(kind, {})
+            buckets[bound] = buckets.get(bound, 0) + value
+    else:
+        controller = label(labels, "controller")
+        if controller in KINDS.values():
+            key = "workers" if "max_concurrent" in name else "active"
+            result[key][controller] = value
+
+
 def metrics(text):
     if len(text.encode()) > 2 * 1024**2:
         raise ValueError("Metrics exceed fixture budget")
@@ -39,31 +71,7 @@ def metrics(text):
                 "hanko_operator_reconcile_total", "controller_runtime_max_concurrent_reconciles", "controller_runtime_active_workers",
                 "hanko_operator_reconcile_duration_seconds_bucket"):
             continue
-        try:
-            value = float(raw)
-        except ValueError:
-            raise ValueError("Invalid numeric metric; response withheld") from None
-        if not math.isfinite(value) or value < 0:
-            raise ValueError("Non-finite or negative measurement")
-        if name in COUNTERS:
-            key = COUNTERS[name]
-            result[key] = result.get(key, 0) + value
-        elif name in GAUGES:
-            result[GAUGES[name]] = value
-        elif name == "hanko_operator_reconcile_total":
-            kind = label(labels, "kind")
-            if kind in KINDS:
-                result["reconciles"][kind] = result["reconciles"].get(kind, 0) + value
-        elif name == "hanko_operator_reconcile_duration_seconds_bucket":
-            kind, bound = label(labels, "kind"), label(labels, "le")
-            if kind in KINDS and bound:
-                buckets = result["latency"].setdefault(kind, {})
-                buckets[bound] = buckets.get(bound, 0) + value
-        else:
-            controller = label(labels, "controller")
-            if controller in KINDS.values():
-                key = "workers" if "max_concurrent" in name else "active"
-                result[key][controller] = value
+        record_sample(result, name, labels, sample_value(raw))
     required = {"rss_bytes", "process_started", "api_requests", "provider_requests", "leader"}
     if not required <= set(result) or result["leader"] not in (0, 1):
         raise ValueError("Required process/provider/API/leader metrics are missing")
@@ -99,6 +107,35 @@ class Ledger:
         self.current_processes = set()
         self.lost_processes = 0
 
+    def accumulate(self, frame, old):
+        for key in self.counters:
+            value, previous = frame.get(key, 0), old.get(key, 0)
+            if value < previous:
+                raise ValueError("A counter reset without a new process epoch")
+            self.counters[key] += value - previous
+        for kind, value in frame["reconciles"].items():
+            previous = old.get("reconciles", {}).get(kind, 0)
+            if value < previous:
+                raise ValueError("Reconcile counter reset")
+            self.reconciles[kind] = self.reconciles.get(kind, 0) + value - previous
+        for kind, buckets in frame["latency"].items():
+            target = self.latency.setdefault(kind, {})
+            for bound, value in buckets.items():
+                previous = old.get("latency", {}).get(kind, {}).get(bound, 0)
+                if value < previous:
+                    raise ValueError("Histogram counter reset")
+                target[bound] = target.get(bound, 0) + value - previous
+
+    def check_workers(self, frame, workers):
+        for kind in WORKER_KINDS:
+            controller = KINDS[kind]
+            if frame["leader"] and frame["workers"].get(controller) != workers[kind]:
+                raise ValueError("Installed controller workers differ from requested configuration")
+            active = frame["active"].get(controller, 0)
+            if active > workers[kind]:
+                raise ValueError("Observed workers exceed configured concurrency")
+            self.peak_workers[kind] = max(self.peak_workers.get(kind, 0), active)
+
     def observe(self, frames, workers):
         if type(workers) is int:
             workers = dict.fromkeys(WORKER_KINDS, workers)
@@ -113,31 +150,8 @@ class Ledger:
             epoch = (uid, frame["process_started"])
             current.add(epoch)
             old = self.last.get(epoch, {})
-            for key in self.counters:
-                value, previous = frame.get(key, 0), old.get(key, 0)
-                if value < previous:
-                    raise ValueError("A counter reset without a new process epoch")
-                self.counters[key] += value - previous
-            for kind, value in frame["reconciles"].items():
-                previous = old.get("reconciles", {}).get(kind, 0)
-                if value < previous:
-                    raise ValueError("Reconcile counter reset")
-                self.reconciles[kind] = self.reconciles.get(kind, 0) + value - previous
-            for kind, buckets in frame["latency"].items():
-                target = self.latency.setdefault(kind, {})
-                for bound, value in buckets.items():
-                    previous = old.get("latency", {}).get(kind, {}).get(bound, 0)
-                    if value < previous:
-                        raise ValueError("Histogram counter reset")
-                    target[bound] = target.get(bound, 0) + value - previous
-            for kind in WORKER_KINDS:
-                controller = KINDS[kind]
-                if frame["leader"] and frame["workers"].get(controller) != workers[kind]:
-                    raise ValueError("Installed controller workers differ from requested configuration")
-                active = frame["active"].get(controller, 0)
-                if active > workers[kind]:
-                    raise ValueError("Observed workers exceed configured concurrency")
-                self.peak_workers[kind] = max(self.peak_workers.get(kind, 0), active)
+            self.accumulate(frame, old)
+            self.check_workers(frame, workers)
             rss += frame["rss_bytes"]
             heap += frame.get("heap_bytes", 0)
             goroutines += frame.get("goroutines", 0)
