@@ -97,6 +97,28 @@ def wait(label, check, seconds=120):
     raise diagnostics.DeadlineExceeded(label, seconds, time.monotonic() - started)
 
 
+def public_spec(fixture, aliases):
+    spec = copy.deepcopy(fixture["spec"])
+    spec["realmRef"] = "managed"
+    if fixture["kind"] == "HankoRole":
+        spec["name"] = "public-" + spec["name"]
+        spec["composites"] = ["public-" + name for name in spec.get("composites", [])]
+    elif fixture["kind"] == "HankoApplication":
+        if spec.get("protocol") == "saml":
+            spec["clientID"] = "https://public-contract.example.test/entity"
+        else:
+            spec["clientID"] = "public-" + spec["clientID"]
+        spec["realmRoleScopes"] = ["public-" + role for role in spec["realmRoleScopes"]] if "realmRoleScopes" in spec else None
+        if spec["realmRoleScopes"] is None:
+            del spec["realmRoleScopes"]
+    else:
+        spec["applicationRef"] = aliases[spec["applicationRef"]]
+        for permission in spec["permissions"]:
+            for principal in permission["principals"]:
+                principal["ref"] = aliases[principal["ref"]]
+    return spec
+
+
 class System:
     def __init__(self, args, private):
         self.args, self.private = args, private
@@ -1401,47 +1423,7 @@ class System:
         if self.client(realm, "reviewed-api")["id"] != backing["id"] or self.api("GET", base) != realm_before:
             raise ValueError("Child cleanup replaced the client or changed the external realm")
 
-    def public_contract_corpus(self):
-        path = ROOT / "internal/iamconformance/testdata/public-initial/corpus.json"
-        corpus = json.loads(path.read_text())
-        aliases = {"portal": "public-application-oidc", "api": "public-application-m2m", "reader": "public-role-composite"}
-        for name in ("writer", "viewer"):
-            self.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoRole", "metadata": {"name": "public-" + name, "namespace": "auth"},
-                        "spec": {"realmRef": "managed", "name": "public-" + name}})
-            wait("public auxiliary owned role", lambda name=name: self.role_reconciled("public-" + name))
-        # Parent roles precede scoped clients; the resource server follows its
-        # backing client. Logical fixture references are rebound explicitly.
-        ordered = sorted(corpus["fixtures"], key=lambda f: {"HankoRole": 0, "HankoApplication": 1, "HankoResourceServer": 2}[f["kind"]])
-        objects = []
-        clients = []
-        for fixture in ordered:
-            spec = copy.deepcopy(fixture["spec"])
-            spec["realmRef"] = "managed"
-            if fixture["kind"] == "HankoRole":
-                spec["name"] = "public-" + spec["name"]
-                spec["composites"] = ["public-" + name for name in spec.get("composites", [])]
-            elif fixture["kind"] == "HankoApplication":
-                if spec.get("protocol") == "saml":
-                    spec["clientID"] = "https://public-contract.example.test/entity"
-                else:
-                    spec["clientID"] = "public-" + spec["clientID"]
-                spec["realmRoleScopes"] = ["public-" + role for role in spec["realmRoleScopes"]] if "realmRoleScopes" in spec else None
-                if spec["realmRoleScopes"] is None:
-                    del spec["realmRoleScopes"]
-                clients.append(spec["clientID"])
-            else:
-                spec["applicationRef"] = aliases[spec["applicationRef"]]
-                for permission in spec["permissions"]:
-                    for principal in permission["principals"]:
-                        principal["ref"] = aliases[principal["ref"]]
-            name = "public-" + fixture["name"]
-            self.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": fixture["kind"],
-                        "metadata": {"name": name, "namespace": "auth"}, "spec": spec})
-            wait("installed public corpus evaluated/applied/observed", lambda fixture=fixture, name=name: self.iam_reconciled(fixture["kind"].lower(), name))
-            objects.append((fixture["kind"].lower(), name))
-            if fixture["kind"] == "HankoApplication" and spec.get("protocol", "oidc") == "oidc":
-                secret = self.get("secret", "hanko-app-" + spec["clientID"])["data"]["client_secret"]
-                self.sensitive.append(base64.b64decode(secret).decode())
+    def verify_public_restart(self, ordered, objects, clients):
         before = {client: self.client("managed", client)["id"] for client in clients}
         owners = {(kind, name): self.get(kind, name)["metadata"]["uid"] for kind, name in objects}
         role_id = self.api("GET", "/admin/realms/managed/roles/public-reader")["id"]
@@ -1460,12 +1442,42 @@ class System:
         journal = json.loads(self.client("managed", "public-api")["attributes"][HANKO_SH_RESOURCE_SERVER_OWNERSHIP])
         if journal != journal_before or journal["ownerUID"] != owners[("hankoresourceserver", "public-resource-server")]:
             raise ValueError("Public authorization UID ownership changed")
+        self.verify_public_applications(ordered, owners)
+
+    def verify_public_applications(self, ordered, owners):
         for fixture in ordered:
             if fixture["kind"] == "HankoApplication":
                 client_id = "https://public-contract.example.test/entity" if fixture["spec"].get("protocol") == "saml" else "public-" + fixture["spec"]["clientID"]
                 owner = owners[("hankoapplication", "public-" + fixture["name"])]
                 if self.client("managed", client_id).get("attributes", {}).get("hanko.sh/application-owner") != owner:
                     raise ValueError("Public application UID ownership changed")
+
+    def public_contract_corpus(self):
+        path = ROOT / "internal/iamconformance/testdata/public-initial/corpus.json"
+        corpus = json.loads(path.read_text())
+        aliases = {"portal": "public-application-oidc", "api": "public-application-m2m", "reader": "public-role-composite"}
+        for name in ("writer", "viewer"):
+            self.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoRole", "metadata": {"name": "public-" + name, "namespace": "auth"},
+                        "spec": {"realmRef": "managed", "name": "public-" + name}})
+            wait("public auxiliary owned role", lambda name=name: self.role_reconciled("public-" + name))
+        # Parent roles precede scoped clients; the resource server follows its
+        # backing client. Logical fixture references are rebound explicitly.
+        ordered = sorted(corpus["fixtures"], key=lambda f: {"HankoRole": 0, "HankoApplication": 1, "HankoResourceServer": 2}[f["kind"]])
+        objects = []
+        clients = []
+        for fixture in ordered:
+            spec = public_spec(fixture, aliases)
+            name = "public-" + fixture["name"]
+            self.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": fixture["kind"],
+                        "metadata": {"name": name, "namespace": "auth"}, "spec": spec})
+            wait("installed public corpus evaluated/applied/observed", lambda fixture=fixture, name=name: self.iam_reconciled(fixture["kind"].lower(), name))
+            objects.append((fixture["kind"].lower(), name))
+            if fixture["kind"] == "HankoApplication":
+                clients.append(spec["clientID"])
+            if fixture["kind"] == "HankoApplication" and spec.get("protocol", "oidc") == "oidc":
+                secret = self.get("secret", "hanko-app-" + spec["clientID"])["data"]["client_secret"]
+                self.sensitive.append(base64.b64decode(secret).decode())
+        self.verify_public_restart(ordered, objects, clients)
         self.public_corpus_evidence = {"fixture_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "fixtures": len(objects),
             "restart_preserves_native_identity": True, "cross_release": corpus["limitation"]}
         print("System: public contract corpus and restart passed; cross-release: " + corpus["limitation"], flush=True)
