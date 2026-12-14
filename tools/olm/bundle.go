@@ -105,7 +105,7 @@ func clusterServiceVersion(chart *chartSource, opts options) (map[string]any, er
 	annotations := map[string]string{
 		"capabilities": "Basic Install", "categories": "Security", "containerImage": opts.image,
 		"operatorhub.io/ui-metadata-max-k8s-version": "1.37",
-		"repository": "https://github.com/Alien6-Studio/hankoshell-operator", "support": "Alien6 Studio",
+		"repository": "https://github.com/Alien6-Studio/hankoshell-operator", "support": providerName,
 		"alm-examples": string(examples), "operatorframework.io/suggested-namespace": defaultNamespace,
 		"operators.operatorframework.io/arch.amd64": "supported", "operators.operatorframework.io/arch.arm64": "supported",
 		"operators.operatorframework.io/os.linux": "supported",
@@ -113,8 +113,8 @@ func clusterServiceVersion(chart *chartSource, opts options) (map[string]any, er
 	spec := map[string]any{
 		"displayName": "hankoShell Operator", "description": bundleDescription,
 		"version": chart.Version, "minKubeVersion": "1.34.0", "maturity": "alpha",
-		"provider":    map[string]string{"name": "Alien6 Studio", "url": "https://hanko.sh"},
-		"maintainers": []any{map[string]string{"name": "Alien6 Studio", "email": "contact@alien6.com"}},
+		"provider":    map[string]string{"name": providerName, "url": "https://hanko.sh"},
+		"maintainers": []any{map[string]string{"name": providerName, "email": "contact@alien6.com"}},
 		"keywords":    []string{"keycloak", "iam", "oidc", "gitops"}, "license": "Apache-2.0",
 		"links":                     []any{map[string]string{"name": "Documentation", "url": "https://github.com/Alien6-Studio/hankoshell-operator/blob/main/docs/operatorhub.md"}, map[string]string{"name": "Source", "url": "https://github.com/Alien6-Studio/hankoshell-operator"}},
 		"icon":                      []any{map[string]string{"base64data": base64.StdEncoding.EncodeToString(icon), "mediatype": "image/svg+xml"}},
@@ -166,3 +166,5 @@ func administratorObject(source *unstructured.Unstructured) *unstructured.Unstru
 	object.SetAnnotations(nil)
 	return object
 }
+
+const providerName = "Alien6 Studio"

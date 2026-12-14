@@ -16,8 +16,13 @@ func EventMessages() map[string]string {
 	return result
 }
 
+const (
+	tenantRefusedMessage = "Tenant reconciliation refused; inspect condition reason"
+	fleetRefusedMessage  = "Fleet reconciliation refused; inspect condition reason"
+)
+
 var eventMessages = map[string]string{
-	"TenantClientUnavailable": "Tenant reconciliation refused; inspect condition reason",
+	"TenantClientUnavailable": tenantRefusedMessage,
 
 	"DecommissionExpired":          "Tenant decommission expired; inspect condition reason",
 	"AgentUpdateFailed":            "Tenant reconciliation refused; inspect condition reason",
@@ -39,7 +44,7 @@ var eventMessages = map[string]string{
 	"HubTokenMissing":              "Tenant reconciliation refused; inspect condition reason",
 	"MeshPolicyFetchFailed":        "Tenant reconciliation refused; inspect condition reason",
 	"MeshPolicyProjectionFailed":   "Tenant reconciliation refused; inspect condition reason",
-	"MeshPolicyStatusReportFailed": "Tenant reconciliation refused; inspect condition reason",
+	"MeshPolicyStatusReportFailed": tenantRefusedMessage,
 	"MeshRegistrationInvalid":      "Tenant reconciliation refused; inspect condition reason",
 
 	"FleetPlanApplied":                    "Fleet signed plan applied",
@@ -52,7 +57,7 @@ var eventMessages = map[string]string{
 	"FleetCacheTooLarge":                  "Fleet reconciliation refused; inspect condition reason",
 	"FleetCacheWriteFailed":               "Fleet reconciliation refused; inspect condition reason",
 	"FleetCapabilitiesUnsupported":        "Fleet reconciliation refused; inspect condition reason",
-	"FleetCapabilityInventoryUnavailable": "Fleet reconciliation refused; inspect condition reason",
+	"FleetCapabilityInventoryUnavailable": fleetRefusedMessage,
 	"FleetCapabilityRefused":              "Fleet reconciliation refused; inspect condition reason",
 	"FleetCapabilityUnsupported":          "Fleet reconciliation refused; inspect condition reason",
 	"FleetCheckpointInvalid":              "Fleet reconciliation refused; inspect condition reason",

@@ -249,23 +249,7 @@ func (d *KeycloakDriver) observeServiceAccountRoles(ctx context.Context, p Plan,
 }
 func (d *KeycloakDriver) observeMappers(ctx context.Context, p Plan, o *observedApplication, mappers []keycloak.ProtocolMapper) error {
 	for _, mapper := range mappers {
-		qualified := keycloak.QualifiedAdoptionMapper(mapper) || mapper.Config[OwnerAttribute] == p.resolved.Owner && p.resolved.Owner != "" || !o.Adopted && representedLegacyMapper(mapper, p)
-		mapper = keycloak.CanonicalProtocolMapper(mapper)
-		if o.Adopted && mapper.Config[OwnerAttribute] == p.resolved.Owner && p.resolved.Owner != "" {
-			if !projectAdoptedMapperLiteral(&mapper, p) {
-				o.Complete = false
-			}
-		}
-		if !qualified {
-			mapper.Config = nil
-			o.Complete = false
-		}
-		mapper.ID = ""
-		mapper.Config = observedMapperConfig(mapper.Config, p.resolved.Owner)
-		if !sanitizeObservedConfig(mapper.Config) {
-			o.Complete = false
-		}
-		o.Mappers = append(o.Mappers, mapper)
+		observeProtocolMapper(p, o, mapper)
 	}
 	slices.SortFunc(o.Mappers, func(a, b keycloak.ProtocolMapper) int { return strings.Compare(a.Name, b.Name) })
 	for _, expected := range p.resolved.IdentityMappers {
@@ -277,6 +261,26 @@ func (d *KeycloakDriver) observeMappers(ctx context.Context, p Plan, o *observed
 		return strings.Compare(a.IdentityProviderAlias+"/"+a.Name, b.IdentityProviderAlias+"/"+b.Name)
 	})
 	return nil
+}
+
+func observeProtocolMapper(p Plan, o *observedApplication, mapper keycloak.ProtocolMapper) {
+	qualified := keycloak.QualifiedAdoptionMapper(mapper) || mapper.Config[OwnerAttribute] == p.resolved.Owner && p.resolved.Owner != "" || !o.Adopted && representedLegacyMapper(mapper, p)
+	mapper = keycloak.CanonicalProtocolMapper(mapper)
+	if o.Adopted && mapper.Config[OwnerAttribute] == p.resolved.Owner && p.resolved.Owner != "" {
+		if !projectAdoptedMapperLiteral(&mapper, p) {
+			o.Complete = false
+		}
+	}
+	if !qualified {
+		mapper.Config = nil
+		o.Complete = false
+	}
+	mapper.ID = ""
+	mapper.Config = observedMapperConfig(mapper.Config, p.resolved.Owner)
+	if !sanitizeObservedConfig(mapper.Config) {
+		o.Complete = false
+	}
+	o.Mappers = append(o.Mappers, mapper)
 }
 
 // The legacy UUID/observation migration can represent a locally declared typed
@@ -299,17 +303,19 @@ func representedLegacyMapper(mapper keycloak.ProtocolMapper, p Plan) bool {
 // A provider's current literal claim value is not automatically public merely
 // because its mapper is owned. Only the already-declared literal is observable;
 // all other values share a fixed incomplete projection, never a secret hash.
+const claimValueKey = "claim.value"
+
 func projectAdoptedMapperLiteral(mapper *keycloak.ProtocolMapper, p Plan) bool {
-	value, present := mapper.Config["claim.value"]
+	value, present := mapper.Config[claimValueKey]
 	if !present {
 		return true
 	}
 	for _, expected := range p.resolved.Mappers {
-		if expected.Name == mapper.Name && expected.ProtocolMapper == mapper.ProtocolMapper && expected.Config["claim.value"] == value {
+		if expected.Name == mapper.Name && expected.ProtocolMapper == mapper.ProtocolMapper && expected.Config[claimValueKey] == value {
 			return true
 		}
 	}
-	mapper.Config["claim.value"] = "<different-from-intent>"
+	mapper.Config[claimValueKey] = "<different-from-intent>"
 	return false
 }
 func (d *KeycloakDriver) observeIdentityMapper(ctx context.Context, p Plan, o *observedApplication, expected keycloak.IdentityProviderMapper) error {

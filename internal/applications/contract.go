@@ -145,6 +145,15 @@ func Normalize(i Intent) Intent {
 	if len(result.ServiceAccountRealmRoles) > 0 {
 		result.ServiceAccountRealmRoles = stringSet(result.ServiceAccountRealmRoles)
 	}
+	normalizeIntentDefaults(&result)
+	slices.SortFunc(result.Roles, func(a, b Role) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(result.Claims, func(a, b Claim) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(result.IdentityMappings, func(a, b IdentityMapping) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(result.Projections, func(a, b Projection) int { return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name) })
+	ensureIntentSlices(&result)
+	return result
+}
+func normalizeIntentDefaults(result *Intent) {
 	for n := range result.Claims {
 		if result.Claims[n].JSONType == "" {
 			result.Claims[n].JSONType = "String"
@@ -164,10 +173,8 @@ func Normalize(i Intent) Intent {
 			result.SAML.NameIDFormat = "persistent"
 		}
 	}
-	slices.SortFunc(result.Roles, func(a, b Role) int { return strings.Compare(a.Name, b.Name) })
-	slices.SortFunc(result.Claims, func(a, b Claim) int { return strings.Compare(a.Name, b.Name) })
-	slices.SortFunc(result.IdentityMappings, func(a, b IdentityMapping) int { return strings.Compare(a.Name, b.Name) })
-	slices.SortFunc(result.Projections, func(a, b Projection) int { return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name) })
+}
+func ensureIntentSlices(result *Intent) {
 	if result.Roles == nil {
 		result.Roles = []Role{}
 	}
@@ -180,7 +187,6 @@ func Normalize(i Intent) Intent {
 	if result.Projections == nil {
 		result.Projections = []Projection{}
 	}
-	return result
 }
 func stringSet(values []string) []string {
 	result := append([]string{}, values...)

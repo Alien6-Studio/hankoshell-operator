@@ -123,7 +123,7 @@ func (d *Delivery) cleanupAuthority(ctx context.Context, app *api.HankoApplicati
 	if err != nil || string(sa.UID) != r.WorkloadUID {
 		return failure("CleanupConflict")
 	}
-	if string(target.GetUID()) != uid || target.GetAnnotations()["hanko.sh/runtime-source-uid"] != string(app.UID) || target.GetAnnotations()["hanko.sh/runtime-delivered-binding"] != r.Binding.Name {
+	if string(target.GetUID()) != uid || target.GetAnnotations()[sourceUIDAnnotation] != string(app.UID) || target.GetAnnotations()["hanko.sh/runtime-delivered-binding"] != r.Binding.Name {
 		return failure("CleanupConflict")
 	}
 	if err := authorized(target, app, r.Binding, r.WorkloadUID, kind); err != nil {
@@ -139,7 +139,7 @@ func (d *Delivery) cleanupMetadata(ctx context.Context, app *api.HankoApplicatio
 		}
 		return failure("CleanupConflict")
 	}
-	if _, exists := target.Data[MetadataKey]; !exists && target.Annotations["hanko.sh/runtime-source-uid"] == "" {
+	if _, exists := target.Data[MetadataKey]; !exists && target.Annotations[sourceUIDAnnotation] == "" {
 		return nil
 	}
 	if err := d.cleanupAuthority(ctx, app, r, &target, r.ConfigMapUID, "metadata"); err != nil {
@@ -161,7 +161,7 @@ func (d *Delivery) cleanupCredential(ctx context.Context, app *api.HankoApplicat
 		}
 		return failure("CleanupConflict")
 	}
-	if _, exists := target.Data[CredentialKey]; !exists && target.Annotations["hanko.sh/runtime-source-uid"] == "" {
+	if _, exists := target.Data[CredentialKey]; !exists && target.Annotations[sourceUIDAnnotation] == "" {
 		return nil
 	}
 	if err := d.cleanupAuthority(ctx, app, r, &target, r.SecretUID, "credentials"); err != nil {
@@ -177,8 +177,11 @@ func (d *Delivery) cleanupCredential(ctx context.Context, app *api.HankoApplicat
 }
 func clearDeliveredAnnotations(target client.Object) {
 	annotations := target.GetAnnotations()
-	for _, key := range []string{"hanko.sh/runtime-schema", "hanko.sh/runtime-source-uid", "hanko.sh/runtime-delivered-binding", "hanko.sh/runtime-source-generation", "hanko.sh/runtime-applied-plan-hash", RevisionAnnotation, "hanko.sh/runtime-metadata-hash"} {
+	for _, key := range []string{"hanko.sh/runtime-schema", sourceUIDAnnotation, "hanko.sh/runtime-delivered-binding", "hanko.sh/runtime-source-generation", "hanko.sh/runtime-applied-plan-hash", RevisionAnnotation, "hanko.sh/runtime-metadata-hash"} {
 		delete(annotations, key)
 	}
 	target.SetAnnotations(annotations)
 }
+
+// sourceUIDAnnotation records the UID of the source application on delivered targets.
+const sourceUIDAnnotation = "hanko.sh/runtime-source-uid"

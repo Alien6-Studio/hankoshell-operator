@@ -158,20 +158,28 @@ func Compile(intent Intent, resolved ResolvedReferences, evidence CapabilityEvid
 	return Plan{identity: identity, intent: intent, resolved: resolved, evidence: evidence, preconditions: pre, required: required}, nil
 }
 func keycloakStorageBudgets(m Model) bool {
-	valid := func(value string) bool { return utf8.ValidString(value) && utf8.RuneCountInString(value) <= 255 }
 	for _, scope := range m.Scopes {
-		if !valid(scope.Name) || !valid(scope.Description) {
+		if !storageValid(scope.Name) || !storageValid(scope.Description) {
 			return false
 		}
 	}
 	for _, resource := range m.Resources {
-		if !valid(resource.Name) || !valid(resource.DisplayName) || !valid(resource.Type) {
+		if !resourceStorageValid(resource) {
 			return false
 		}
-		for _, uri := range resource.URIs {
-			if uri == "" || !valid(uri) || strings.IndexFunc(uri, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
-				return false
-			}
+	}
+	return true
+}
+func storageValid(value string) bool {
+	return utf8.ValidString(value) && utf8.RuneCountInString(value) <= 255
+}
+func resourceStorageValid(resource Resource) bool {
+	if !storageValid(resource.Name) || !storageValid(resource.DisplayName) || !storageValid(resource.Type) {
+		return false
+	}
+	for _, uri := range resource.URIs {
+		if uri == "" || !storageValid(uri) || strings.IndexFunc(uri, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+			return false
 		}
 	}
 	return true
@@ -298,14 +306,20 @@ func validatePermissions(desired []Permission, scopes, resources, permissions ma
 		if !knownSet(p.Resources, resources) || !knownSet(p.Scopes, scopes) {
 			return iamcontract.ErrRejected
 		}
-		principalKeys := map[string]bool{}
-		for _, v := range p.Principals {
-			key := v.Kind + "\x00" + v.Ref
-			if v.Ref == "" || principalKeys[key] || (v.IncludeDescendants && v.Kind != "organization") {
-				return iamcontract.ErrRejected
-			}
-			principalKeys[key] = true
+		if err := validatePrincipals(p.Principals); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+func validatePrincipals(principals []Principal) error {
+	principalKeys := map[string]bool{}
+	for _, v := range principals {
+		key := v.Kind + "\x00" + v.Ref
+		if v.Ref == "" || principalKeys[key] || (v.IncludeDescendants && v.Kind != "organization") {
+			return iamcontract.ErrRejected
+		}
+		principalKeys[key] = true
 	}
 	return nil
 }

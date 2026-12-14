@@ -167,7 +167,7 @@ type providerList struct {
 
 func (d *Driver) find(ctx context.Context, i applications.Intent) (*provider, *application, error) {
 	var list providerList
-	if err := d.client.request(ctx, http.MethodGet, "/api/v3/providers/oauth2/", url.Values{"client_id": {i.ClientID}, "page_size": {"2"}}, nil, &list); err != nil {
+	if err := d.client.request(ctx, http.MethodGet, oauth2ProvidersPath, url.Values{"client_id": {i.ClientID}, "page_size": {"2"}}, nil, &list); err != nil {
 		return nil, nil, err
 	}
 	if list.Pagination.Next != 0 || list.Pagination.Count != len(list.Results) || len(list.Results) > 1 {
@@ -181,7 +181,7 @@ func (d *Driver) find(ctx context.Context, i applications.Intent) (*provider, *a
 		got = &list.Results[0]
 	}
 	var app application
-	err := d.client.request(ctx, http.MethodGet, "/api/v3/core/applications/"+slug(i)+"/", nil, nil, &app)
+	err := d.client.request(ctx, http.MethodGet, coreApplicationsPath+slug(i)+"/", nil, nil, &app)
 	if errors.Is(err, ErrNotFound) {
 		return got, nil, nil
 	}
@@ -282,11 +282,11 @@ func (d *Driver) Ensure(ctx context.Context, p applications.Plan) (applications.
 	}
 	wantApp.Provider = got.PK
 	if app == nil {
-		if err := d.client.request(ctx, http.MethodPost, "/api/v3/core/applications/", nil, wantApp, nil); err != nil {
+		if err := d.client.request(ctx, http.MethodPost, coreApplicationsPath, nil, wantApp, nil); err != nil {
 			return applications.State{}, iamcontract.SafeError(err)
 		}
 	} else if app.Name != wantApp.Name || len(app.Backchannel) > 0 {
-		if err := d.client.request(ctx, http.MethodPatch, "/api/v3/core/applications/"+slug(i)+"/", nil, wantApp, nil); err != nil {
+		if err := d.client.request(ctx, http.MethodPatch, coreApplicationsPath+slug(i)+"/", nil, wantApp, nil); err != nil {
 			return applications.State{}, iamcontract.SafeError(err)
 		}
 	}
@@ -311,12 +311,12 @@ func (d *Driver) DeleteOwned(ctx context.Context, p applications.Plan) error {
 		return ErrConflict
 	}
 	if app != nil {
-		if err := d.client.request(ctx, http.MethodDelete, "/api/v3/core/applications/"+slug(i)+"/", nil, nil, nil); err != nil {
+		if err := d.client.request(ctx, http.MethodDelete, coreApplicationsPath+slug(i)+"/", nil, nil, nil); err != nil {
 			return iamcontract.SafeError(err)
 		}
 	}
 	if got != nil {
-		if err := d.client.request(ctx, http.MethodDelete, "/api/v3/providers/oauth2/"+strconv.Itoa(got.PK)+"/", nil, nil, nil); err != nil {
+		if err := d.client.request(ctx, http.MethodDelete, oauth2ProvidersPath+strconv.Itoa(got.PK)+"/", nil, nil, nil); err != nil {
 			return iamcontract.SafeError(err)
 		}
 	}
@@ -360,7 +360,7 @@ func (d *Driver) ensureProvider(ctx context.Context, want provider, got *provide
 	created := false
 	if got == nil {
 		var result provider
-		if err := d.client.request(ctx, http.MethodPost, "/api/v3/providers/oauth2/", nil, want, &result); err != nil {
+		if err := d.client.request(ctx, http.MethodPost, oauth2ProvidersPath, nil, want, &result); err != nil {
 			return nil, false, iamcontract.SafeError(err)
 		}
 		if result.PK <= 0 || result.ClientID != want.ClientID || result.Name != want.Name {
@@ -369,7 +369,7 @@ func (d *Driver) ensureProvider(ctx context.Context, want provider, got *provide
 		got = &result
 		created = true
 	} else if !providerEqual(*got, want) {
-		if err := d.client.request(ctx, http.MethodPatch, "/api/v3/providers/oauth2/"+strconv.Itoa(got.PK)+"/", nil, want, nil); err != nil {
+		if err := d.client.request(ctx, http.MethodPatch, oauth2ProvidersPath+strconv.Itoa(got.PK)+"/", nil, want, nil); err != nil {
 			return nil, false, iamcontract.SafeError(err)
 		}
 	}
@@ -387,3 +387,8 @@ func (c Connection) Identity() iamcontract.Digest {
 }
 
 func validMappingCount(values []string) bool { return len(values) > 0 && len(values) <= 8 }
+
+const (
+	oauth2ProvidersPath  = "/api/v3/providers/oauth2/"
+	coreApplicationsPath = "/api/v3/core/applications/"
+)

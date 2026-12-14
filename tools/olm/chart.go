@@ -41,16 +41,16 @@ func render(ctx context.Context, opts options) (*chartSource, error) {
 	if err := sigsyaml.Unmarshal(data, &metadata); err != nil {
 		return nil, fmt.Errorf("decode chart metadata: %w", err)
 	}
-	args := []string{"template", packageName, opts.chart, "--namespace", opts.namespace, "--kube-version", opts.kubernetes, "--include-crds", "--set-string", "fullnameOverride=" + deploymentName}
+	args := []string{"template", packageName, opts.chart, "--namespace", opts.namespace, "--kube-version", opts.kubernetes, "--include-crds", helmSetStringFlag, "fullnameOverride=" + deploymentName}
 	if opts.image != "" {
 		parts := strings.SplitN(opts.image, "@", 2)
 		if len(parts) != 2 || parts[0] != imageRepository {
 			return nil, errors.New("operator image must use the public repository and an immutable digest")
 		}
-		args = append(args, "--set-string", "image.repository="+parts[0], "--set-string", "image.digest="+parts[1])
+		args = append(args, helmSetStringFlag, "image.repository="+parts[0], helmSetStringFlag, "image.digest="+parts[1])
 	} else {
 		// Installation output contains no Deployment: the catalog owns its image.
-		args = append(args, "--set-string", "image.tag=installation-render")
+		args = append(args, helmSetStringFlag, "image.tag=installation-render")
 	}
 	if opts.values != "" {
 		args = append(args, "--values", opts.values)
@@ -68,22 +68,21 @@ func decodeChart(data []byte, version string) (*chartSource, error) {
 	deployments, roles := 0, 0
 	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
 	for {
-		var raw map[string]any
-		if err := decoder.Decode(&raw); err != nil {
-			if err == io.EOF {
-				break
-			}
+		object, err := nextChartObject(decoder)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
 			return nil, err
 		}
-		if len(raw) == 0 {
+		if object == nil {
 			continue
 		}
-		object := &unstructured.Unstructured{Object: raw}
 		result.Objects = append(result.Objects, object)
-		if object.GetKind() == "Deployment" {
+		switch object.GetKind() {
+		case "Deployment":
 			deployments++
-		}
-		if object.GetKind() == "Role" {
+		case "Role":
 			roles++
 		}
 		if err := result.decodeObject(object); err != nil {
@@ -94,6 +93,18 @@ func decodeChart(data []byte, version string) (*chartSource, error) {
 		return nil, errors.New("unexpected chart installation inventory")
 	}
 	return result, nil
+}
+
+// nextChartObject returns nil for an empty YAML document and io.EOF at the end.
+func nextChartObject(decoder *yaml.YAMLOrJSONDecoder) (*unstructured.Unstructured, error) {
+	var raw map[string]any
+	if err := decoder.Decode(&raw); err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	return &unstructured.Unstructured{Object: raw}, nil
 }
 
 func (c *chartSource) decodeObject(object *unstructured.Unstructured) error {
@@ -190,13 +201,8 @@ func operatorRules(rules []rbacv1.PolicyRule) []rbacv1.PolicyRule {
 	for _, original := range rules {
 		rule := *original.DeepCopy()
 		stripInstallationMutations(&rule)
-		if contains(rule.Resources, "deployments") && (contains(rule.Verbs, "update") || contains(rule.Verbs, "patch") || contains(rule.Verbs, "delete")) {
-			names := make([]string, 0, len(rule.ResourceNames))
-			for _, name := range rule.ResourceNames {
-				if name != deploymentName {
-					names = append(names, name)
-				}
-			}
+		if mutatesDeployments(rule) {
+			names := withoutDeploymentName(rule.ResourceNames)
 			if len(names) == 0 {
 				continue
 			}
@@ -207,6 +213,20 @@ func operatorRules(rules []rbacv1.PolicyRule) []rbacv1.PolicyRule {
 		}
 	}
 	return result
+}
+
+func mutatesDeployments(rule rbacv1.PolicyRule) bool {
+	return contains(rule.Resources, "deployments") && (contains(rule.Verbs, "update") || contains(rule.Verbs, "patch") || contains(rule.Verbs, "delete"))
+}
+
+func withoutDeploymentName(resourceNames []string) []string {
+	names := make([]string, 0, len(resourceNames))
+	for _, name := range resourceNames {
+		if name != deploymentName {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func stripInstallationMutations(rule *rbacv1.PolicyRule) {
@@ -236,3 +256,5 @@ func contains(items []string, expected string) bool {
 	}
 	return false
 }
+
+const helmSetStringFlag = "--set-string"
