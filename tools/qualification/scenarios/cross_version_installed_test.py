@@ -21,6 +21,10 @@ from tools.qualification.scenarios import system_test as system
 from tools.release import public_release_verify as authentic
 from tools.qualification.lib.sensitive_write_probe import probe as sensitive_write_probe
 
+HANKO_SH_V1ALPHA1 = "hanko.sh/v1alpha1"
+CLIENTS = "/clients/"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 run, wait = system.run, system.wait
 
@@ -51,7 +55,7 @@ def predecessor(capture, reviewed, proof):
         metadata = obj.get("metadata", {})
         key = obj.get("kind"), metadata.get("name")
         if (key in seen or metadata.get("namespace") != "auth" or not str(metadata.get("name", "")).startswith("public-")
-                or obj.get("apiVersion") != "hanko.sh/v1alpha1"
+                or obj.get("apiVersion") != HANKO_SH_V1ALPHA1
                 or obj.get("status", {}).get("phase") != "Ready" or not isinstance(obj.get("spec"), dict)):
             raise ValueError("Historical fixture scope or applied state is invalid")
         seen.add(key)
@@ -137,9 +141,9 @@ class HistoricalSystem(system.System):
         run([self.args.helm, "install", namespace, self.chart_path, "--namespace", namespace,
              "--kubeconfig", self.config, "--values", config, "--wait", "--timeout", "180s"])
         self.scanned_operators.append((namespace, namespace + "-operator"))
-        self.apply({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm", "metadata": {
+        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoRealm", "metadata": {
             "name": realm, "namespace": namespace, "labels": {"hanko.sh/imported-by": "external"}}, "spec": {}},
-            {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoKeycloakInstance", "metadata": {"name": "source", "namespace": namespace},
+            {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"name": "source", "namespace": namespace},
              "spec": {"mode": "external", "adminRef": {"name": "inventory-credentials"}, "tlsCARef": "operator-ca"}})
         wait("installed external realm observation", lambda: self.ready("hankorealm", realm, namespace) and not self.get("hankorealm", realm, namespace)["metadata"].get("finalizers"))
 
@@ -157,9 +161,9 @@ class HistoricalSystem(system.System):
             "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False,
             "frontchannelLogout": True, "defaultClientScopes": [], "optionalClientScopes": [], "attributes": {"locale": "en"}})
         before = self.client(realm, client_id)
-        for scope in self.api("GET", base + "/clients/" + before["id"] + "/default-client-scopes"):
-            self.api("DELETE", base + "/clients/" + before["id"] + "/default-client-scopes/" + scope["id"])
-        self.apply({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication",
+        for scope in self.api("GET", base + CLIENTS + before["id"] + "/default-client-scopes"):
+            self.api("DELETE", base + CLIENTS + before["id"] + "/default-client-scopes/" + scope["id"])
+        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoApplication",
             "metadata": {"name": "retained", "namespace": namespace, "annotations": {"hanko.sh/adoption-source": "source"}},
             "spec": {"realmRef": realm, "clientID": client_id, "type": "m2m", "mode": "Observe"}})
         receipt = self.approve_aggregate("hankoapplication", "retained", namespace)
@@ -205,7 +209,7 @@ def snapshot(fixture, objects, excluded_clients=()):
         for client in fixture.api("GET", base + "/clients?max=100"):
             if (realm, client["clientId"]) in excluded_clients:
                 continue
-            path = base + "/clients/" + client["id"]
+            path = base + CLIENTS + client["id"]
             value = fixture.api("GET", path)
             entry = {"client": value}
             if not value.get("publicClient") and not value.get("bearerOnly") and value.get("protocol", "openid-connect") == "openid-connect":
@@ -266,7 +270,7 @@ def qualify(args, fixtures, capture):
             installed_schemas = {crd["spec"]["names"]["kind"]: crd["spec"] for crd in json.loads(fixture.kubectl("get", "crds", "-o", "json"))["items"]}
             if any(installed_schemas.get(kind) != value for kind, value in capture["schemas"].items()):
                 raise ValueError("Installed predecessor schemas differ from the actual captured schemas")
-            fixture.apply_approved({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm",
+            fixture.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoRealm",
                 "metadata": {"name": "managed", "namespace": "auth"}, "spec": {"displayName": "Public upgrade fixture"}})
             system.wait("historical managed realm", lambda: fixture.ready("hankorealm", "managed"))
             objects = [("hankorealm", "managed", "auth")]

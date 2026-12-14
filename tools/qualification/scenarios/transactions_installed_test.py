@@ -16,6 +16,10 @@ import signal
 import tempfile
 import time
 
+CLIENT_SECRET = "/client-secret"
+HANKO_OPERATOR_HANKO_SH = "hanko-operator.hanko.sh"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -106,7 +110,7 @@ def acquisition_checks(receipt, expected, before, after, acquired, state, path):
         "observe_remains_unmanaged": not acquired["metadata"].get("finalizers") and not acquired.get("status", {}).get("secretRef"),
         "single_accepted_receipt_write": state["counts"].get("PUT " + path) == 1,
         "single_attempted_receipt_write": state["attempted_counts"].get("PUT " + path) == 1,
-        "no_target_credential_read": reads.get(path + "/client-secret", 0) == 0}
+        "no_target_credential_read": reads.get(path + CLIENT_SECRET, 0) == 0}
 
 
 class Transactions(fleet.Fleet):
@@ -133,7 +137,7 @@ class Transactions(fleet.Fleet):
         self.apply(installed.object_value("HankoRole", name, {"realmRef": "managed", "name": name, "description": "before-partition"}, labels=TENANT))
         wait("partition role baseline", lambda: ready_current(self.get("hankorole", name)), 180)
         before = self.api("GET", path)
-        holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+        holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
         pod_name = holder.rsplit("_", 1)[0]
         pod = self.get("pod", pod_name)
         epoch, peer = process_epoch(pod), pod.get("status", {}).get("podIP")
@@ -152,7 +156,7 @@ class Transactions(fleet.Fleet):
         self.scraper.close()
         time.sleep(2)  # Separate already-admitted work from the changed intent.
         baseline = self.observe_control("keycloak")
-        lease = self.get("lease", "hanko-operator.hanko.sh")["spec"]
+        lease = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
         self.patch("hankorole", name, {"spec": {"description": "after-partition"}})
         started = previous = time.monotonic()
         previous_wall = time.time()
@@ -165,7 +169,7 @@ class Transactions(fleet.Fleet):
             previous_wall = wall
             previous = now
             evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap, wall_gap), 3)
-            spec = self.get("lease", "hanko-operator.hanko.sh")["spec"]
+            spec = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
             current = spec.get("holderIdentity", "")
             evidence["samples"] += 1
             if current and current != holder:
@@ -176,7 +180,7 @@ class Transactions(fleet.Fleet):
             native_role = self.api("GET", path)
             # Re-read around the provider read: a legitimate new leader may
             # have acquired its lease while the administrator was observing.
-            if native_role != before and self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity") == holder:
+            if native_role != before and self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") == holder:
                 raise ValueError("Provider changed before lease handoff")
             time.sleep(1)
         if not current or current == holder or not evidence["old_process_observed_alive"]:
@@ -193,7 +197,7 @@ class Transactions(fleet.Fleet):
             evidence["samples"] += 1
             if self.observe_control("api").get("rule") != partition_rule:
                 raise ValueError("Caller partition ended before the required observation interval")
-            if self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity") != current:
+            if self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") != current:
                 raise ValueError("Lease holder changed during the measured partition interval")
             if ready_current(self.get("hankorole", name)) and time.monotonic() <= recovery_deadline:
                 recovered = True
@@ -236,7 +240,7 @@ class Transactions(fleet.Fleet):
         self.record("five_minute_partition_retains_single_writer_after_handoff", evidence["isolated_seconds"] >= PARTITION_SECONDS)
 
     def replace_leader(self):
-        holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+        holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
         pod = holder.rsplit("_", 1)[0]
         self.stop_log_capture()
         # Wait for this exact process to disappear before releasing either
@@ -247,7 +251,7 @@ class Transactions(fleet.Fleet):
         self.scraper.close()
         self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
         scale.Scale.await_leader(self)
-        current = self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity")
+        current = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity")
         if not current or current == holder:
             raise ValueError("Transaction recovery did not replace the lease holder")
         self.start_log_capture()
@@ -269,7 +273,7 @@ class Transactions(fleet.Fleet):
         secret = self.get("secret", "hanko-sa-" + name)
         old = self.secret_value(name)
         uuid = self.client("managed", name)["id"]
-        path = "/admin/realms/managed/clients/" + uuid + "/client-secret"
+        path = "/admin/realms/managed/clients/" + uuid + CLIENT_SECRET
         secret_path = "/api/v1/namespaces/auth/secrets/hanko-sa-" + name
         root_path = "/apis/hanko.sh/v1alpha1/namespaces/auth/hankoserviceaccounts/" + name
         # An unknown initial rotation time makes the interval immediately due.
@@ -333,7 +337,7 @@ class Transactions(fleet.Fleet):
         # successful authorization outcomes. 26.7.5's view-clients profile can
         # read credentials; do not claim provider-level separation on that cell.
         expected = {"26.7.5": 200, "26.8.2": 403}[self.args.keycloak_version]
-        response = self.api("GET", path + "/client-secret", token=self.reader_token, expected=(expected,))
+        response = self.api("GET", path + CLIENT_SECRET, token=self.reader_token, expected=(expected,))
         if expected == 200 and response.get("value") != credential:
             raise ValueError("Reader credential response did not prove the observed provider permission")
         self.report["reader_profile"] = {"credential_read_http_status": expected,

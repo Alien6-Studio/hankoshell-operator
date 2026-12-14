@@ -17,6 +17,11 @@ import secrets
 import tempfile
 from urllib.request import Request, urlopen
 
+TLS_CRT = "tls.crt"
+DEPLOYMENT_AUTHENTIK_UPSTREAM = "deployment/authentik-upstream"
+HANKO_SH_RECONCILE_REQUEST = "hanko.sh/reconcile-request"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -120,10 +125,10 @@ class Portable(installed.Installed):
         self.patch("pod", pod["metadata"]["name"], {"metadata": {"labels": {"hanko-fixture": "keycloak-upstream"}}})
         self.apply({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "keycloak-upstream", "namespace": "auth"}, "spec": {
             "selector": {"app": "keycloak", "hanko-fixture": "keycloak-upstream"}, "ports": [{"port": 8443, "targetPort": 8443}]}})
-        self.keycloak_proxy = self.setup_proxy("fault-keycloak", "https://keycloak-upstream.auth.svc:8443", (self.private / "tls.crt").read_text(), 8443)
+        self.keycloak_proxy = self.setup_proxy("fault-keycloak", "https://keycloak-upstream.auth.svc:8443", (self.private / TLS_CRT).read_text(), 8443)
         credential = self.authority("portable-operator", ["manage-realm", "manage-clients", "manage-events", "manage-users", "manage-authorization"])
         self.apply(self.secret("operator-credentials", {"client-id": "portable-operator", "client-secret": credential}),
-                   self.secret("operator-ca", {"ca.crt": (self.private / "tls.crt").read_text()}))
+                   self.secret("operator-ca", {"ca.crt": (self.private / TLS_CRT).read_text()}))
         self.install_values = {"keycloak": {"url": "https://fault-keycloak.auth.svc:8443", "credentialsSecret": "operator-credentials", "caSecret": "operator-ca"}}
         for name, roles in (("source", ["view-realm", "view-identity-providers", "manage-identity-providers"]),
                             ("dependent-reader", ["view-clients"])):
@@ -165,12 +170,12 @@ class Portable(installed.Installed):
                 {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": "auth"}, "spec": {
                     "selector": {"app": name}, "ports": [{"port": port, "targetPort": port}]}})
             self.kubectl("rollout", "status", "deployment/" + name, "-n", "auth", "--timeout=300s")
-        seeded = self.kubectl("exec", "-i", "-n", "auth", "deployment/authentik-upstream", "--", "ak", "shell",
+        seeded = self.kubectl("exec", "-i", "-n", "auth", DEPLOYMENT_AUTHENTIK_UPSTREAM, "--", "ak", "shell",
                               input=(ROOT / "tools/qualification/fixtures/authentik_seed.py").read_bytes())
         configs = [line.split("=", 1)[1] for line in seeded.splitlines() if line.startswith("HANKO_FIXTURE_CONFIG=")]
         if len(configs) != 1:
             raise ValueError("Private authentik bootstrap did not produce its typed connection")
-        self.authentik_proxy = self.setup_proxy("authentik", "http://authentik-upstream.auth.svc:9000", (self.private / "tls.crt").read_text(), 9443)
+        self.authentik_proxy = self.setup_proxy("authentik", "http://authentik-upstream.auth.svc:9000", (self.private / TLS_CRT).read_text(), 9443)
         connection = json.loads(configs[0])
         connection.update(endpoint="https://authentik.auth.svc:9443", caSecret="operator-ca")
         self.apply(self.secret("provider-token", {"token": token}), {"apiVersion": "v1", "kind": "ConfigMap",
@@ -289,7 +294,7 @@ class Portable(installed.Installed):
         fixture = next(f for f in self.corpus["fixtures"] if f["name"] == "spa")
         before = self.writes("authentik")
         self.control("authentik", {"method": "GET", "path": "/api/v3/providers/oauth2/", "action": "deny"})
-        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {"hanko.sh/reconcile-request": secrets.token_hex(8)}}})
+        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {HANKO_SH_RECONCILE_REQUEST: secrets.token_hex(8)}}})
         self.await_fault("authentik")
         wait("provider outage clears applied proof", lambda: self.get("HankoApplication", "spa").get("status", {}).get("phase") == "Error"
              and not self.get("HankoApplication", "spa").get("status", {}).get("appliedPlanHash"), 90)
@@ -306,7 +311,7 @@ class Portable(installed.Installed):
         # The native UNIQUE constraint rejects duplicate client IDs. Prove its
         # rollback, then corrupt only a provider's owner marker via bootstrap.
         # Runtime authority must neither adopt nor repair that foreign marker.
-        result = self.kubectl("exec", "-i", "-n", "auth", "deployment/authentik-upstream", "--", "ak", "shell", input=b'''
+        result = self.kubectl("exec", "-i", "-n", "auth", DEPLOYMENT_AUTHENTIK_UPSTREAM, "--", "ak", "shell", input=b'''
 from django.db import IntegrityError, transaction
 from authentik.providers.oauth2.models import OAuth2Provider
 p = OAuth2Provider.objects.get(client_id="portable-spa")
@@ -327,19 +332,19 @@ p.name = "foreign-portable-marker"
 p.save(update_fields=["name"])
 ''')
         self.record("authentik_native_duplicate_identity_refused", "HANKO_NATIVE_DUPLICATE_REFUSED" in result)
-        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {"hanko.sh/reconcile-request": secrets.token_hex(8)}}})
+        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {HANKO_SH_RECONCILE_REQUEST: secrets.token_hex(8)}}})
         wait("foreign native marker refused", lambda: any(c.get("reason") == "ExperimentalOwnershipConflict" for c in
              self.get("HankoApplication", "spa").get("status", {}).get("conditions", [])), 90)
         self.record("authentik_foreign_marker_no_mutation", before == self.writes("authentik")
             and not self.get("HankoApplication", "spa").get("status", {}).get("appliedPlanHash"))
-        self.kubectl("exec", "-i", "-n", "auth", "deployment/authentik-upstream", "--", "ak", "shell", input=b'''
+        self.kubectl("exec", "-i", "-n", "auth", DEPLOYMENT_AUTHENTIK_UPSTREAM, "--", "ak", "shell", input=b'''
 from authentik.providers.oauth2.models import OAuth2Provider
 from authentik.core.models import Application
 p = OAuth2Provider.objects.get(client_id="portable-spa")
 p.name = Application.objects.get(provider=p).meta_description
 p.save(update_fields=["name"])
 ''')
-        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {"hanko.sh/reconcile-request": secrets.token_hex(8)}}})
+        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {HANKO_SH_RECONCILE_REQUEST: secrets.token_hex(8)}}})
         self.await_observation(fixture, "authentik")
         # Removing selection cannot reuse the authentik journal as native authority.
         keycloak_before = self.writes("keycloak")

@@ -20,6 +20,11 @@ from tools import versions
 from tools.release import oci_security
 from tools.qualification.checks import release_contract as contract
 
+THIRD_PARTY_NOTICES_COSIGN = "THIRD_PARTY_NOTICES.cosign"
+CHECKSUMS_TXT = "checksums.txt"
+ATTEST_YAML = "attest.yaml"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -149,10 +154,10 @@ def validate_verdict(report, signer, receipt):
 def delivery_files(dist, version, revision, image, *, fresh_scan=True):
     chart_path = contract.metadata.chart_file(dist, version)
     expected = {chart_path.name, "image-digest.txt",
-                "source-revision.txt", "checksums.txt", "checksums.sigstore.json",
+                "source-revision.txt", CHECKSUMS_TXT, "checksums.sigstore.json",
                 "artifacthub-repo.yml", PUBLIC_KEY_FILE, "oci-security.json",
                 "trivy-amd64.json", "trivy-arm64.json", "oci-vulnerability-policy.json", "release-notes.md",
-                "THIRD_PARTY_NOTICES", "THIRD_PARTY_NOTICES.cosign", "dependency-policy.json",
+                "THIRD_PARTY_NOTICES", THIRD_PARTY_NOTICES_COSIGN, "dependency-policy.json",
                 f"hankoshell-operator-olm-{version}.tar.gz"}
     files = {path.name: path for path in dist.iterdir()}
     if set(files) != expected or any(path.is_symlink() or not path.is_file() for path in files.values()):
@@ -161,9 +166,9 @@ def delivery_files(dist, version, revision, image, *, fresh_scan=True):
         raise ValueError("Delivery image/source identity mismatch")
     if files["release-notes.md"].read_text() != contract.notes(version):
         raise ValueError("Delivery must include the reviewed curated release notes")
-    covered = expected - {"checksums.txt", "checksums.sigstore.json"}
+    covered = expected - {CHECKSUMS_TXT, "checksums.sigstore.json"}
     recorded = {}
-    for line in files["checksums.txt"].read_text().splitlines():
+    for line in files[CHECKSUMS_TXT].read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64}) {2}([a-zA-Z0-9_.-]+)", line)
         if not match or match[2] in recorded or match[2] not in covered:
             raise ValueError("Invalid or duplicate artifact checksum")
@@ -174,7 +179,7 @@ def delivery_files(dist, version, revision, image, *, fresh_scan=True):
         raise ValueError("Delivered OCI vulnerability policy mismatch")
     for name, source in (("dependency-policy.json", "security/dependency-policy.json"),
                          ("THIRD_PARTY_NOTICES", "THIRD_PARTY_NOTICES"),
-                         ("THIRD_PARTY_NOTICES.cosign", "THIRD_PARTY_NOTICES.cosign")):
+                         (THIRD_PARTY_NOTICES_COSIGN, THIRD_PARTY_NOTICES_COSIGN)):
         if files[name].read_bytes() != (contract.ROOT / source).read_bytes():
             raise ValueError("Delivered dependency policy/notices mismatch: " + name)
     oci_security.verify(dist, revision, version, image.split("@")[1], fresh=fresh_scan)
@@ -220,7 +225,7 @@ def sign_files(args, config, files, *, extra=None, bundle_name="hankoshell-opera
     validate_configuration(config, args.attest, args.openssl)
     workspace = args.workspace.resolve()
     workspace.mkdir(mode=0o700, parents=True, exist_ok=False)
-    shutil.copyfile(ROOT / "attest.yaml", workspace / "attest.yaml")
+    shutil.copyfile(ROOT / ATTEST_YAML, workspace / ATTEST_YAML)
     delivery = workspace / "delivery"
     delivery.mkdir()
     hashes = {}
@@ -254,7 +259,7 @@ def sign_files(args, config, files, *, extra=None, bundle_name="hankoshell-opera
         descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w") as stream:
             stream.write(config.pop("SIGNING_KEY"))
-        subprocess.run([str(args.attest), "run", "--pipeline", "attest.yaml", "--sign",
+        subprocess.run([str(args.attest), "run", "--pipeline", ATTEST_YAML, "--sign",
                         "--timestamp", "--key", config["KEY_ID"], "--tsa", config["TSA_URL"]],
                        cwd=workspace, check=True, timeout=180)
     finally:
@@ -273,7 +278,7 @@ def sign_files(args, config, files, *, extra=None, bundle_name="hankoshell-opera
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "attest-verification.json").write_text(json.dumps(report, indent=2) + "\n")
     with tarfile.open(args.output / bundle_name, "w:gz") as archive:
-        for name in ("attest.yaml", "receipt.yaml", "delivery"):
+        for name in (ATTEST_YAML, "receipt.yaml", "delivery"):
             archive.add(workspace / name, arcname=name)
 
 

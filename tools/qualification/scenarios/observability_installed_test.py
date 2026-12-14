@@ -22,6 +22,10 @@ import yaml
 
 from tools.qualification.lib.evidence_privacy import contains_jwt
 
+VALUES_YAML = "values.yaml"
+HANKO_OPERATOR_HANKO_SH = "hanko-operator.hanko.sh"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -64,13 +68,13 @@ def qualify(system):
                  system.secret("metrics-client-ca", {"ca.crt": ca.read_text()}))
     system.approve_sensitive_writes([{"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication", "metadata": {"namespace": "auth"},
         "spec": {"clientID": "native-ops-metrics-label-sentinel", "type": "m2m"}}])
-    original = yaml.safe_load((system.private / "values.yaml").read_text())
+    original = yaml.safe_load((system.private / VALUES_YAML).read_text())
     values = copy.deepcopy(original)
     values.update({"replicaCount": 2, "metrics": {"enabled": True,
         "tls": {"serverSecret": "metrics-server", "clientCASecret": "metrics-client-ca", "allowedClientURIs": [identity]},
         "networkPolicy": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}},
                           "podSelector": {"matchLabels": {"app.kubernetes.io/name": "prometheus"}}}}})
-    enabled = directory / "values.yaml"
+    enabled = directory / VALUES_YAML
     enabled.write_text(yaml.safe_dump(values))
 
     def upgrade(path):
@@ -90,7 +94,7 @@ def qualify(system):
     for kind, name, path in (
         ("deployment", "system-operator", "{.spec.template.spec.containers[0].image}"),
         ("hankoapplication", "ops-fixture", '{.status.phase}{" "}{.status.observedGeneration}{range .status.conditions[*]}{.type}{" "}{.status}{" "}{.reason}{end}'),
-        ("lease", "hanko-operator.hanko.sh", "{.spec.holderIdentity}"),
+        ("lease", HANKO_OPERATOR_HANKO_SH, "{.spec.holderIdentity}"),
     ):
         if not system.kubectl("get", kind, name, "-n", "auth", "-o", "jsonpath=" + path):
             raise ValueError("Runbook public-field command returned no evidence")
@@ -164,11 +168,11 @@ def qualify(system):
                "registered reconcile/provider outcomes and complete bounded leader inventory",
                "liveness/serving remain healthy on standby; full readiness requires leadership"]
     leader = next(item["pod"] for item in observations if item["leader"])
-    old_holder = system.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+    old_holder = system.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
     if not old_holder.startswith(leader + "_"):
         raise ValueError("Metric leader does not match the Kubernetes lease")
     system.kubectl("delete", "pod", leader, "-n", "auth", "--wait=true", "--timeout=60s")
-    fixture.wait("new lease holder", lambda: system.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity", old_holder) != old_holder, 120)
+    fixture.wait("new lease holder", lambda: system.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity", old_holder) != old_holder, 120)
     fixture.wait("replica recovery", lambda: len(pods()) == 2)
     if system.client("managed", "native-ops-metrics-label-sentinel")["id"] != native or system.get("secret", "hanko-app-native-ops-metrics-label-sentinel")["data"]["client_secret"] != secret:
         raise ValueError("Leader removal duplicated a native client or changed its credential")
@@ -181,7 +185,7 @@ def qualify(system):
         raise ValueError("Credential in logs/Events/CRDs (withheld)")
     checks.append("credential sentinel scan of logs, Events and all Hanko CRDs")
     system.kubectl("delete", "hankoapplication", "ops-fixture", "-n", "auth", "--wait=true", "--timeout=120s")
-    upgrade(system.private / "values.yaml")
+    upgrade(system.private / VALUES_YAML)
     deployment = system.get("deployment", "system-operator")
     if "--metrics-bind-address=0" not in deployment["spec"]["template"]["spec"]["containers"][0]["args"]:
         raise ValueError("Reviewed configuration rollback left metrics enabled")

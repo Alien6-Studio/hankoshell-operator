@@ -18,6 +18,9 @@ from tools.release import release_eligibility as eligibility
 
 from importlib.util import module_from_spec, spec_from_file_location
 
+GIT_COMMITS = "/git/commits/"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -44,8 +47,8 @@ def qualify_source_reuse():
     artifact = {"id": 9, "name": "qualified-source-12-1", "expired": False,
                 "workflow_run": {"id": 12, "head_sha": head}}
     documents = {
-        base + "/git/commits/" + revision: {"sha": revision, "tree": {"sha": tree}, "verification": {"verified": True}},
-        base + "/git/commits/" + tested: {"sha": tested, "tree": {"sha": tree}, "parents": [{"sha": head}]},
+        base + GIT_COMMITS + revision: {"sha": revision, "tree": {"sha": tree}, "verification": {"verified": True}},
+        base + GIT_COMMITS + tested: {"sha": tested, "tree": {"sha": tree}, "parents": [{"sha": head}]},
         base + "/actions/workflows/ci.yml": {"id": 7, "path": ".github/workflows/ci.yml"},
         base + "/commits/" + revision + "/pulls?per_page=100": [{"number": 3, "merged_at": "fixture",
             "merge_commit_sha": revision, "base": {"ref": "main", "repo": {"full_name": repository}}, "head": {"sha": head}}],
@@ -102,9 +105,9 @@ def qualify_source_reuse():
         lambda d, p, r, a: r.update(repository={"full_name": "other/operator"}),
         lambda d, p, r, a: a.update(expired=True),
         lambda d, p, r, a: a.update(workflow_run={"id": 13, "head_sha": head}),
-        lambda d, p, r, a: d[base + "/git/commits/" + tested].update(tree={"sha": "e" * 40}),
-        lambda d, p, r, a: d[base + "/git/commits/" + tested].update(parents=[{"sha": "e" * 40}]),
-        lambda d, p, r, a: d[base + "/git/commits/" + revision].update(verification={"verified": False}),
+        lambda d, p, r, a: d[base + GIT_COMMITS + tested].update(tree={"sha": "e" * 40}),
+        lambda d, p, r, a: d[base + GIT_COMMITS + tested].update(parents=[{"sha": "e" * 40}]),
+        lambda d, p, r, a: d[base + GIT_COMMITS + revision].update(verification={"verified": False}),
     ]
     for change in mutations:
         try:

@@ -14,6 +14,10 @@ from tools.release import release_version as versioning
 from tools.release import verifier_evidence
 from tools import versions
 
+INDEX_JSON = "index.json"
+BLOBS_SHA256 = "blobs/sha256"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 VERSION = versioning.VERSION
@@ -70,7 +74,7 @@ def image_manifests(archive, digest):
             if member.isdir():
                 continue
             if (name in members or not member.isfile() or str(PurePosixPath(name)) != name
-                    or not (name in {"index.json", "oci-layout"} or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", name))):
+                    or not (name in {INDEX_JSON, "oci-layout"} or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", name))):
                 raise ValueError("Unsafe or duplicate OCI archive member")
             members[name] = member
         def data(name):
@@ -81,7 +85,7 @@ def image_manifests(archive, digest):
                 return json.load(source)
         if data("oci-layout") != {"imageLayoutVersion": "1.0.0"}:
             raise ValueError("Unsupported OCI layout")
-        roots = data("index.json")["manifests"]
+        roots = data(INDEX_JSON)["manifests"]
         if len(roots) != 1 or roots[0]["digest"] != digest:
             raise ValueError("OCI archive index differs from the BuildKit digest")
         checked = set()
@@ -144,10 +148,10 @@ def repository_licenses():
 
 def shipped_licenses(layout, manifest_digest):
     """The runtime image must ship exactly the reviewed license and notices files."""
-    manifest = json.loads((layout / "blobs/sha256" / manifest_digest.split(":")[1]).read_text())
+    manifest = json.loads((layout / BLOBS_SHA256 / manifest_digest.split(":")[1]).read_text())
     found = {}
     for layer in manifest["layers"]:
-        with tarfile.open(layout / "blobs/sha256" / layer["digest"].split(":")[1], "r:*") as content:
+        with tarfile.open(layout / BLOBS_SHA256 / layer["digest"].split(":")[1], "r:*") as content:
             for member in content.getmembers():
                 name = member.name.lstrip("./").rstrip("/")
                 if name.startswith(LICENSE_DIR + "/") and member.isfile():
@@ -235,8 +239,8 @@ def scan(args):
             view.mkdir()
             (view / "oci-layout").write_text((layout / "oci-layout").read_text())
             (view / "blobs").symlink_to(layout / "blobs", target_is_directory=True)
-            manifest_blob = layout / "blobs/sha256" / record["digest"].split(":")[1]
-            (view / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": [{
+            manifest_blob = layout / BLOBS_SHA256 / record["digest"].split(":")[1]
+            (view / INDEX_JSON).write_text(json.dumps({"schemaVersion": 2, "manifests": [{
                 "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": record["digest"],
                 "size": manifest_blob.stat().st_size, "platform": {"os": "linux", "architecture": platform.split("/")[1]},
             }]}))

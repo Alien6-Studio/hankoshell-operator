@@ -15,6 +15,10 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 
 import yaml
 
+APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS = "/apis/apps/v1/namespaces/auth/deployments"
+HANKO_SH_V1ALPHA1 = "hanko.sh/v1alpha1"
+
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -53,7 +57,7 @@ def write_authority_ready(api, secret, provider):
         return False
     # Each policy propagates independently after the administrator updates it.
     for root, approved, unknown in (("/api/v1/namespaces/auth/secrets", secret, "security-unapproved-output"),
-            ("/apis/apps/v1/namespaces/auth/deployments", provider, "security-unapproved-provider")):
+            (APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, "security-unapproved-provider")):
         if api("POST", root, approved, dry=True)[0] != 201:
             return False
         foreign = copy.deepcopy(approved)
@@ -86,8 +90,8 @@ def probe(fixture):
     code, who = api("POST", "/apis/authentication.k8s.io/v1/selfsubjectreviews", {"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"})
     record("real_operator_token_identity", code == 201 and who.get("status", {}).get("userInfo", {}).get("username") == f"system:serviceaccount:auth:{identity}")
     fixture.approve_sensitive_writes([
-        {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication", "metadata": {"namespace": "auth"}, "spec": {"clientID": "security-probe"}},
-        {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoKeycloakInstance", "metadata": {"namespace": "auth", "name": "security-reviewed-provider"}, "spec": {"mode": "managed"}},
+        {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoApplication", "metadata": {"namespace": "auth"}, "spec": {"clientID": "security-probe"}},
+        {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"namespace": "auth", "name": "security-reviewed-provider"}, "spec": {"mode": "managed"}},
     ])
     root = "/api/v1/namespaces/auth/secrets"
     target, foreign = "hanko-app-security-probe", "security-unapproved-output"
@@ -108,7 +112,7 @@ def probe(fixture):
     record("create_is_admission_scoped", True)
     forged = copy.deepcopy(secret); forged["metadata"]["name"] = foreign
     forged["metadata"].update(labels={"app.kubernetes.io/managed-by": "Helm"}, ownerReferences=[{
-        "apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication", "name": "forged", "uid": "forged-owner"}])
+        "apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoApplication", "name": "forged", "uid": "forged-owner"}])
     record("forged_ownership_cannot_expand_targets", api("POST", root, forged, dry=True)[0] == 403)
     forged = copy.deepcopy(secret); forged["type"] = "kubernetes.io/service-account-token"
     forged["metadata"]["annotations"] = {"kubernetes.io/service-account.name": "system-operator"}
@@ -132,12 +136,12 @@ def probe(fixture):
             "metadata": {"ownerReferences": [{"apiVersion": "v1", "kind": "Namespace", "name": "auth", "uid": fixture.get("namespace", "auth")["metadata"]["uid"]}]}}, dry=True)[0] == 200)
         forged = {"spec": {"template": {"spec": {"serviceAccountName": "default"}}}}
         record("deployment_service_account_change_refused", api("PATCH", "/apis/apps/v1/namespaces/auth/deployments/system-operator", forged, dry=True)[0] == 403)
-        record("reviewed_provider_creation_allowed", api("POST", "/apis/apps/v1/namespaces/auth/deployments", provider, dry=True)[0] == 201)
+        record("reviewed_provider_creation_allowed", api("POST", APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, dry=True)[0] == 201)
         provider["metadata"]["name"] = "security-unapproved-provider"
-        record("foreign_provider_creation_refused", api("POST", "/apis/apps/v1/namespaces/auth/deployments", provider, dry=True)[0] == 403)
+        record("foreign_provider_creation_refused", api("POST", APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, dry=True)[0] == 403)
         provider["metadata"]["name"] = "security-reviewed-provider"
         provider["spec"]["template"]["spec"]["automountServiceAccountToken"] = True
-        record("provider_api_token_mount_refused", api("POST", "/apis/apps/v1/namespaces/auth/deployments", provider, dry=True)[0] == 403)
+        record("provider_api_token_mount_refused", api("POST", APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, dry=True)[0] == 403)
         provider["spec"]["template"]["spec"]["automountServiceAccountToken"] = False
         template = copy.deepcopy(provider["spec"]["template"])
         template["spec"]["restartPolicy"] = "Never"

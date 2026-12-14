@@ -15,6 +15,12 @@ import yaml
 
 from tools.release import release_eligibility as eligibility, attest_release as attestation, release_version as versioning
 
+IMAGE_DIGEST_TXT = "image-digest.txt"
+CHECKSUMS_TXT = "checksums.txt"
+CHECKSUMS_SIGSTORE_JSON = "checksums.sigstore.json"
+SOURCE_REVISION_TXT = "source-revision.txt"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "Alien6-Studio/hankoshell-operator"
 
@@ -73,7 +79,7 @@ def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=git
     if any(path.is_symlink() or not path.is_file() for path in files.values()):
         raise ValueError("Historical assets must be regular files")
     bundle_name = "hankoshell-operator-attest.tar.gz"
-    required = {chart_name, "checksums.txt", "checksums.sigstore.json", "image-digest.txt", "source-revision.txt", bundle_name}
+    required = {chart_name, CHECKSUMS_TXT, CHECKSUMS_SIGSTORE_JSON, IMAGE_DIGEST_TXT, SOURCE_REVISION_TXT, bundle_name}
     if not required <= files.keys() or sum(path.stat().st_size for path in files.values()) > 96 * 1024**2:
         raise ValueError("Historical delivery is incomplete or oversized")
     published = {asset.get("name"): asset for asset in release.get("assets", [])}
@@ -85,19 +91,19 @@ def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=git
     expected_identity = f"https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/tags/{tag}"
     run([cosign, "verify-blob", "--certificate-identity", expected_identity,
          "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
-         "--bundle", files["checksums.sigstore.json"], files["checksums.txt"]])
+         "--bundle", files[CHECKSUMS_SIGSTORE_JSON], files[CHECKSUMS_TXT]])
     run([cosign, "verify", "--certificate-identity", expected_identity,
          "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", image])
     hashes = {}
-    for line in files["checksums.txt"].read_text().splitlines():
+    for line in files[CHECKSUMS_TXT].read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64}) {2}([A-Za-z0-9_.-]+)", line)
         if not match or match[2] in hashes or match[2] not in files:
             raise ValueError("Historical checksum manifest is ambiguous")
         hashes[match[2]] = match[1]
-    if not {chart_name, "image-digest.txt", "source-revision.txt"} <= hashes.keys() or any(
+    if not {chart_name, IMAGE_DIGEST_TXT, SOURCE_REVISION_TXT} <= hashes.keys() or any(
             hashlib.sha256(files[name].read_bytes()).hexdigest() != value for name, value in hashes.items()):
         raise ValueError("Historical signed checksums do not match")
-    if files["source-revision.txt"].read_text().strip() != revision or files["image-digest.txt"].read_text().strip() != image:
+    if files[SOURCE_REVISION_TXT].read_text().strip() != revision or files[IMAGE_DIGEST_TXT].read_text().strip() != image:
         raise ValueError("Historical artifact identity differs from the selected predecessor")
     with tarfile.open(files[chart_name]) as chart:
         members = chart.getmembers()
@@ -130,7 +136,7 @@ def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=git
                 or manifest.get("image") != image or manifest.get("source_revision") != revision):
             raise ValueError("Historical receipt does not bind the published identities")
         payloads = manifest.get("artifacts", {})
-        if set(payloads) != set(hashes) | {"checksums.txt", "checksums.sigstore.json"}:
+        if set(payloads) != set(hashes) | {CHECKSUMS_TXT, CHECKSUMS_SIGSTORE_JSON}:
             raise ValueError("Historical receipt and signed checksum coverage differ")
         for name, value in payloads.items():
             if name not in files or hashlib.sha256(files[name].read_bytes()).hexdigest() != value or (workspace / "delivery" / name).read_bytes() != files[name].read_bytes():

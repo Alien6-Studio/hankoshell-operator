@@ -23,6 +23,19 @@ from urllib.request import Request, urlopen
 
 import yaml
 
+SHA256 = "sha256:"
+HANKO_SH_TENANT = "hanko.sh/tenant"
+TLS_CRT = "tls.crt"
+DEPLOYMENT_HUB = "deployment/hub"
+HTTPS_KEYCLOAK_AUTH_SVC_8443 = "https://keycloak.auth.svc:8443"
+HTTPS_HUB_AUTH_SVC_9090 = "https://hub.auth.svc:9090"
+FLEET_BASELINE = "Fleet baseline"
+FLEET_NEWER = "Fleet newer"
+ADMIN_REALMS_MANAGED = "/admin/realms/managed"
+TIMEOUT_30S = "--timeout=30s"
+PRESERVE_EXPIRED_DRIFT = "Preserve expired drift"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 spec = importlib.util.spec_from_file_location("installed_workload", ROOT / "tools/qualification/scenarios/workload_installed_test.py")
@@ -41,12 +54,12 @@ def timestamp(value):
 
 
 def digest(value):
-    return "sha256:" + hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+    return SHA256 + hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
 
 def command_identity(target, command):
     raw = json.dumps({"target": target, "requestedAt": command["requestedAt"], "deadline": command["deadline"]}, separators=(",", ":")).encode()
-    return "sha256:" + hashlib.sha256(b"hanko.sh/fleet-decommission/v1alpha1\0" + raw).hexdigest()
+    return SHA256 + hashlib.sha256(b"hanko.sh/fleet-decommission/v1alpha1\0" + raw).hexdigest()
 
 
 def inspected_envelope(raw):
@@ -63,7 +76,7 @@ def inspected_envelope(raw):
 
 def public_state(value):
     return {"uid": value["metadata"]["uid"], "spec": value.get("spec", {}),
-            "tenant": value["metadata"].get("labels", {}).get("hanko.sh/tenant")}
+            "tenant": value["metadata"].get("labels", {}).get(HANKO_SH_TENANT)}
 
 
 class Fleet(installed.Installed):
@@ -111,7 +124,7 @@ class Fleet(installed.Installed):
 
     def identity(self, plan):
         raw = json.dumps(plan, separators=(",", ":")).encode()
-        return "sha256:" + hashlib.sha256(ENVELOPE.encode() + b"\0" + raw).hexdigest()
+        return SHA256 + hashlib.sha256(ENVELOPE.encode() + b"\0" + raw).hexdigest()
 
     def hub(self, tenant=None, **changes):
         data = None if tenant is None else json.dumps({"tenant": tenant, **changes}).encode()
@@ -126,7 +139,7 @@ class Fleet(installed.Installed):
     def start_hub(self):
         settings = {"control": self.hub_control, "tokens": self.hub_token, "canary": self.canary}
         self.apply(self.secret("hub-fixture-private", {"settings.json": json.dumps(settings)}),
-            self.secret("hub-ca", {"tls.crt": (self.private / "tls.crt").read_text()}),
+            self.secret("hub-ca", {TLS_CRT: (self.private / TLS_CRT).read_text()}),
             {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "hub-code", "namespace": "auth"},
              "data": {"hub.py": (ROOT / "tools/qualification/fixtures/fleet_hub_fixture.py").read_text(),
                       "evidence_privacy.py": (ROOT / "tools/qualification/lib/evidence_privacy.py").read_text()}},
@@ -148,7 +161,7 @@ class Fleet(installed.Installed):
             *[{"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": "auth"},
                "spec": {"selector": {"app": "hanko-hub"}, "ports": [{"port": 9090, "targetPort": 9090}]}}
               for name in ("hub", "hub-alt")])
-        self.kubectl("rollout", "status", "deployment/hub", "-n", "auth", "--timeout=120s")
+        self.kubectl("rollout", "status", DEPLOYMENT_HUB, "-n", "auth", "--timeout=120s")
         self.forward_hub()
 
     def forward_hub(self):
@@ -177,24 +190,24 @@ class Fleet(installed.Installed):
             if name == "system-operator":
                 self.apply(self.secret("operator-credentials", {"client-id": name, "client-secret": credential}))
             else:
-                self.apply(self.secret(name + "-keycloak", {"HANKO_KEYCLOAK_URL": "https://keycloak.auth.svc:8443",
-                    "HANKO_KC_CLIENT_ID": name, "HANKO_KC_CLIENT_SECRET": credential, "ca.crt": (self.private / "tls.crt").read_text()}))
-        self.apply(self.secret("operator-ca", {"ca.crt": (self.private / "tls.crt").read_text()}))
+                self.apply(self.secret(name + "-keycloak", {"HANKO_KEYCLOAK_URL": HTTPS_KEYCLOAK_AUTH_SVC_8443,
+                    "HANKO_KC_CLIENT_ID": name, "HANKO_KC_CLIENT_SECRET": credential, "ca.crt": (self.private / TLS_CRT).read_text()}))
+        self.apply(self.secret("operator-ca", {"ca.crt": (self.private / TLS_CRT).read_text()}))
 
     def setup_tenants(self):
         now = datetime.now(timezone.utc)
         for name in self.hub_token:
             self.apply_approved(self.secret(name + "-hub", {"hub_token": self.hub_token[name], "tenant_id": name,
                 "cluster_id": name + "-cluster", "expires_at": timestamp(now + timedelta(hours=12))}),
-                installed.object_value("HankoTenant", name, {"hubEndpoint": "https://hub.auth.svc:9090", "hubTenantID": name,
+                installed.object_value("HankoTenant", name, {"hubEndpoint": HTTPS_HUB_AUTH_SVC_9090, "hubTenantID": name,
                     "hubTokenSecretRef": {"name": name + "-hub"}, "isolationMode": "keycloak",
                     "keycloakSecretRef": {"name": name + "-keycloak"}, "realmRef": self.realm[name]}))
             tenant = self.get("hankotenant", name)
             self.targets[name] = {"tenantID": name, "clusterID": name + "-cluster", "namespace": "auth",
                                   "tenantName": name, "tenantUID": tenant["metadata"]["uid"]}
-            self.local["providers"].append({"target": self.targets[name], "endpoint": "https://keycloak.auth.svc:8443",
+            self.local["providers"].append({"target": self.targets[name], "endpoint": HTTPS_KEYCLOAK_AUTH_SVC_8443,
                                              "version": self.args.keycloak_version})
-            self.local["hubs"].append({"target": self.targets[name], "endpoint": "https://hub.auth.svc:9090"})
+            self.local["hubs"].append({"target": self.targets[name], "endpoint": HTTPS_HUB_AUTH_SVC_9090})
         self.trust = {"version": "hanko.sh/fleet-trust/v1alpha1", "keys": [{"id": "publisher", "issuer": "fixture-publisher",
             "publicKey": self.public_key, "notBefore": timestamp(now - timedelta(minutes=1)), "notAfter": timestamp(now + timedelta(hours=2)),
             "scopes": [{k: v for k, v in target.items() if k != "tenantUID"} for target in self.targets.values()], "sources": ["fixture/config"]}]}
@@ -213,17 +226,17 @@ class Fleet(installed.Installed):
         self.apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fleet-trust", "namespace": "auth"},
                     "data": {"trust.json": json.dumps(self.trust), "rollout.json": json.dumps(self.local)}})
 
-    def plan(self, name, sequence, display="Fleet baseline", seconds=1800):
+    def plan(self, name, sequence, display=FLEET_BASELINE, seconds=1800):
         now = datetime.now(timezone.utc)
         realm = self.realm[name]
         return {"issuer": "fixture-publisher", "keyID": "publisher", "target": self.targets[name],
-            "source": {"repository": "fixture/config", "revision": "a" * 40, "digest": "sha256:" + "b" * 64},
+            "source": {"repository": "fixture/config", "revision": "a" * 40, "digest": SHA256 + "b" * 64},
             "contractVersion": "hanko.sh/iam-contract/v1alpha1", "sequence": sequence,
             "issuedAt": timestamp(now), "notBefore": timestamp(now), "expiresAt": timestamp(now + timedelta(seconds=seconds)),
             "mode": "all-or-refuse", "content": {
-                "realms": [installed.object_value("HankoRealm", realm, {"displayName": display, "otpRequired": True}, labels={"hanko.sh/tenant": name})],
+                "realms": [installed.object_value("HankoRealm", realm, {"displayName": display, "otpRequired": True}, labels={HANKO_SH_TENANT: name})],
                 "apps": [installed.object_value("HankoApplication", name + "-app", {"realmRef": realm, "clientID": name + "-app",
-                    "type": "spa", "redirectURIs": ["https://synthetic.example.invalid/callback"]}, labels={"hanko.sh/tenant": name})]}}
+                    "type": "spa", "redirectURIs": ["https://synthetic.example.invalid/callback"]}, labels={HANKO_SH_TENANT: name})]}}
 
     def tick(self, name):
         self.patch("hankotenant", name, {"metadata": {"annotations": {"fixture.example/reconcile": secrets.token_hex(8)}}})
@@ -310,7 +323,7 @@ class Fleet(installed.Installed):
             ("invalid_mode", lambda p: p.update(mode="force"), "FleetCapabilitiesUnsupported"),
             ("unavailable_global_capability", lambda p: p.update(requirements=["unknown.capability"]), "FleetCapabilityUnsupported"),
             ("minimum_operator", lambda p: p.update(minimumOperatorVersion="99.0.0"), "FleetOperatorVersionUnsupported"),
-            ("unverified_rollback", lambda p: p.update(rollbackOf="sha256:"+"e"*64), "FleetRollbackReferenceInvalid"),
+            ("unverified_rollback", lambda p: p.update(rollbackOf=SHA256+"e"*64), "FleetRollbackReferenceInvalid"),
             ("reserved_metadata", lambda p: p["content"]["apps"][0]["metadata"].update(annotations={"hanko.sh/ownership-approval":"forged"}), "FleetContentAuthorityInvalid"),
             ("status_in_content", lambda p: p["content"]["apps"][0].update(status={"phase":"Ready"}), "FleetContentInvalid"),
             ("unknown_typed_field", lambda p: p["content"]["apps"][0]["spec"].update(unknown=True), "FleetContentInvalid"),
@@ -344,9 +357,9 @@ class Fleet(installed.Installed):
 
     def rollout_reconnect(self):
         old = copy.deepcopy(self.plans["tenant-a"])
-        newer = self.plan("tenant-a", old["sequence"]+1, "Fleet newer")
+        newer = self.plan("tenant-a", old["sequence"]+1, FLEET_NEWER)
         self.publish("tenant-a", newer)
-        self.converged("tenant-a", "Fleet newer")
+        self.converged("tenant-a", FLEET_NEWER)
         self.reject("downgrade_and_old_replay", self.sign(old), "FleetPlanDowngrade")
         current = self.get("hankoapplication", "tenant-a-app")
         before = public_state(current)
@@ -354,7 +367,7 @@ class Fleet(installed.Installed):
         self.record("same_identity_no_content_replay", public_state(self.get("hankoapplication", "tenant-a-app")) == before)
         partial = self.plan("tenant-a", newer["sequence"]+1, "Fleet partial")
         partial["mode"] = "partial"
-        partial["content"]["themes"] = [installed.object_value("HankoTheme", "unsupported-theme", {"buildImage": "registry.example.invalid/theme", "keycloakPVC": "unused"}, labels={"hanko.sh/tenant": "tenant-a"})]
+        partial["content"]["themes"] = [installed.object_value("HankoTheme", "unsupported-theme", {"buildImage": "registry.example.invalid/theme", "keycloakPVC": "unused"}, labels={HANKO_SH_TENANT: "tenant-a"})]
         self.publish("tenant-a", partial, "FleetPlanPartial")
         self.converged("tenant-a", "Fleet partial")
         status = self.get("hankotenant", "tenant-a")["status"]
@@ -365,25 +378,25 @@ class Fleet(installed.Installed):
         rollback.update(sequence=partial["sequence"]+1, rollbackOf=self.identity(newer), issuedAt=timestamp(now),
                         notBefore=timestamp(now), expiresAt=timestamp(now+timedelta(minutes=30)))
         self.publish("tenant-a", rollback)
-        self.converged("tenant-a", "Fleet newer")
+        self.converged("tenant-a", FLEET_NEWER)
         status = self.get("hankotenant", "tenant-a")["status"]["fleetPlan"]
         self.record("referenced_versioned_rollback", status["sequence"] == rollback["sequence"] and status["journal"][-1]["rollbackOf"] == self.identity(newer)
                     and self.ready("hankoapplication", "tenant-b-app"))
 
     def offline(self):
-        self.kubectl("scale", "deployment/hub", "-n", "auth", "--replicas=0")
+        self.kubectl("scale", DEPLOYMENT_HUB, "-n", "auth", "--replicas=0")
         self.kubectl("wait", "--for=delete", "pods", "-n", "auth", "-l", "app=hanko-hub", "--timeout=90s")
         self.expect("tenant-a", "FleetPlanDisconnected", event=True)
         self.restart()
         self.expect("tenant-a", "FleetPlanDisconnected")
         # Native drift is injected by the bootstrap fixture, repaired by the
         # restarted installed controller through the still-valid retained plan.
-        self.api("PUT", "/admin/realms/managed", {"displayName": "Offline drift"})
+        self.api("PUT", ADMIN_REALMS_MANAGED, {"displayName": "Offline drift"})
         self.patch("hankorealm", "managed", {"metadata": {"annotations": {"fixture.example/reconcile": secrets.token_hex(8)}}})
-        wait("offline provider drift recovery", lambda: self.api("GET", "/admin/realms/managed").get("displayName") == "Fleet newer", 120)
+        wait("offline provider drift recovery", lambda: self.api("GET", ADMIN_REALMS_MANAGED).get("displayName") == FLEET_NEWER, 120)
         self.record("offline_restart_repairs_native_drift")
-        self.kubectl("scale", "deployment/hub", "-n", "auth", "--replicas=1")
-        self.kubectl("rollout", "status", "deployment/hub", "-n", "auth", "--timeout=120s")
+        self.kubectl("scale", DEPLOYMENT_HUB, "-n", "auth", "--replicas=1")
+        self.kubectl("rollout", "status", DEPLOYMENT_HUB, "-n", "auth", "--timeout=120s")
         self.forward_hub()
         for name, plan in self.plans.items():
             self.publish(name, plan, "FleetPlanCurrent")
@@ -394,8 +407,8 @@ class Fleet(installed.Installed):
 
     def boundaries(self):
         before = self.protected_state()
-        update = {"ok": True, "agentUpdate": {"version": "99.0.0", "digest": "sha256:" + "c" * 64}}
-        self.hub("tenant-a", ack={"ok": True, "agentUpdate": {"version": self.canary, "digest": "sha256:" + "c" * 64}})
+        update = {"ok": True, "agentUpdate": {"version": "99.0.0", "digest": SHA256 + "c" * 64}}
+        self.hub("tenant-a", ack={"ok": True, "agentUpdate": {"version": self.canary, "digest": SHA256 + "c" * 64}})
         self.expect("tenant-a", "AgentUpdateFailed", event=True)
         self.record("unapproved_command_fields_not_public_logs", self.protected_state() == before)
         self.hub("tenant-a", ack=update)
@@ -440,13 +453,13 @@ class Fleet(installed.Installed):
         self.restart()
         self.expect("tenant-a", "FleetHubEndpointUnapproved", event=True)
         self.record("endpoint_change_no_credential_forwarding", self.hub()["tenant-a"]["fetches"] == fetches)
-        self.patch("hankotenant", "tenant-a", {"spec": {"hubEndpoint": "https://hub.auth.svc:9090"}})
+        self.patch("hankotenant", "tenant-a", {"spec": {"hubEndpoint": HTTPS_HUB_AUTH_SVC_9090}})
         self.expect("tenant-a", "FleetPlanCurrent")
 
     def missing_registration(self):
         name = "no-tenant-routing"
         self.apply(installed.object_value("HankoApplication", name, {"realmRef": "managed", "clientID": name, "type": "spa"},
-                                          labels={"hanko.sh/tenant": "unregistered"}))
+                                          labels={HANKO_SH_TENANT: "unregistered"}))
         wait("unregistered tenant refusal", lambda: any(c.get("reason") == "TenantClientUnavailable"
              for c in self.get("hankoapplication", name).get("status", {}).get("conditions", [])), 60)
         self.record("named_tenant_never_falls_back", not self.api("GET", "/admin/realms/managed/clients?clientId=" + name))
@@ -465,7 +478,7 @@ class Fleet(installed.Installed):
         denied = subprocess.run([str(self.args.kubectl), "--kubeconfig", str(self.config), "patch", "configmap", cache["metadata"]["name"],
             "-n", "auth", "--type=merge", "-p", '{"data":{"envelope.json":"{}"}}'], capture_output=True, timeout=20, check=False)
         self.record("cached_envelope_immutable", denied.returncode != 0 and b"immutable" in denied.stderr)
-        self.kubectl("delete", "configmap", cache["metadata"]["name"], "-n", "auth", "--timeout=30s")
+        self.kubectl("delete", "configmap", cache["metadata"]["name"], "-n", "auth", TIMEOUT_30S)
         self.apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
             "name": cache["metadata"]["name"], "namespace": "auth", "labels": cache["metadata"]["labels"],
             "ownerReferences": cache["metadata"]["ownerReferences"]}, "immutable": True, "data": {"envelope.json": "{}"}})
@@ -473,7 +486,7 @@ class Fleet(installed.Installed):
         self.record("tampered_replaced_cache_not_authority", self.state() == before)
         renewed = self.plan("tenant-a", self.plans["tenant-a"]["sequence"]+1)
         self.publish("tenant-a", renewed)
-        self.converged("tenant-a", "Fleet baseline")
+        self.converged("tenant-a", FLEET_BASELINE)
         self.record("fresh_signed_sequence_recovers_cache_loss")
 
     def local_authority_negatives(self):
@@ -489,7 +502,7 @@ class Fleet(installed.Installed):
             self.trust = copy.deepcopy(original)
             self.save_policy()
             self.publish("tenant-a", self.plans["tenant-a"], "FleetPlanCurrent")
-        self.kubectl("delete", "configmap", "fleet-trust", "-n", "auth", "--timeout=30s")
+        self.kubectl("delete", "configmap", "fleet-trust", "-n", "auth", TIMEOUT_30S)
         self.expect("tenant-a", "FleetTrustUnavailable", event=True)
         self.record("missing_local_trust", self.state() == before)
         self.save_policy()
@@ -537,7 +550,7 @@ class Fleet(installed.Installed):
             checkpoint = self.get("hankotenant", "tenant-a")["status"]["fleetPlan"]
             self.record(kind + "_change_during_fetch_fences_stale_plan", self.state() == before and checkpoint["identity"] == self.identity(original))
             if kind == "tenant":
-                self.patch("hankotenant", "tenant-a", {"spec": {"hubEndpoint": "https://hub.auth.svc:9090"}})
+                self.patch("hankotenant", "tenant-a", {"spec": {"hubEndpoint": HTTPS_HUB_AUTH_SVC_9090}})
                 self.expect("tenant-a", "FleetPlanCurrent")
 
     def cache_write_failure(self):
@@ -560,7 +573,7 @@ class Fleet(installed.Installed):
             candidate = self.plan("tenant-a", self.plans["tenant-a"]["sequence"]+1, "Forbidden cache failure")
             self.reject("cache_write_failure_preserves_state", self.sign(candidate), "FleetCacheWriteFailed")
         finally:
-            self.kubectl("delete", "validatingadmissionpolicybinding,validatingadmissionpolicy", policy, "--timeout=30s")
+            self.kubectl("delete", "validatingadmissionpolicybinding,validatingadmissionpolicy", policy, TIMEOUT_30S)
 
     def checkpoint_restart(self):
         # Externally lose the acknowledgement of the durable verification
@@ -569,7 +582,7 @@ class Fleet(installed.Installed):
         self.configure_api_proxy()
         candidate = self.plan("tenant-a", self.plans["tenant-a"]["sequence"]+1, "Fleet after checkpoint restart")
         extra = installed.object_value("HankoApplication", "checkpoint-app", {"realmRef": "managed", "clientID": "checkpoint-app", "type": "spa"},
-                                       labels={"hanko.sh/tenant": "tenant-a"})
+                                       labels={HANKO_SH_TENANT: "tenant-a"})
         candidate["content"]["apps"].append(extra)
         path = "/apis/hanko.sh/v1alpha1/namespaces/auth/hankotenants/tenant-a/status"
         self.control("api", {"method": "PATCH", "path": path, "action": "lost-ack"}, reset=True)
@@ -590,15 +603,15 @@ class Fleet(installed.Installed):
         self.publish("tenant-a", plan)
         self.converged("tenant-a", "Fleet expiring")
         wait("signed expiry refusal", lambda: self.condition("tenant-a", "FleetPlanExpired"), 90)
-        self.api("PUT", "/admin/realms/managed", {"displayName": "Preserve expired drift"})
+        self.api("PUT", ADMIN_REALMS_MANAGED, {"displayName": PRESERVE_EXPIRED_DRIFT})
         self.control("keycloak", None, reset=True)
         self.patch("hankorealm", "managed", {"spec": {"displayName": "Forbidden expired write"}})
         time.sleep(3)
-        self.record("expired_plan_no_native_mutation", self.api("GET", "/admin/realms/managed")["displayName"] == "Preserve expired drift"
+        self.record("expired_plan_no_native_mutation", self.api("GET", ADMIN_REALMS_MANAGED)["displayName"] == PRESERVE_EXPIRED_DRIFT
                     and self.control("keycloak", None)["attempted_counts"].get("PUT /admin/realms/managed", 0) == 0)
         self.restart()
         self.expect("tenant-a", "FleetPlanExpired")
-        self.record("expired_identity_survives_restart", self.api("GET", "/admin/realms/managed")["displayName"] == "Preserve expired drift")
+        self.record("expired_identity_survives_restart", self.api("GET", ADMIN_REALMS_MANAGED)["displayName"] == PRESERVE_EXPIRED_DRIFT)
 
     def leak_scan(self):
         self.stop_log_capture()
@@ -633,7 +646,7 @@ class Fleet(installed.Installed):
         self.mirror_scanned_image()
         self.keycloak()
         self.record("exact_kubernetes_and_keycloak", self.api("GET", "/admin/serverinfo")["systemInfo"]["version"] == self.args.keycloak_version)
-        self.provider_url = "https://keycloak.auth.svc:8443"
+        self.provider_url = HTTPS_KEYCLOAK_AUTH_SVC_8443
         self.identities()
         self.signing_keys()
         self.start_hub()
@@ -644,7 +657,7 @@ class Fleet(installed.Installed):
         self.setup_tenants()
         for name in self.hub_token:
             self.publish(name, self.plan(name, 1))
-            self.converged(name, "Fleet baseline")
+            self.converged(name, FLEET_BASELINE)
         self.record("two_dedicated_tenants_real_provider_converged")
         self.missing_registration()
         self.negatives()

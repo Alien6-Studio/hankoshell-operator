@@ -28,6 +28,28 @@ import yaml
 from tools.qualification.lib.evidence_privacy import contains_jwt
 from tools.qualification.fixtures import python_image
 
+KUBERNETES_IO = "kubernetes.io"
+WELL_KNOWN_OPENID_CONFIGURATION = "/.well-known/openid-configuration"
+TLS_KEY = "tls.key"
+TLS_CRT = "tls.crt"
+ADMIN_REALMS = "/admin/realms"
+ADMIN_REALMS_MANAGED_CLIENTS = "/admin/realms/managed/clients/"
+ADMIN_REALMS_MANAGED = "/admin/realms/managed"
+ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES = "/admin/realms/managed/identity-provider/instances"
+PERMISSION_PROOF = "/permission-proof"
+ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS = "/admin/realms/managed/authentication/flows"
+WORKLOAD_KUBE = "/workload-kube"
+ADMIN_REALMS_MANAGED_CLIENTS_2 = "/admin/realms/managed/clients"
+JWT_CREDENTIAL_SUB = "jwt.credential.sub"
+JWT_CREDENTIAL_ISSUER = "jwt.credential.issuer"
+CLIENT_SECRET = "/client-secret"
+HANKO_SH_WORKLOAD_TRUST_OWNER = "hanko.sh/workload-trust-owner"
+ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES_2 = "/admin/realms/managed/identity-provider/instances/workload-kube"
+TYPE_BIND_SRC = "type=bind,src="
+EXECUTIONS = "/executions"
+ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_2 = "/admin/realms/managed/authentication/flows/"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 spec = importlib.util.spec_from_file_location("system_fixture", ROOT / "tools/qualification/scenarios/system_test.py")
@@ -61,7 +83,7 @@ def run(args, input=None, timeout=240, include_stderr=False):
 def claims(token):
     encoded = token.split(".")[1]
     value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-    return {k: value[k] for k in ("iss", "sub", "aud", "iat", "nbf", "exp", "kubernetes.io") if k in value}
+    return {k: value[k] for k in ("iss", "sub", "aud", "iat", "nbf", "exp", KUBERNETES_IO) if k in value}
 
 
 def binding_subject(namespace, name):
@@ -129,7 +151,7 @@ class Fixture(system.System):
         if actual != "v" + self.args.kubernetes_version:
             raise ValueError("The real Kubernetes server version differs from the requested qualification")
         self.report["node_image"] = node
-        self.report["discovery"] = json.loads(self.kubectl("get", "--raw", "/.well-known/openid-configuration"))
+        self.report["discovery"] = json.loads(self.kubectl("get", "--raw", WELL_KNOWN_OPENID_CONFIGURATION))
         self.report["cluster_namespace_uid"] = self.get("namespace", "kube-system")["metadata"]["uid"]
         configuration = json.loads(self.kubectl("config", "view", "--raw", "-o", "json"))
         ca = base64.b64decode(configuration["clusters"][0]["cluster"]["certificate-authority-data"])
@@ -182,7 +204,7 @@ class Fixture(system.System):
         self.keycloak_image = self.name + "-keycloak:fixture"
         run(["docker", "build", "--network=none", "--tag", self.keycloak_image, "--file", dockerfile, build])
         run([self.args.kind, "load", "docker-image", self.keycloak_image, "--name", self.name])
-        cert, key = self.private / "tls.crt", self.private / "tls.key"
+        cert, key = self.private / TLS_CRT, self.private / TLS_KEY
         run([self.args.openssl, "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
              "-keyout", key, "-out", cert, "-days", str(getattr(self, "certificate_days", 1)), "-subj", "/CN=keycloak.auth.svc",
              "-addext", "subjectAltName=DNS:keycloak.auth.svc,DNS:localhost" + getattr(self, "extra_certificate_names", ""),
@@ -197,7 +219,7 @@ class Fixture(system.System):
             {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other"}},
             {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "keycloak-discovery", "namespace": "auth"}},
             self.secret("keycloak-bootstrap", {"username": "fixture-admin", "password": self.password}),
-            self.secret("keycloak-tls", {"tls.crt": cert.read_text(), "tls.key": key.read_text()}))
+            self.secret("keycloak-tls", {TLS_CRT: cert.read_text(), TLS_KEY: key.read_text()}))
         security = {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000,
                     "seccompProfile": {"type": "RuntimeDefault"}}
         self.apply({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "keycloak", "namespace": "auth"}, "spec": {
@@ -229,13 +251,13 @@ class Fixture(system.System):
         self.endpoint = "https://localhost:" + re.search(r"Forwarding from 127.0.0.1:(\d+)", log.read_text())[1]
         self.token = self.access_token({"client_id": "admin-cli", "grant_type": "password", "username": "fixture-admin", "password": self.password})
         self.token_at = time.monotonic()
-        self.api("POST", "/admin/realms", {"realm": "managed", "enabled": True})
+        self.api("POST", ADMIN_REALMS, {"realm": "managed", "enabled": True})
         self.report["keycloak_image"] = image
 
     def pod(self, name, account, namespace="workload"):
         self.apply({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": account, "namespace": namespace}},
             {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "keycloak-ca", "namespace": namespace},
-             "data": {"ca.crt": (self.private / "tls.crt").read_text()}},
+             "data": {"ca.crt": (self.private / TLS_CRT).read_text()}},
             {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": namespace}, "spec": {
                 "serviceAccountName": account, "automountServiceAccountToken": False,
                 "securityContext": {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000,
@@ -315,14 +337,14 @@ except urllib.error.HTTPError as e:
              "--config", path, "--kubeconfig", self.foreign_config, "--wait", "120s"])
         run([self.args.kubectl, "--kubeconfig", self.foreign_config, "create", "namespace", "workload"])
         run([self.args.kubectl, "--kubeconfig", self.foreign_config, "create", "serviceaccount", "worker", "-n", "workload"])
-        actual = json.loads(run([self.args.kubectl, "--kubeconfig", self.foreign_config, "get", "--raw", "/.well-known/openid-configuration"]))
+        actual = json.loads(run([self.args.kubectl, "--kubeconfig", self.foreign_config, "get", "--raw", WELL_KNOWN_OPENID_CONFIGURATION]))
         self.report["foreign_discovery"] = actual
         if actual["issuer"] != issuer:
             raise ValueError("Foreign cluster issuer was not applied")
         # This fixture explicitly publishes discovery/JWKS, not workload tokens.
         # External Keycloak has no mounted Kubernetes credential.
         public = [{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
-                   "metadata": {"name": "fixture-public-jwks"}, "rules": [{"nonResourceURLs": ["/.well-known/openid-configuration", "/openid/v1/jwks"], "verbs": ["get"]}]},
+                   "metadata": {"name": "fixture-public-jwks"}, "rules": [{"nonResourceURLs": [WELL_KNOWN_OPENID_CONFIGURATION, "/openid/v1/jwks"], "verbs": ["get"]}]},
                   {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
                    "metadata": {"name": "fixture-public-jwks"}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "fixture-public-jwks"},
                    "subjects": [{"kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": "system:unauthenticated"}]}]
@@ -331,10 +353,10 @@ except urllib.error.HTTPError as e:
     def client_update(self, changes, name="workload-a"):
         client = self.client("managed", name)
         client.update(changes)
-        self.api("PUT", "/admin/realms/managed/clients/" + client["id"], client)
+        self.api("PUT", ADMIN_REALMS_MANAGED_CLIENTS + client["id"], client)
 
     def permissions(self):
-        self.api("POST", "/admin/realms", {"realm": "unrelated", "enabled": True})
+        self.api("POST", ADMIN_REALMS, {"realm": "unrelated", "enabled": True})
         self.api("POST", "/admin/realms/managed/users", {"username": "impersonation-target", "enabled": True})
         target = self.api("GET", "/admin/realms/managed/users?username=impersonation-target")[0]["id"]
         proxy = self.client("master", "managed-realm")
@@ -356,9 +378,9 @@ except urllib.error.HTTPError as e:
             self.api("POST", f'/admin/realms/master/clients/{client["id"]}/scope-mappings/clients/{proxy["id"]}', roles)
             token = self.access_token({"client_id": profile, "client_secret": secret, "grant_type": "client_credentials"})
             denied = [("POST", "/admin/realms/managed/users", {"username": "forbidden"}),
-                ("DELETE", "/admin/realms/managed", None),
-                ("PUT", "/admin/realms/managed", {"sslRequired": "none"}),
-                ("POST", "/admin/realms", {"realm": "forbidden"}),
+                ("DELETE", ADMIN_REALMS_MANAGED, None),
+                ("PUT", ADMIN_REALMS_MANAGED, {"sslRequired": "none"}),
+                ("POST", ADMIN_REALMS, {"realm": "forbidden"}),
                 ("PUT", "/admin/realms/master", {"enabled": False}),
                 ("PUT", "/admin/realms/unrelated", {"enabled": False}),
                 ("POST", f"/admin/realms/managed/users/{target}/impersonation", {})]
@@ -366,49 +388,49 @@ except urllib.error.HTTPError as e:
                 self.api(method, path, data, token=token, expected=(403,))
             record = {"roles": role_names, "denials": [method + " " + path for method, path, _ in denied]}
             if profile == "trust-writer":
-                base = "/admin/realms/managed/identity-provider/instances"
+                base = ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES
                 payload = {"alias": "permission-proof", "providerId": "kubernetes", "enabled": True,
                            "config": {"issuer": self.report["foreign_discovery"]["issuer"]}}
                 self.api("POST", base, payload, token=token)
-                observed = self.api("GET", base + "/permission-proof", token=token)
+                observed = self.api("GET", base + PERMISSION_PROOF, token=token)
                 observed["displayName"] = "updated-by-trust-writer"
-                self.api("PUT", base + "/permission-proof", observed, token=token)
-                self.api("DELETE", base + "/permission-proof", token=token)
-                self.api("GET", base + "/permission-proof", token=token, expected=(404,))
+                self.api("PUT", base + PERMISSION_PROOF, observed, token=token)
+                self.api("DELETE", base + PERMISSION_PROOF, token=token)
+                self.api("GET", base + PERMISSION_PROOF, token=token, expected=(404,))
                 record["provider_crud"] = True
                 # This role is realm-wide: an unrelated broker is writable too.
                 unrelated = {"alias": "unrelated-broker", "providerId": "oidc", "config": {"clientId": "public-test"}}
                 self.api("POST", base, unrelated, token=token)
                 self.api("DELETE", base + "/unrelated-broker", token=token)
                 record["unrelated_idp_write"] = "allowed (realm-wide native role)"
-                self.api("GET", "/admin/realms/managed/authentication/flows", token=token, expected=(403,))
+                self.api("GET", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS, token=token, expected=(403,))
             elif profile == "trust-reader":
-                base = "/admin/realms/managed/identity-provider/instances"
+                base = ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES
                 self.api("GET", base, token=token)
-                observed = self.api("GET", base + "/workload-kube", token=token)
+                observed = self.api("GET", base + WORKLOAD_KUBE, token=token)
                 self.api("POST", base, {"alias": "forbidden-trust", "providerId": "kubernetes"}, token=token, expected=(403,))
-                self.api("PUT", base + "/workload-kube", observed, token=token, expected=(403,))
-                self.api("DELETE", base + "/workload-kube", token=token, expected=(403,))
+                self.api("PUT", base + WORKLOAD_KUBE, observed, token=token, expected=(403,))
+                self.api("DELETE", base + WORKLOAD_KUBE, token=token, expected=(403,))
                 record["provider_read_only"] = True
             elif profile in ("client-writer", "federated-writer"):
-                self.api("POST", "/admin/realms/managed/clients", {"clientId": "permission-" + profile,
+                self.api("POST", ADMIN_REALMS_MANAGED_CLIENTS_2, {"clientId": "permission-" + profile,
                     "serviceAccountsEnabled": True, "clientAuthenticatorType": "federated-jwt",
-                    "attributes": {"jwt.credential.issuer": "workload-kube", "jwt.credential.sub": "permission-subject"}}, token=token)
+                    "attributes": {JWT_CREDENTIAL_ISSUER: "workload-kube", JWT_CREDENTIAL_SUB: "permission-subject"}}, token=token)
                 observed = self.client("managed", "permission-" + profile)
-                self.api("GET", "/admin/realms/managed/clients/" + observed["id"], token=token)
-                native_secret = self.api("GET", "/admin/realms/managed/clients/" + observed["id"] + "/client-secret", token=token).get("value")
+                self.api("GET", ADMIN_REALMS_MANAGED_CLIENTS + observed["id"], token=token)
+                native_secret = self.api("GET", ADMIN_REALMS_MANAGED_CLIENTS + observed["id"] + CLIENT_SECRET, token=token).get("value")
                 if not native_secret:
                     raise ValueError("Scoped client writer cannot read the native recovery credential")
                 self.sensitive.append(native_secret)
                 record["native_secret_recovery_read"] = True
-                self.api("PUT", "/admin/realms/managed/clients/" + observed["id"], observed, token=token)
-                self.api("DELETE", "/admin/realms/managed/clients/" + observed["id"], token=token)
+                self.api("PUT", ADMIN_REALMS_MANAGED_CLIENTS + observed["id"], observed, token=token)
+                self.api("DELETE", ADMIN_REALMS_MANAGED_CLIENTS + observed["id"], token=token)
                 record["client_crud"] = True
-                self.api("GET", "/admin/realms/managed/identity-provider/instances", token=token, expected=(403,))
+                self.api("GET", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES, token=token, expected=(403,))
                 if profile == "federated-writer":
                     record["flow_reads"] = self.api("GET", "/admin/realms/managed/authentication/flows/clients/executions", token=token)
                 else:
-                    self.api("GET", "/admin/realms/managed/authentication/flows", token=token, expected=(403,))
+                    self.api("GET", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS, token=token, expected=(403,))
             else:
                 record["flow_reads"] = self.api("GET", "/admin/realms/managed/authentication/flows/clients/executions", token=token)
                 self.api("POST", "/admin/realms/managed/authentication/flows/clients/copy", {"newName": "forbidden-flow"}, token=token, expected=(403,))
@@ -439,18 +461,18 @@ except urllib.error.HTTPError as e:
     def prepare_native(self):
         provider = {"alias": "workload-kube", "providerId": "kubernetes", "enabled": True,
                     "config": {"issuer": self.report["discovery"]["issuer"],
-                               "hanko.sh/workload-trust-owner": self.get("namespace", "auth")["metadata"]["uid"]}}
-        self.api("POST", "/admin/realms/managed/identity-provider/instances", provider)
-        self.report["provider_created"] = self.api("GET", "/admin/realms/managed/identity-provider/instances/workload-kube")
-        self.api("POST", "/admin/realms/managed/clients", {"clientId": "workload-a", "protocol": "openid-connect",
+                               HANKO_SH_WORKLOAD_TRUST_OWNER: self.get("namespace", "auth")["metadata"]["uid"]}}
+        self.api("POST", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES, provider)
+        self.report["provider_created"] = self.api("GET", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES_2)
+        self.api("POST", ADMIN_REALMS_MANAGED_CLIENTS_2, {"clientId": "workload-a", "protocol": "openid-connect",
             "enabled": True, "publicClient": False, "serviceAccountsEnabled": True, "standardFlowEnabled": False,
             "directAccessGrantsEnabled": False, "fullScopeAllowed": False, "clientAuthenticatorType": "federated-jwt",
-            "attributes": {"jwt.credential.issuer": "workload-kube", "jwt.credential.sub": binding_subject("workload", "worker")}})
+            "attributes": {JWT_CREDENTIAL_ISSUER: "workload-kube", JWT_CREDENTIAL_SUB: binding_subject("workload", "worker")}})
         client = self.client("managed", "workload-a")
         self.report["client_created"] = {k: client[k] for k in ("id", "clientId", "clientAuthenticatorType", "serviceAccountsEnabled", "attributes")}
-        self.api("POST", "/admin/realms/managed/clients", {"clientId": "workload-b", "protocol": "openid-connect",
+        self.api("POST", ADMIN_REALMS_MANAGED_CLIENTS_2, {"clientId": "workload-b", "protocol": "openid-connect",
             "enabled": True, "publicClient": False, "serviceAccountsEnabled": True, "clientAuthenticatorType": "federated-jwt",
-            "attributes": {"jwt.credential.issuer": "workload-kube", "jwt.credential.sub": binding_subject("workload", "other")}})
+            "attributes": {JWT_CREDENTIAL_ISSUER: "workload-kube", JWT_CREDENTIAL_SUB: binding_subject("workload", "other")}})
 
     def check(self, name, value, expected_status, client="workload-a", issuer=REALM_ISSUER):
         self.report["checks"][name] = value
@@ -481,14 +503,14 @@ except urllib.error.HTTPError as e:
             raise RuntimeError("Native production controller action failed: " + action)
 
     def controller_authentication(self):
-        self.api("POST", "/admin/realms", {"realm": CONTROLLER_REALM, "enabled": True})
+        self.api("POST", ADMIN_REALMS, {"realm": CONTROLLER_REALM, "enabled": True})
         profiles = {"controller-observer": ["view-identity-providers", "view-realm"],
                     "controller-trust-writer": ["manage-identity-providers", "view-realm"],
                     "controller-dependent-reader": ["view-clients"],
                     "controller-client-writer": ["manage-clients", "view-realm"]}
         credentials = {name: self.adoption_identity(name, CONTROLLER_REALM, roles) for name, roles in profiles.items()}
         self.pod("controller-legacy", "controller-legacy")
-        self.controller_input = {"Endpoint": self.endpoint, "CA": (self.private / "tls.crt").read_text(),
+        self.controller_input = {"Endpoint": self.endpoint, "CA": (self.private / TLS_CRT).read_text(),
             "Kubeconfig": str(self.config), "Realm": CONTROLLER_REALM, "Issuer": self.report["discovery"]["issuer"],
             "KeysHash": "sha256:" + hashlib.sha256(self.kubectl("get", "--raw", "/openid/v1/jwks").encode()).hexdigest(),
             "ExpectedUID": self.get("serviceaccount", "worker", "workload")["metadata"]["uid"],
@@ -558,12 +580,12 @@ except urllib.error.HTTPError as e:
         self.check("wrong_client", self.assertion(token, client="workload-b"), (400, 401))
         multiple = self.token_request(audiences=[REALM_ISSUER, "https://kubernetes.default.svc.cluster.local"])
         self.check("multiple_audiences", self.assertion(multiple), (400, 401))
-        self.api("POST", "/admin/realms", {"realm": "realm-b", "enabled": True})
+        self.api("POST", ADMIN_REALMS, {"realm": "realm-b", "enabled": True})
         self.api("POST", "/admin/realms/realm-b/identity-provider/instances", {"alias": "workload-kube", "providerId": "kubernetes", "enabled": True,
             "config": {"issuer": self.report["discovery"]["issuer"]}})
         self.api("POST", "/admin/realms/realm-b/clients", {"clientId": "workload-a", "protocol": "openid-connect", "enabled": True,
             "publicClient": False, "serviceAccountsEnabled": True, "clientAuthenticatorType": "federated-jwt",
-            "attributes": {"jwt.credential.issuer": "workload-kube", "jwt.credential.sub": binding_subject("workload", "worker")}})
+            "attributes": {JWT_CREDENTIAL_ISSUER: "workload-kube", JWT_CREDENTIAL_SUB: binding_subject("workload", "worker")}})
         self.check("cross_realm", self.assertion(token, realm="realm-b"), (400, 401))
         parts = token.split(".")
         signature = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
@@ -586,14 +608,14 @@ except urllib.error.HTTPError as e:
                 decision = self.assertion(minted)
                 self.report["token_lifetime_limits"][str(seconds)] = {"requested": seconds, "issued": c["exp"] - c["iat"], **decision}
                 self.check("lifetime_" + str(seconds), decision, 200)
-        provider_path = "/admin/realms/managed/identity-provider/instances/workload-kube"
+        provider_path = ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES_2
         provider = self.api("GET", provider_path)
         provider["config"]["fedClientAssertionMaxExp"] = "600"
         provider["config"]["allowedClockSkew"] = "0"
         self.api("PUT", provider_path, provider)
         self.report["provider_updated"] = self.api("GET", provider_path)
         if (self.report["provider_updated"]["internalId"] != self.report["provider_created"]["internalId"]
-                or self.report["provider_updated"]["config"]["hanko.sh/workload-trust-owner"] != provider["config"]["hanko.sh/workload-trust-owner"]):
+                or self.report["provider_updated"]["config"][HANKO_SH_WORKLOAD_TRUST_OWNER] != provider["config"][HANKO_SH_WORKLOAD_TRUST_OWNER]):
             raise ValueError("Provider update did not preserve native identity and fixture UID marker")
         provider["enabled"] = False
         self.api("PUT", provider_path, provider)
@@ -601,7 +623,7 @@ except urllib.error.HTTPError as e:
         provider["enabled"] = True
         self.api("PUT", provider_path, provider)
         duplicate = {"alias": "duplicate-issuer", "providerId": "kubernetes", "config": {"issuer": provider["config"]["issuer"]}}
-        self.api("POST", "/admin/realms/managed/identity-provider/instances", duplicate, expected=(400,))
+        self.api("POST", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES, duplicate, expected=(400,))
         self.report["duplicate_issuer_create"] = {"http_status": 400}
         try:
             binding_subject("workload", "default")
@@ -616,9 +638,9 @@ except urllib.error.HTTPError as e:
         self.client_update({"serviceAccountsEnabled": False})
         self.check("service_accounts_disabled", self.assertion(token), (400, 401))
         self.client_update({"serviceAccountsEnabled": True})
-        self.client_update({"attributes": {"jwt.credential.issuer": "wrong-provider", "jwt.credential.sub": binding_subject("workload", "worker")}})
+        self.client_update({"attributes": {JWT_CREDENTIAL_ISSUER: "wrong-provider", JWT_CREDENTIAL_SUB: binding_subject("workload", "worker")}})
         self.check("wrong_provider_alias", self.assertion(token), (400, 401))
-        self.client_update({"attributes": {"jwt.credential.issuer": "workload-kube", "jwt.credential.sub": binding_subject("workload", "worker")}})
+        self.client_update({"attributes": {JWT_CREDENTIAL_ISSUER: "workload-kube", JWT_CREDENTIAL_SUB: binding_subject("workload", "worker")}})
         provider["config"]["issuer"] = self.report["foreign_discovery"]["issuer"]
         self.api("PUT", provider_path, provider)
         self.check("wrong_provider_issuer", self.assertion(token), (400, 401))
@@ -648,13 +670,13 @@ except urllib.error.HTTPError as e:
         self.external_name = self.name + "-external-keycloak"
         # Bind individual files, never the private directory containing cluster
         # administrator kubeconfigs. The private parent is mode 0700 on the host.
-        (self.private / "tls.key").chmod(0o644)
+        (self.private / TLS_KEY).chmod(0o644)
         run(["docker", "run", "--detach", "--name", self.external_name, "--network", "kind", "--publish", "127.0.0.1::8443",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--read-only", "--user", "1000:1000",
             "--tmpfs", "/tmp:rw,uid=1000,gid=1000", "--tmpfs", "/opt/keycloak/data:rw,uid=1000,gid=1000",
-            "--mount", "type=bind,src=" + str(self.private / "tls.crt") + ",dst=/fixture/tls.crt,readonly",
-            "--mount", "type=bind,src=" + str(self.private / "tls.key") + ",dst=/fixture/tls.key,readonly",
-            "--mount", "type=bind,src=" + str(ca) + ",dst=/fixture/external-kube-ca.crt,readonly",
+            "--mount", TYPE_BIND_SRC + str(self.private / TLS_CRT) + ",dst=/fixture/tls.crt,readonly",
+            "--mount", TYPE_BIND_SRC + str(self.private / TLS_KEY) + ",dst=/fixture/tls.key,readonly",
+            "--mount", TYPE_BIND_SRC + str(ca) + ",dst=/fixture/external-kube-ca.crt,readonly",
             "--env", "KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin", "--env", "KC_BOOTSTRAP_ADMIN_PASSWORD=" + self.password,
             self.keycloak_image, "start", "--optimized", "--http-enabled=false", "--hostname=https://keycloak.auth.svc:8443",
             "--https-protocols=TLSv1.3", "--https-certificate-file=/fixture/tls.crt", "--https-certificate-key-file=/fixture/tls.key",
@@ -674,16 +696,16 @@ except urllib.error.HTTPError as e:
             system.wait("External HTTPS Keycloak", started, 120)
             self.token = self.access_token({"client_id": "admin-cli", "grant_type": "password", "username": "fixture-admin", "password": self.password})
             self.token_at = time.monotonic()
-            self.api("POST", "/admin/realms", {"realm": "managed", "enabled": True})
-            path = "/admin/realms/managed/identity-provider/instances/workload-kube"
+            self.api("POST", ADMIN_REALMS, {"realm": "managed", "enabled": True})
+            path = ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES_2
             payload = {"alias": "workload-kube", "providerId": "kubernetes", "enabled": True,
                        "config": {"issuer": self.report["foreign_discovery"]["issuer"]}}
-            self.api("POST", "/admin/realms/managed/identity-provider/instances", payload)
+            self.api("POST", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES, payload)
             self.report["external_provider_created"] = self.api("GET", path)
-            self.api("POST", "/admin/realms/managed/clients", {"clientId": "workload-a", "protocol": "openid-connect",
+            self.api("POST", ADMIN_REALMS_MANAGED_CLIENTS_2, {"clientId": "workload-a", "protocol": "openid-connect",
                 "enabled": True, "publicClient": False, "serviceAccountsEnabled": True, "standardFlowEnabled": False,
                 "directAccessGrantsEnabled": False, "fullScopeAllowed": False, "clientAuthenticatorType": "federated-jwt",
-                "attributes": {"jwt.credential.issuer": "workload-kube", "jwt.credential.sub": binding_subject("workload", "worker")}})
+                "attributes": {JWT_CREDENTIAL_ISSUER: "workload-kube", JWT_CREDENTIAL_SUB: binding_subject("workload", "worker")}})
             self.check("external_public_discovery", self.assertion(foreign_token), 200)
             payload["config"] = {"issuer": self.report["discovery"]["issuer"],
                                  "issuerDiscoveryUrl": self.report["foreign_discovery"]["issuer"]}
@@ -723,7 +745,7 @@ except urllib.error.HTTPError as e:
         self.client_update({"clientAuthenticatorType": "federated-jwt"})
         self.check("client_secret_attempt", self.exchange(fields), (400, 401))
         self.check("assertion_after_migration", self.assertion(token), 200)
-        recovered = self.api("GET", "/admin/realms/managed/clients/" + self.client("managed", "workload-a")["id"] + "/client-secret").get("value")
+        recovered = self.api("GET", ADMIN_REALMS_MANAGED_CLIENTS + self.client("managed", "workload-a")["id"] + CLIENT_SECRET).get("value")
         if recovered != credential:
             raise ValueError("Native fallback did not preserve the same recovery secret")
         self.sensitive.append(recovered)
@@ -735,32 +757,32 @@ except urllib.error.HTTPError as e:
         self.client_update({"clientAuthenticatorType": "federated-jwt"})
         self.check("return_to_kubernetes", self.assertion(token), 200)
         self.check("return_rejects_secret", self.exchange(fields), (400, 401))
-        self.report["inactive_native_secret_retained"] = bool(self.api("GET", "/admin/realms/managed/clients/" + self.client("managed", "workload-a")["id"] + "/client-secret").get("value"))
+        self.report["inactive_native_secret_retained"] = bool(self.api("GET", ADMIN_REALMS_MANAGED_CLIENTS + self.client("managed", "workload-a")["id"] + CLIENT_SECRET).get("value"))
 
     def flows(self, token):
-        realm = self.api("GET", "/admin/realms/managed")
+        realm = self.api("GET", ADMIN_REALMS_MANAGED)
         alias = realm["clientAuthenticationFlow"]
-        executions = self.api("GET", "/admin/realms/managed/authentication/flows/" + alias + "/executions")
+        executions = self.api("GET", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_2 + alias + EXECUTIONS)
         fed = [e for e in executions if e.get("providerId") == "federated-jwt"]
         if len(fed) != 1 or fed[0]["requirement"] != "ALTERNATIVE":
             raise ValueError("Fresh realm does not have the expected native client execution")
         self.report["fresh_realm_client_flow"] = {"alias": alias, "executions": executions}
-        builtin = [f for f in self.api("GET", "/admin/realms/managed/authentication/flows") if f["alias"] == alias][0]
-        self.api("DELETE", "/admin/realms/managed/authentication/flows/" + builtin["id"], expected=(400,))
+        builtin = [f for f in self.api("GET", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS) if f["alias"] == alias][0]
+        self.api("DELETE", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_2 + builtin["id"], expected=(400,))
         self.report["builtin_client_flow_delete"] = {"http_status": 400}
         disabled = dict(fed[0], requirement="DISABLED")
-        self.api("PUT", "/admin/realms/managed/authentication/flows/" + alias + "/executions", disabled, expected=(204,))
+        self.api("PUT", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_2 + alias + EXECUTIONS, disabled, expected=(204,))
         self.check("builtin_execution_disabled", self.assertion(token), (400, 401))
-        self.api("PUT", "/admin/realms/managed/authentication/flows/" + alias + "/executions", fed[0], expected=(204,))
+        self.api("PUT", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_2 + alias + EXECUTIONS, fed[0], expected=(204,))
         self.check("builtin_execution_restored", self.assertion(token), 200)
         self.report["builtin_execution_requirement_write"] = {"http_status": 204, "allowed_for_fixture_administrator": True}
-        self.api("POST", "/admin/realms/managed/authentication/flows/" + alias + "/copy", {"newName": "legacy-clients"})
+        self.api("POST", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_2 + alias + "/copy", {"newName": "legacy-clients"})
         copy = self.api("GET", "/admin/realms/managed/authentication/flows/legacy-clients/executions")
         missing = [e for e in copy if e.get("providerId") == "federated-jwt"][0]
         self.api("DELETE", "/admin/realms/managed/authentication/executions/" + missing["id"])
-        self.api("PUT", "/admin/realms/managed", {"clientAuthenticationFlow": "legacy-clients"})
+        self.api("PUT", ADMIN_REALMS_MANAGED, {"clientAuthenticationFlow": "legacy-clients"})
         self.check("legacy_flow_missing_execution", self.assertion(token), (400, 401))
-        self.api("PUT", "/admin/realms/managed", {"clientAuthenticationFlow": alias})
+        self.api("PUT", ADMIN_REALMS_MANAGED, {"clientAuthenticationFlow": alias})
         self.check("fresh_flow_restored", self.assertion(token), 200)
 
     def identity_lifecycle(self, token):
@@ -797,7 +819,7 @@ except urllib.error.HTTPError as e:
             if current != rotation:
                 c = claims(current)
                 self.report["projected_rotation"] = {"first_iat": rotation_claims["iat"], "next_iat": c["iat"],
-                    "lifetime": c["exp"] - c["iat"], "same_sa_uid": c["kubernetes.io"]["serviceaccount"]["uid"] == rotation_claims["kubernetes.io"]["serviceaccount"]["uid"]}
+                    "lifetime": c["exp"] - c["iat"], "same_sa_uid": c[KUBERNETES_IO]["serviceaccount"]["uid"] == rotation_claims[KUBERNETES_IO]["serviceaccount"]["uid"]}
                 break
             time.sleep(5)
         if "projected_rotation" not in self.report:

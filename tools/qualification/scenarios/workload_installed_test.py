@@ -25,6 +25,32 @@ import yaml
 
 from tools.qualification.lib.evidence_privacy import contains_jwt
 
+SNAPSHOT_JSON = "snapshot.json"
+HANKO_SH_TENANT = "hanko.sh/tenant"
+DEPLOYMENT_SYSTEM_OPERATOR = "deployment/system-operator"
+REPLICAS_0 = "--replicas=0"
+TIMEOUT_90S = "--timeout=90s"
+FOR_DELETE = "--for=delete"
+APP_KUBERNETES_IO_INSTANCE_SYSTEM = "app.kubernetes.io/instance=system"
+TIMEOUT_180S = "--timeout=180s"
+ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES = "/admin/realms/managed/identity-provider/instances"
+TLS_CRT = "tls.crt"
+CA_CRT = "ca.crt"
+RBAC_AUTHORIZATION_K8S_IO_V1 = "rbac.authorization.k8s.io/v1"
+RBAC_AUTHORIZATION_K8S_IO = "rbac.authorization.k8s.io"
+WORKLOAD_IDENTITY_JSON = "workload-identity.json"
+PROTOCOL_OPENID_CONNECT_TOKEN = "/protocol/openid-connect/token"
+WAIT_TRUE = "--wait=true"
+ADMIN_REALMS_MANAGED_CLIENTS = "/admin/realms/managed/clients/"
+ADMIN_REALMS_MANAGED_CLIENTS_2 = "/admin/realms/managed/clients"
+CLIENT_SECRET = "/client-secret"
+PATCH = "PATCH "
+POST_ADMIN_REALMS_MANAGED_CLIENTS = "POST /admin/realms/managed/clients"
+POST = "POST "
+ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_CLIENT = "/admin/realms/managed/authentication/flows/clients/executions"
+FIXTURE_CONTROL = "/__fixture/control"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 spec = importlib.util.spec_from_file_location("native_workload", ROOT / "tools/qualification/fixtures/workload_identity_probe.py")
@@ -45,10 +71,10 @@ def object_value(kind, name, spec=None, namespace="auth", **metadata):
 def snapshot_capture_valid(snapshot, capture, expected_name):
     """Require stored content and scope, not only a successful controller phase."""
     status, metadata = snapshot.get("status", {}), snapshot["metadata"]
-    raw = capture.get("data", {}).get("snapshot.json", "")
+    raw = capture.get("data", {}).get(SNAPSHOT_JSON, "")
     if (status.get("phase") != "Done" or capture.get("immutable") is not True
             or capture.get("metadata", {}).get("uid") != status.get("configMapUID")
-            or not status.get("configMapUID") or set(capture.get("data", {})) != {"snapshot.json"}
+            or not status.get("configMapUID") or set(capture.get("data", {})) != {SNAPSHOT_JSON}
             or hashlib.sha256(raw.encode()).hexdigest() != status.get("configHash")):
         return False
     try:
@@ -63,8 +89,8 @@ def snapshot_capture_valid(snapshot, capture, expected_name):
                 current = item.get("metadata", {})
                 labels, expected = current.get("labels", {}), metadata.get("labels", {})
                 if (current.get("namespace") != metadata["namespace"]
-                        or ("hanko.sh/tenant" in labels) != ("hanko.sh/tenant" in expected)
-                        or labels.get("hanko.sh/tenant") != expected.get("hanko.sh/tenant")):
+                        or (HANKO_SH_TENANT in labels) != (HANKO_SH_TENANT in expected)
+                        or labels.get(HANKO_SH_TENANT) != expected.get(HANKO_SH_TENANT)):
                     return False
     except (ValueError, TypeError, AttributeError):
         return False
@@ -129,7 +155,7 @@ class Installed(native.Fixture):
 
     def start_log_capture(self):
         self.stop_log_capture()
-        process = subprocess.Popen([str(self.args.kubectl), "--kubeconfig", str(self.config), "logs", "-f", "deployment/system-operator", "-n", "auth"],
+        process = subprocess.Popen([str(self.args.kubectl), "--kubeconfig", str(self.config), "logs", "-f", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.operator_log_process = process
         def scan():
@@ -156,8 +182,8 @@ class Installed(native.Fixture):
     def restart(self, status_loss=None, fault=None):
         # Stop first so no previous process can repair the removed status.
         self.stop_log_capture()
-        self.kubectl("scale", "deployment/system-operator", "-n", "auth", "--replicas=0")
-        self.kubectl("wait", "--for=delete", "pods", "-n", "auth", "-l", "app.kubernetes.io/instance=system", "--timeout=90s")
+        self.kubectl("scale", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", REPLICAS_0)
+        self.kubectl("wait", FOR_DELETE, "pods", "-n", "auth", "-l", APP_KUBERNETES_IO_INSTANCE_SYSTEM, TIMEOUT_90S)
         if status_loss:
             self.patch("hankoserviceaccount", status_loss, {"status": None}, subresource="status")
         if hasattr(self, "api_proxy"):
@@ -165,8 +191,8 @@ class Installed(native.Fixture):
             self.control("keycloak", None)
             if fault:
                 self.control(fault[0], fault[1], reset=True)
-        self.kubectl("scale", "deployment/system-operator", "-n", "auth", "--replicas=1")
-        self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
+        self.kubectl("scale", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", "--replicas=1")
+        self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_180S)
         self.start_log_capture()
 
     def identities(self):
@@ -195,20 +221,20 @@ class Installed(native.Fixture):
                       ("GET", "/admin/realms/unrelated/clients", None),
                       ("POST", f"/admin/realms/managed/users/{target}/impersonation", {})]
             if name == "workload-client-writer":
-                denied += [("POST", "/admin/realms/managed/identity-provider/instances", {"alias": "forbidden", "providerId": "kubernetes"}),
-                           ("GET", "/admin/realms/managed/identity-provider/instances", None)]
+                denied += [("POST", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES, {"alias": "forbidden", "providerId": "kubernetes"}),
+                           ("GET", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES, None)]
             for method, path, data in denied:
                 self.api(method, path, data, token=token, expected=(403,))
         self.apply(self.secret("operator-credentials", {"client-id": "system-operator", "client-secret": self.credentials["system-operator"]}),
-                   self.secret("operator-ca", {"ca.crt": (self.private / "tls.crt").read_text()}))
+                   self.secret("operator-ca", {CA_CRT: (self.private / TLS_CRT).read_text()}))
         self.report["keycloak_profiles"] = profiles
         self.record("constrained_keycloak_denials")
 
     def trust(self):
-        self.apply({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+        self.apply({"apiVersion": RBAC_AUTHORIZATION_K8S_IO_V1, "kind": "ClusterRoleBinding",
             "metadata": {"name": self.name + "-public-discovery"},
-            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "system:service-account-issuer-discovery"},
-            "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "system:unauthenticated"}]})
+            "roleRef": {"apiGroup": RBAC_AUTHORIZATION_K8S_IO, "kind": "ClusterRole", "name": "system:service-account-issuer-discovery"},
+            "subjects": [{"apiGroup": RBAC_AUTHORIZATION_K8S_IO, "kind": "Group", "name": "system:unauthenticated"}]})
         for name in ("workload-observer", "workload-writer", "workload-dependent-reader", "workload-client-writer"):
             self.apply(object_value("HankoKeycloakInstance", name, {"mode": "external", "adminRef": {"name": name}, "tlsCARef": "operator-ca"}))
         self.apply(object_value("HankoImport", "workload-source", {"sourceRef": "workload-client-writer", "realms": ["managed"],
@@ -246,7 +272,7 @@ class Installed(native.Fixture):
             "pod-security.kubernetes.io/enforce": "restricted", "pod-security.kubernetes.io/enforce-version": "v" + self.args.kubernetes_version.rsplit(".", 1)[0]}}},
             {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": account, "namespace": "workload"}, "automountServiceAccountToken": False},
             {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "keycloak-ca", "namespace": "workload"},
-             "data": {"ca.crt": (self.private / "tls.crt").read_text()}},
+             "data": {CA_CRT: (self.private / TLS_CRT).read_text()}},
             {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "probe-code", "namespace": "workload"},
              "data": {"probe.py": (ROOT / "tools/qualification/fixtures/workload_pod_probe.py").read_text()}},
             {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "workload"}, "spec": {
@@ -259,7 +285,7 @@ class Installed(native.Fixture):
                 "volumes": [{"name": "assertion", "projected": {"sources": [{"serviceAccountToken": {
                     "audience": native.REALM_ISSUER, "expirationSeconds": 600, "path": "assertion.jwt"}}]}},
                     {"name": "ca", "configMap": {"name": "keycloak-ca"}}, {"name": "code", "configMap": {"name": "probe-code"}}]}})
-        self.kubectl("wait", "--for=condition=Ready", "pod/" + name, "-n", "workload", "--timeout=180s")
+        self.kubectl("wait", "--for=condition=Ready", "pod/" + name, "-n", "workload", TIMEOUT_180S)
         uid = self.get("serviceaccount", account, "workload")["metadata"]["uid"]
         if account == "worker":
             self.worker_uid = uid
@@ -285,10 +311,10 @@ class Installed(native.Fixture):
     def validate_metadata(self, name):
         account = self.get("hankoserviceaccount", name)
         cm = self.get("configmap", "identity", "workload")
-        document = json.loads(cm["data"]["workload-identity.json"])
+        document = json.loads(cm["data"][WORKLOAD_IDENTITY_JSON])
         valid = (document["schemaVersion"] == "hanko.sh/workload-runtime/v1alpha1" and document["authenticationActivation"] == "Federated"
             and document["clientID"] == name and document["assertionAudience"] == native.REALM_ISSUER
-            and document["tokenEndpoint"] == native.REALM_ISSUER + "/protocol/openid-connect/token"
+            and document["tokenEndpoint"] == native.REALM_ISSUER + PROTOCOL_OPENID_CONNECT_TOKEN
             and document["expirationSeconds"] == 600 and document["workload"]["expectedUID"] == self.worker_uid
             and document["bindingRevision"] == account["status"]["workloadBinding"]["bindingRevision"]
             and cm["data"]["unrelated"] == "preserved")
@@ -314,7 +340,7 @@ class Installed(native.Fixture):
 
     def probe_settings(self, client, rotation=False):
         anchor = self.workload_anchors.get(client, {"account": "worker", "uid": self.worker_uid, "pod": "probe"})
-        return {"issuer": native.REALM_ISSUER, "endpoint": native.REALM_ISSUER + "/protocol/openid-connect/token", "client": client,
+        return {"issuer": native.REALM_ISSUER, "endpoint": native.REALM_ISSUER + PROTOCOL_OPENID_CONNECT_TOKEN, "client": client,
                 "namespace": "workload", "account": anchor["account"], "uid": anchor["uid"], "audience": "installed-api", "resources": self.resource_ids, "rotation": rotation}
 
     def pod_probe(self, client):
@@ -381,10 +407,10 @@ class Installed(native.Fixture):
         other_uid = self.get("serviceaccount", "other", "workload")["metadata"]["uid"]
         binding = self.binding()
         binding["workload"].update({"serviceAccountRef": "other", "expectedUID": other_uid})
-        self.apply({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "negative-client", "namespace": "workload"},
+        self.apply({"apiVersion": RBAC_AUTHORIZATION_K8S_IO_V1, "kind": "Role", "metadata": {"name": "negative-client", "namespace": "workload"},
                     "rules": [{"apiGroups": [""], "resources": ["serviceaccounts"], "resourceNames": ["other"], "verbs": ["get"]}]},
-                   {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": {"name": "negative-client", "namespace": "workload"},
-                    "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "negative-client"},
+                   {"apiVersion": RBAC_AUTHORIZATION_K8S_IO_V1, "kind": "RoleBinding", "metadata": {"name": "negative-client", "namespace": "workload"},
+                    "roleRef": {"apiGroup": RBAC_AUTHORIZATION_K8S_IO, "kind": "Role", "name": "negative-client"},
                     "subjects": [{"kind": "ServiceAccount", "name": "system-operator", "namespace": "auth"}]},
                    object_value("HankoServiceAccount", "other-client", {"realmRef": "managed", "clientID": "other-client",
                        "authentication": {"mode": "Kubernetes", "kubernetes": binding}}))
@@ -429,7 +455,7 @@ class Installed(native.Fixture):
         # A consumer-owned pointer represents cutover; it contains no credential.
         self.apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "consumer", "namespace": "workload"}, "data": {"clientID": current}})
         self.record("two_client_consumer_cutover_review", self.get("configmap", "consumer", "workload")["data"]["clientID"] == current)
-        self.kubectl("delete", "hankoserviceaccount", old, "-n", "auth", "--wait=true", "--timeout=180s")
+        self.kubectl("delete", "hankoserviceaccount", old, "-n", "auth", WAIT_TRUE, TIMEOUT_180S)
         wait("retired canonical Secret garbage collection", lambda: not self.exists("secret", "hanko-sa-" + old), 120)
         self.record("two_client_retired_old", not self.api("GET", "/admin/realms/managed/clients?clientId=" + old))
         self.pod_probe(current)
@@ -464,7 +490,7 @@ class Installed(native.Fixture):
     def recovery_record(self, name, fault, step, before, after, counts=None):
         public_counts = {}
         for route, count in (counts or {}).items():
-            if "/protocol/openid-connect/token" in route:
+            if PROTOCOL_OPENID_CONNECT_TOKEN in route:
                 continue  # Token issuance is not a provider configuration write.
             method = route.split(" ", 1)[0]
             public_counts[method] = public_counts.get(method, 0) + count
@@ -479,9 +505,9 @@ class Installed(native.Fixture):
             wait("committed current-generation readiness", lambda: self.hsa_ready(name), 180)
         self.stable_native(name, uuid, secret, method)
         counts = self.control("keycloak", None)["counts"]
-        path = "/admin/realms/managed/clients/" + uuid
+        path = ADMIN_REALMS_MANAGED_CLIENTS + uuid
         self.record("restart_no_native_write_" + step, not any(count for key, count in counts.items()
-            if key.split(" ", 1)[1] in (path, path + "/client-secret", "/admin/realms/managed/clients")))
+            if key.split(" ", 1)[1] in (path, path + CLIENT_SECRET, ADMIN_REALMS_MANAGED_CLIENTS_2)))
         mode = "Kubernetes" if method == "federated-jwt" else "Secret"
         self.recovery_record(name, "status removed externally after stop; manager restart (not ACK loss)" if status_loss else "manager restart",
                              step, mode, mode, counts)
@@ -494,7 +520,7 @@ class Installed(native.Fixture):
         # Use the existing closed preservation schema. A nondefault display name
         # is deliberately outside QualifiedLeaf and blocks authentication plans.
         self.preserved_themes[name] = "keycloak.v2"
-        self.api("PUT", "/admin/realms/managed/clients/" + uuid, {"attributes": {"login_theme": self.preserved_themes[name]}})
+        self.api("PUT", ADMIN_REALMS_MANAGED_CLIENTS + uuid, {"attributes": {"login_theme": self.preserved_themes[name]}})
         self.expect_auth("same_client_secret_before", self.secret_auth(name, secret), True)
         # Explicit permission, independent from the two-client migration grant.
         server = self.get("hankoresourceserver", "installed-server")
@@ -506,7 +532,7 @@ class Installed(native.Fixture):
         self.resource_ready()
         self.transition(name, "Kubernetes", "same-client-federated")
         self.checkpoint_restart(name, "Prepared", uuid, secret, "client-secret")
-        path = "/admin/realms/managed/clients/" + uuid
+        path = ADMIN_REALMS_MANAGED_CLIENTS + uuid
         self.control("keycloak", {"method": "PUT", "path": path, "action": "lost-ack"}, reset=True)
         self.approve(name, "approval")
         fault = self.await_fault("keycloak")
@@ -538,7 +564,7 @@ class Installed(native.Fixture):
         wait("lost cleanup acknowledgement recovery", lambda: self.hsa_ready(name), 180)
         state = self.control("api", None)
         counts = state["counts"]
-        self.record("cleanup_ack_loss_no_duplicate_write", counts.get("PATCH " + secret_path) == 1 and state["attempted_counts"].get("PATCH " + secret_path) == 1)
+        self.record("cleanup_ack_loss_no_duplicate_write", counts.get(PATCH + secret_path) == 1 and state["attempted_counts"].get(PATCH + secret_path) == 1)
         self.recovery_record(name, "Secret field patch accepted; downstream response dropped; manager restart", "AuthReviewed", "Kubernetes", "Kubernetes", counts)
         self.checkpoint_restart(name, "Committed", uuid, secret, "federated-jwt", True)
         self.report["migrations"]["coordinated_cutover"] = True
@@ -551,7 +577,7 @@ class Installed(native.Fixture):
         self.stage(name, "Prepared")
         state = self.control("api", None)
         counts = state["counts"]
-        self.record("fallback_stage_no_duplicate_write", counts.get("PATCH " + secret_path) == 1 and state["attempted_counts"].get("PATCH " + secret_path) == 1)
+        self.record("fallback_stage_no_duplicate_write", counts.get(PATCH + secret_path) == 1 and state["attempted_counts"].get(PATCH + secret_path) == 1)
         self.recovery_record(name, "fallback Secret patch accepted; downstream response dropped; manager restart", "Prepared", "Kubernetes", "Kubernetes", counts)
         wait("fallback staged canonical read-back", lambda: self.get("secret", "hanko-sa-" + name).get("data", {}).get("client_secret") is not None, 180)
         self.record("fallback_same_secret_staged_before_switch", self.secret_value(name) == secret and self.client("managed", name)["clientAuthenticatorType"] == "federated-jwt")
@@ -579,7 +605,7 @@ class Installed(native.Fixture):
         self.stable_native(name, uuid, secret, "federated-jwt")
         counts = self.control("keycloak", None)["counts"]
         self.record("restart_no_native_write_OutputsCleaned", counts.get("PUT " + path, 0) == 0
-            and counts.get("POST " + path + "/client-secret", 0) == 0 and counts.get("POST /admin/realms/managed/clients", 0) == 0)
+            and counts.get(POST + path + CLIENT_SECRET, 0) == 0 and counts.get(POST_ADMIN_REALMS_MANAGED_CLIENTS, 0) == 0)
         self.pod_probe(name)
         self.recovery_record(name, "accepted OutputsCleaned checkpoint; external API gate; manager restart", "OutputsCleaned", "Kubernetes", "Kubernetes", counts)
         self.report["migrations"].update({"return_to_kubernetes": True, "uuid_preservation": True, "credential_continuity": True})
@@ -589,20 +615,20 @@ class Installed(native.Fixture):
         path = "/api/v1/namespaces/workload/configmaps/identity"
         for action, status in (("deny", None), ("resource-version-conflict", 409), ("lost-ack", 200)):
             self.control("api", {"method": "PATCH", "path": path, "action": action}, reset=True)
-            self.patch("configmap", "identity", {"data": {"workload-identity.json": "{}"}}, "workload")
+            self.patch("configmap", "identity", {"data": {WORKLOAD_IDENTITY_JSON: "{}"}}, "workload")
             fault = self.await_fault("api")
             self.record("configmap_fault_" + action, fault["upstream_status"] == status)
             self.stable_native(name, uuid, secret, "federated-jwt")
             self.restart()
-            wait("ConfigMap transport recovery", lambda: self.hsa_ready(name) and self.get("configmap", "identity", "workload")["data"].get("workload-identity.json") != "{}", 180)
+            wait("ConfigMap transport recovery", lambda: self.hsa_ready(name) and self.get("configmap", "identity", "workload")["data"].get(WORKLOAD_IDENTITY_JSON) != "{}", 180)
             state = self.control("api", None)
             counts = state["counts"]
-            phases = state["metadata_activations"].get("PATCH " + path, {})
+            phases = state["metadata_activations"].get(PATCH + path, {})
             # Invalidated binding evidence may require a passive document before
             # active read-back. Those two distinct publications are not a replay
             # of the same output write, and neither changes native authentication.
             self.record("configmap_no_duplicate_activation_write_" + action, phases.get("Federated") == 1
-                and phases.get("ManagedSeparately", 0) <= 1 and counts.get("PATCH " + path) == sum(phases.values()))
+                and phases.get("ManagedSeparately", 0) <= 1 and counts.get(PATCH + path) == sum(phases.values()))
             self.validate_metadata(name)
             self.recovery_record(name, "runtime ConfigMap " + action + "; manager restart", "Committed", "Kubernetes", "Kubernetes", counts)
         before = self.get("configmap", "identity", "workload")
@@ -616,10 +642,10 @@ class Installed(native.Fixture):
         wait("restored consent convergence", lambda: self.hsa_ready(name), 180)
         # Immutable target with tampered public data cannot be repaired. Its UID
         # replacement also remains unauthorized until the owner pins the new UID.
-        self.patch("configmap", "identity", {"data": {"workload-identity.json": "{}"}, "immutable": True}, "workload")
+        self.patch("configmap", "identity", {"data": {WORKLOAD_IDENTITY_JSON: "{}"}, "immutable": True}, "workload")
         wait("immutable target fails closed", lambda: not self.hsa_ready(name), 180)
         self.stable_native(name, uuid, secret, "federated-jwt")
-        self.kubectl("delete", "configmap", "identity", "-n", "workload", "--wait=true")
+        self.kubectl("delete", "configmap", "identity", "-n", "workload", WAIT_TRUE)
         replacement = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "identity", "namespace": "workload",
             "labels": before["metadata"]["labels"], "annotations": consent}, "data": {"unrelated": "preserved"}}
         self.apply(replacement)
@@ -627,15 +653,15 @@ class Installed(native.Fixture):
         self.record("runtime_target_uid_replaced", replacement_uid != self.target_uid)
         self.restart()
         wait("replacement UID is not approved", lambda: not self.hsa_ready(name), 180)
-        self.record("no_implicit_target_acquisition", "workload-identity.json" not in self.get("configmap", "identity", "workload").get("data", {}))
+        self.record("no_implicit_target_acquisition", WORKLOAD_IDENTITY_JSON not in self.get("configmap", "identity", "workload").get("data", {}))
         self.stable_native(name, uuid, secret, "federated-jwt")
         self.patch("hankoserviceaccount", name, {"spec": {"runtimeMetadata": {"expectedUID": replacement_uid}}})
         wait("replacement edit retains cleanup conflict", lambda: any(c.get("reason") == "CleanupConflict" for c in self.get("hankoserviceaccount", name).get("status", {}).get("conditions", [])), 180)
-        self.record("replacement_uid_edit_does_not_erase_old_cleanup_authority", "workload-identity.json" not in self.get("configmap", "identity", "workload").get("data", {}))
+        self.record("replacement_uid_edit_does_not_erase_old_cleanup_authority", WORKLOAD_IDENTITY_JSON not in self.get("configmap", "identity", "workload").get("data", {}))
         # Retire the absent old target through the controller's normal cleanup
         # path, then obtain fresh consent for a new object. Never delete or forge
         # its durable journal to bypass a replacement conflict.
-        self.kubectl("delete", "configmap", "identity", "-n", "workload", "--wait=true")
+        self.kubectl("delete", "configmap", "identity", "-n", "workload", WAIT_TRUE)
         self.patch("hankoserviceaccount", name, {"spec": {"runtimeMetadata": None}})
         wait("absent runtime target journal retires safely", lambda: "hanko.sh/workload-runtime-journal" not in self.get("hankoserviceaccount", name)["metadata"].get("annotations", {}) and self.hsa_ready(name), 180)
         self.apply(replacement)
@@ -692,32 +718,32 @@ class Installed(native.Fixture):
         # shared trust generation change, even if its values are restored.
         self.patch("hankoserviceaccount", name, {"spec": {"attributes": {"login_theme": "keycloak"}}})
         wait("owner reaffirmed binding after trust restoration", lambda: self.hsa_ready(name), 180)
-        executions = self.api("GET", "/admin/realms/managed/authentication/flows/clients/executions")
+        executions = self.api("GET", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_CLIENT)
         execution = next(item for item in executions if item.get("providerId") == "federated-jwt")
         self.workload_anchors["blocked-flow"] = self.workload_pod("flow-probe", "flow-worker")
         disabled = {**execution, "requirement": "DISABLED"}
-        self.api("PUT", "/admin/realms/managed/authentication/flows/clients/executions", disabled)
+        self.api("PUT", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_CLIENT, disabled)
         self.apply(object_value("HankoServiceAccount", "blocked-flow", {"realmRef": "managed", "clientID": "blocked-flow",
             "authentication": {"mode": "Kubernetes", "kubernetes": self.binding("blocked-flow")}}))
         wait("effective flow blocks activation", lambda: self.get("hankoserviceaccount", "blocked-flow").get("status", {}).get("phase") == "Error", 180)
-        self.record("controller_does_not_repair_flow", next(item for item in self.api("GET", "/admin/realms/managed/authentication/flows/clients/executions")
+        self.record("controller_does_not_repair_flow", next(item for item in self.api("GET", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_CLIENT)
             if item.get("providerId") == "federated-jwt")["requirement"] == "DISABLED"
             and not self.api("GET", "/admin/realms/managed/clients?clientId=blocked-flow"))
-        self.api("PUT", "/admin/realms/managed/authentication/flows/clients/executions", execution)
+        self.api("PUT", ADMIN_REALMS_MANAGED_AUTHENTICATION_FLOWS_CLIENT, execution)
         wait("administrator-restored flow converges", lambda: self.hsa_ready(name) and self.hsa_ready("blocked-flow"), 180)
         self.native_secret("blocked-flow")
         self.pod_probe(name)
         self.record("effective_flow_prerequisite_recovery")
 
     def foreign_objects(self):
-        self.api("POST", "/admin/realms/managed/clients", {"clientId": "foreign-client", "enabled": True, "publicClient": True, "name": "Independent"})
-        self.api("POST", "/admin/realms/managed/identity-provider/instances", {"alias": "foreign-idp", "providerId": "oidc", "enabled": False,
+        self.api("POST", ADMIN_REALMS_MANAGED_CLIENTS_2, {"clientId": "foreign-client", "enabled": True, "publicClient": True, "name": "Independent"})
+        self.api("POST", ADMIN_REALMS_MANAGED_IDENTITY_PROVIDER_INSTANCES, {"alias": "foreign-idp", "providerId": "oidc", "enabled": False,
             "config": {"clientId": "independent"}})
         self.foreign_client = self.client("managed", "foreign-client")
         self.foreign_idp = self.api("GET", "/admin/realms/managed/identity-provider/instances/foreign-idp")
 
     def provider_create_ack_loss(self):
-        name, path = "create-ack-client", "/admin/realms/managed/clients"
+        name, path = "create-ack-client", ADMIN_REALMS_MANAGED_CLIENTS_2
         self.workload_anchors[name] = self.workload_pod("creation-probe", "creation-worker")
         self.control("keycloak", {"method": "POST", "path": path, "action": "lost-ack"}, reset=True)
         self.apply(object_value("HankoServiceAccount", name, {"realmRef": "managed", "clientID": name,
@@ -732,8 +758,8 @@ class Installed(native.Fixture):
         wait("reserved provider CREATE recovery", lambda: self.hsa_ready(name), 180)
         state = self.control("keycloak", None)
         counts = state["counts"]
-        self.record("no_duplicate_create_or_rotation", counts.get("POST " + path) == 1 and state["attempted_counts"].get("POST " + path) == 1
-                    and counts.get("POST " + path + "/" + uuid + "/client-secret", 0) == 0)
+        self.record("no_duplicate_create_or_rotation", counts.get(POST + path) == 1 and state["attempted_counts"].get(POST + path) == 1
+                    and counts.get(POST + path + "/" + uuid + CLIENT_SECRET, 0) == 0)
         self.stable_native(name, uuid, secret, "federated-jwt")
         self.expect_auth("created_client_real_projected_assertion", self.assertion(self.projected(name="creation-probe"), name), True)
         self.recovery_record(name, "provider CREATE accepted; downstream response dropped; reserved-UUID restart recovery", "Prepared", "Absent", "Kubernetes", counts)
@@ -742,7 +768,7 @@ class Installed(native.Fixture):
         name = "same-client"
         uuid = self.client("managed", name)["id"]
         secret = self.native_secret(name)
-        native_path = "/admin/realms/managed/clients/" + uuid
+        native_path = ADMIN_REALMS_MANAGED_CLIENTS + uuid
         server = self.get("hankoresourceserver", "installed-server")
         permissions = server["spec"]["permissions"]
         for permission in permissions:
@@ -756,8 +782,8 @@ class Installed(native.Fixture):
         self.control("api", {"method": "PATCH", "path": path + "/status", "action": "lost-ack"}, reset=True)
         self.patch("hankoserviceaccount", name, {"status": None}, subresource="status")
         self.stop_log_capture()
-        self.kubectl("rollout", "restart", "deployment/system-operator", "-n", "auth")
-        self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
+        self.kubectl("rollout", "restart", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth")
+        self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_180S)
         self.start_log_capture()
         self.await_fault("api")
         self.restart()
@@ -765,7 +791,7 @@ class Installed(native.Fixture):
         self.stable_native(name, uuid, secret, "federated-jwt")
         counts = self.control("keycloak", None)["counts"]
         self.record("status_patch_ack_loss_recovered", counts.get("PUT " + native_path, 0) == 0
-            and counts.get("POST " + native_path + "/client-secret", 0) == 0 and counts.get("POST /admin/realms/managed/clients", 0) == 0)
+            and counts.get(POST + native_path + CLIENT_SECRET, 0) == 0 and counts.get(POST_ADMIN_REALMS_MANAGED_CLIENTS, 0) == 0)
         self.recovery_record(name, "status PATCH accepted; downstream response dropped; restart", "Committed", "Kubernetes", "Kubernetes", counts)
         # Block finalizer response after upstream accepted the finalizer UPDATE.
         self.control("keycloak", None, reset=True)
@@ -780,7 +806,7 @@ class Installed(native.Fixture):
         api_state = self.control("api", None)
         self.record("deleted_client_not_recreated", not self.api("GET", "/admin/realms/managed/clients?clientId=" + name)
             and counts.get("DELETE " + native_path) == 1 and state["attempted_counts"].get("DELETE " + native_path) == 1
-            and counts.get("POST /admin/realms/managed/clients", 0) == 0 and counts.get("POST " + native_path + "/client-secret", 0) == 0
+            and counts.get(POST_ADMIN_REALMS_MANAGED_CLIENTS, 0) == 0 and counts.get(POST + native_path + CLIENT_SECRET, 0) == 0
             and api_state["counts"].get("PUT " + path) == 1
             # Rejected resourceVersion attempts before acceptance are ordinary
             # retries. No further PUT may occur after the accepted lost ACK.
@@ -793,7 +819,7 @@ class Installed(native.Fixture):
         settings = {"port": port, "upstream": upstream, "ca": "/fixture/ca.crt"}
         labels = {"app": "keycloak", "hanko-fixture": name} if name == "fault-keycloak" else {"app": name}
         self.apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "auth"}, "data": {
-            "proxy.py": (ROOT / "tools/qualification/fixtures/workload_fault_proxy.py").read_text(), "settings.json": json.dumps(settings), "ca.crt": ca}},
+            "proxy.py": (ROOT / "tools/qualification/fixtures/workload_fault_proxy.py").read_text(), "settings.json": json.dumps(settings), CA_CRT: ca}},
             {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "auth", "labels": labels}, "spec": {
                 "automountServiceAccountToken": False, "securityContext": {"runAsNonRoot": True, "runAsUser": 1000, "fsGroup": 1000, "seccompProfile": {"type": "RuntimeDefault"}},
                 "containers": [{"name": "proxy", "image": native.POD_IMAGE, "imagePullPolicy": "Never", "command": ["python", "/fixture/proxy.py"],
@@ -802,7 +828,7 @@ class Installed(native.Fixture):
                 "volumes": [{"name": "fixture", "configMap": {"name": name}}, {"name": "tls", "secret": {"secretName": tls_secret, "defaultMode": 288}}]}},
             {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": "auth"},
              "spec": {"selector": labels, "ports": [{"port": port, "targetPort": port}]}})
-        self.kubectl("wait", "--for=condition=Ready", "pod/" + name, "-n", "auth", "--timeout=180s")
+        self.kubectl("wait", "--for=condition=Ready", "pod/" + name, "-n", "auth", TIMEOUT_180S)
         log = self.private / (name + "-forward.log")
         stream = log.open("wb")
         process = subprocess.Popen([str(self.args.kubectl), "--kubeconfig", str(self.config), "port-forward", "-n", "auth", "pod/" + name,
@@ -816,9 +842,9 @@ class Installed(native.Fixture):
         self.patch("pod", provider["metadata"]["name"], {"metadata": {"labels": {"hanko-fixture": "keycloak-upstream"}}})
         self.apply({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "keycloak-upstream", "namespace": "auth"},
             "spec": {"selector": {"app": "keycloak", "hanko-fixture": "keycloak-upstream"}, "ports": [{"port": 8443, "targetPort": 8443}]}})
-        self.keycloak_proxy = self.setup_proxy("fault-keycloak", "https://keycloak-upstream.auth.svc:8443", (self.private / "tls.crt").read_text(), 8443)
+        self.keycloak_proxy = self.setup_proxy("fault-keycloak", "https://keycloak-upstream.auth.svc:8443", (self.private / TLS_CRT).read_text(), 8443)
         self.patch("service", "keycloak", {"spec": {"selector": {"app": "keycloak", "hanko-fixture": "fault-keycloak"}}})
-        ca = self.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
+        ca = self.get("configmap", "kube-root-ca.crt")["data"][CA_CRT]
         # The proxy endpoint uses a disposable cluster-CA-signed certificate so
         # the actual API CA DER anchor remains unchanged. Keys are private temp
         # inputs/fixture TLS Secrets, excluded from evidence and diagnostics.
@@ -831,7 +857,7 @@ class Installed(native.Fixture):
             "-subj", "/CN=fault-api.auth.svc", "-addext", "subjectAltName=DNS:fault-api.auth.svc,DNS:localhost"])
         run([self.args.openssl, "x509", "-req", "-in", csr, "-CA", ca_path, "-CAkey", key_path, "-CAcreateserial", "-out", cert,
             "-days", str(getattr(self, "certificate_days", 1)), "-sha256", "-copy_extensions", "copy"])
-        self.apply(self.secret("fixture-api-tls", {"tls.crt": cert.read_text(), "tls.key": key.read_text()}))
+        self.apply(self.secret("fixture-api-tls", {TLS_CRT: cert.read_text(), "tls.key": key.read_text()}))
         self.api_proxy = self.setup_proxy("fault-api", "https://kubernetes.default.svc", ca, 8444, "fixture-api-tls")
         self.api_proxy_context = ssl.create_default_context(cafile=str(ca_path))
 
@@ -847,18 +873,18 @@ class Installed(native.Fixture):
             "contexts": [{"name": "fixture", "context": {"cluster": "fixture", "user": "operator"}}], "current-context": "fixture",
             "users": [{"name": "operator", "user": {"tokenFile": "/var/run/secrets/kubernetes.io/serviceaccount/token"}}]}
         self.apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fixture-api", "namespace": "auth"},
-            "data": {"kubeconfig": yaml.safe_dump(config), "ca.crt": self.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]}})
+            "data": {"kubeconfig": yaml.safe_dump(config), CA_CRT: self.get("configmap", "kube-root-ca.crt")["data"][CA_CRT]}})
         deployment = self.get("deployment", "system-operator")
         pod = deployment["spec"]["template"]["spec"]
         pod["volumes"].append({"name": "fixture-api", "configMap": {"name": "fixture-api"}})
         pod["containers"][0]["env"].append({"name": "KUBECONFIG", "value": "/fixture-api/kubeconfig"})
         pod["containers"][0]["volumeMounts"].append({"name": "fixture-api", "mountPath": "/fixture-api", "readOnly": True})
         self.patch("deployment", "system-operator", {"spec": {"template": {"spec": pod}}})
-        self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
+        self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_180S)
         self.start_log_capture()
 
     def control(self, target, rule, reset=False, *, track_document=None):
-        url = getattr(self, target + "_proxy") + "/__fixture/control"
+        url = getattr(self, target + "_proxy") + FIXTURE_CONTROL
         context = self.api_proxy_context if target == "api" else self.http
         value = {"rule": rule, "reset_counts": reset}
         if track_document is not None:
@@ -868,13 +894,13 @@ class Installed(native.Fixture):
 
     def observe_control(self, target):
         """Observe a fault without releasing it or changing its counters."""
-        url = getattr(self, target + "_proxy") + "/__fixture/control"
+        url = getattr(self, target + "_proxy") + FIXTURE_CONTROL
         context = self.api_proxy_context if target == "api" else self.http
         with urlopen(url, context=context, timeout=10) as response:
             return json.load(response)
 
     def await_fault(self, target):
-        url = getattr(self, target + "_proxy") + "/__fixture/control"
+        url = getattr(self, target + "_proxy") + FIXTURE_CONTROL
         context = self.api_proxy_context if target == "api" else self.http
         def triggered():
             with urlopen(url, context=context, timeout=10) as response:
@@ -890,25 +916,25 @@ class Installed(native.Fixture):
     def containment(self, client):
         self.pod_probe(client)
         before = self.client("managed", client)
-        self.api("PUT", "/admin/realms/managed/clients/" + before["id"], {"name": "Preserved display"})
+        self.api("PUT", ADMIN_REALMS_MANAGED_CLIENTS + before["id"], {"name": "Preserved display"})
         before = self.client("managed", client)
         metadata = self.get("configmap", "identity", "workload")["data"]
         old_uid = self.worker_uid
         # Freeze reconciliation to measure Keycloak's native name-based limit
         # independently before allowing Hanko asynchronous containment.
         self.stop_log_capture()
-        self.kubectl("scale", "deployment/system-operator", "-n", "auth", "--replicas=0")
-        self.kubectl("wait", "--for=delete", "pods", "-n", "auth", "-l", "app.kubernetes.io/instance=system", "--timeout=90s")
+        self.kubectl("scale", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", REPLICAS_0)
+        self.kubectl("wait", FOR_DELETE, "pods", "-n", "auth", "-l", APP_KUBERNETES_IO_INSTANCE_SYSTEM, TIMEOUT_90S)
         old = self.projected()
-        self.kubectl("delete", "serviceaccount", "worker", "-n", "workload", "--wait=true")
+        self.kubectl("delete", "serviceaccount", "worker", "-n", "workload", WAIT_TRUE)
         self.apply({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "worker", "namespace": "workload"}, "automountServiceAccountToken": False})
         new_uid = self.get("serviceaccount", "worker", "workload")["metadata"]["uid"]
         self.record("recreated_service_account_distinct_uid", new_uid != old_uid)
         new = self.token_request(audiences=[native.REALM_ISSUER])
         self.expect_auth("native_old_uid_name_acceptance", self.assertion(old, client), True)
         self.expect_auth("native_new_uid_name_acceptance", self.assertion(new, client), True)
-        self.kubectl("scale", "deployment/system-operator", "-n", "auth", "--replicas=1")
-        self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
+        self.kubectl("scale", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", "--replicas=1")
+        self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_180S)
         self.start_log_capture()
         def contained():
             current = self.get("hankoserviceaccount", client)
@@ -1046,7 +1072,7 @@ class Installed(native.Fixture):
     def snapshot_isolation(self):
         for scope in ("unlabelled", "empty", "tenant-a", "tenant-b"):
             name = "snapshot-" + scope
-            labels = {} if scope == "unlabelled" else {"hanko.sh/tenant": "" if scope == "empty" else scope}
+            labels = {} if scope == "unlabelled" else {HANKO_SH_TENANT: "" if scope == "empty" else scope}
             realm = object_value("HankoRealm", name, {}, labels={**labels, "hanko.sh/imported-by": "fixture-observe"})
             self.apply(realm,
                 object_value("HankoApplication", name, {"realmRef": name, "clientID": name, "type": "spa", "mode": "Observe"}, labels=labels),
@@ -1055,7 +1081,7 @@ class Installed(native.Fixture):
                 object_value("HankoKeycloakInstance", name, {"mode": "external", "adminRef": {"name": "workload-observer"}, "tlsCARef": "operator-ca"}, labels=labels))
         for scope in ("unlabelled", "empty", "tenant-a", "tenant-b"):
             name = "snapshot-" + scope
-            labels = {} if scope == "unlabelled" else {"hanko.sh/tenant": "" if scope == "empty" else scope}
+            labels = {} if scope == "unlabelled" else {HANKO_SH_TENANT: "" if scope == "empty" else scope}
             lost_ack = scope == "tenant-a" and self.args.deep_migration
             if lost_ack:
                 path = "/api/v1/namespaces/auth/configmaps"
@@ -1076,8 +1102,8 @@ class Installed(native.Fixture):
             if lost_ack:
                 state = self.control("api", None)
                 self.record("snapshot_capture_restart_no_recreate", capture["metadata"]["uid"] == captured["metadata"]["uid"]
-                    and capture["data"] == captured["data"] and state["counts"].get("POST " + path) == 1
-                    and state["attempted_counts"].get("POST " + path) == 1)
+                    and capture["data"] == captured["data"] and state["counts"].get(POST + path) == 1
+                    and state["attempted_counts"].get(POST + path) == 1)
         if self.args.deep_migration:
             self.legacy_snapshot_recovery()
 
@@ -1087,23 +1113,23 @@ class Installed(native.Fixture):
         # administrator, then let a fresh manager inspect it without alteration.
         name, path = "legacy-cross-tenant", "/api/v1/namespaces/auth/configmaps"
         self.control("api", {"method": "POST", "path": path, "action": "deny"}, reset=True)
-        self.apply(object_value("HankoSnapshot", name, {"instanceRef": "snapshot-tenant-a"}, labels={"hanko.sh/tenant": "tenant-a"}))
+        self.apply(object_value("HankoSnapshot", name, {"instanceRef": "snapshot-tenant-a"}, labels={HANKO_SH_TENANT: "tenant-a"}))
         self.approve_lifecycle("hankosnapshot", name, "auth", operator_name="system-operator")
         self.record("snapshot_legacy_independent_approval")
         self.await_fault("api")
         snapshot = self.get("hankosnapshot", name)
         self.record("snapshot_legacy_authority_persisted", bool(snapshot.get("status", {}).get("intentHash")))
         self.stop_log_capture()
-        self.kubectl("scale", "deployment/system-operator", "-n", "auth", "--replicas=0")
-        self.kubectl("wait", "--for=delete", "pods", "-n", "auth", "-l", "app.kubernetes.io/instance=system", "--timeout=90s")
+        self.kubectl("scale", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", REPLICAS_0)
+        self.kubectl("wait", FOR_DELETE, "pods", "-n", "auth", "-l", APP_KUBERNETES_IO_INSTANCE_SYSTEM, TIMEOUT_90S)
         raw = json.dumps({kind: [self.get(resource, "snapshot-tenant-b")] for kind, resource in (
             ("realms", "hankorealm"), ("applications", "hankoapplication"),
             ("serviceAccounts", "hankoserviceaccount"), ("issuers", "hankoissuer"))})
         self.apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
-            "name": "snap-" + name + "-config", "namespace": "auth", "labels": {"hanko.sh/tenant": "tenant-a"},
+            "name": "snap-" + name + "-config", "namespace": "auth", "labels": {HANKO_SH_TENANT: "tenant-a"},
             "annotations": {"hanko.sh/snapshot-intent": snapshot["status"]["intentHash"], "hanko.sh/snapshot-hash": hashlib.sha256(raw.encode()).hexdigest()},
             "ownerReferences": [{"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoSnapshot", "name": name, "uid": snapshot["metadata"]["uid"], "controller": True}]},
-            "immutable": True, "data": {"snapshot.json": raw}})
+            "immutable": True, "data": {SNAPSHOT_JSON: raw}})
         capture = self.get("configmap", "snap-" + name + "-config")
         self.restart()
         wait("legacy cross-tenant snapshot refusal", lambda: self.get("hankosnapshot", name).get("status", {}).get("phase") == "Failed", 180)
@@ -1114,7 +1140,7 @@ class Installed(native.Fixture):
                     for c in status.get("conditions", [])))
         self.record("snapshot_legacy_capture_preserved_no_backup", stored["metadata"]["uid"] == capture["metadata"]["uid"]
             and stored["data"] == capture["data"] and not self.exists("job", "snap-" + name + "-pgdump")
-            and self.control("api", None)["counts"].get("POST " + path, 0) == 0)
+            and self.control("api", None)["counts"].get(POST + path, 0) == 0)
 
     def cleanup(self):
         self.stop_log_capture()

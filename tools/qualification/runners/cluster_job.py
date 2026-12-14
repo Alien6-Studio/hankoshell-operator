@@ -14,6 +14,9 @@ import yaml
 
 from tools.qualification.scenarios import soak_observer
 
+CONFIG_JSON = "config.json"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 FILES = (
     "tools/qualification/scenarios/cluster_campaign.py",
@@ -39,10 +42,10 @@ def manifests(state, config):
     def resource(kind, **fields):
         return {"apiVersion": "v1", "kind": kind, "metadata": {"name": name, "namespace": namespace}, **fields}
     sources = {path.replace("/", "__"): (ROOT / path).read_text() for path in FILES}
-    sources["config.json"] = json.dumps(config, sort_keys=True)
+    sources[CONFIG_JSON] = json.dumps(config, sort_keys=True)
     digest = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
     items = [{"key": path.replace("/", "__"), "path": path} for path in FILES]
-    items.append({"key": "config.json", "path": "config.json"})
+    items.append({"key": CONFIG_JSON, "path": CONFIG_JSON})
     role = resource("Role", rules=[
         {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "delete"]},
         {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],

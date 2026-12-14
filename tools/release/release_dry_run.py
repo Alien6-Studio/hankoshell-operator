@@ -18,6 +18,11 @@ from tools.qualification.checks import release_contract as contract
 from tools.release import attest_release as attest
 from tools.qualification.scenarios import release_system_test as publication
 
+CHECKSUMS_TXT = "checksums.txt"
+CHECKSUMS_SIGSTORE_JSON = "checksums.sigstore.json"
+COSIGN_FIXTURE_PUB = "cosign-fixture.pub"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -134,21 +139,21 @@ def rehearse(args):
                          FIXTURE_REPOSITORY_ID, public_key)
         run([args.cosign, "sign-blob", "--yes", "--key", str(prefix) + ".key",
              "--signing-config", signing, "--trusted-root", trusted,
-             "--bundle", dist / "checksums.sigstore.json", dist / "checksums.txt"], env=env)
-        shutil.copyfile(str(prefix) + ".pub", args.output / "cosign-fixture.pub")
-        verify_blob(args.openssl, args.output / "cosign-fixture.pub", dist / "checksums.sigstore.json",
-                    dist / "checksums.txt", private / "signature")
-        original = (dist / "checksums.txt").read_bytes()
-        (dist / "checksums.txt").write_bytes(original + b"tamper\n")
+             "--bundle", dist / CHECKSUMS_SIGSTORE_JSON, dist / CHECKSUMS_TXT], env=env)
+        shutil.copyfile(str(prefix) + ".pub", args.output / COSIGN_FIXTURE_PUB)
+        verify_blob(args.openssl, args.output / COSIGN_FIXTURE_PUB, dist / CHECKSUMS_SIGSTORE_JSON,
+                    dist / CHECKSUMS_TXT, private / "signature")
+        original = (dist / CHECKSUMS_TXT).read_bytes()
+        (dist / CHECKSUMS_TXT).write_bytes(original + b"tamper\n")
         try:
-            verify_blob(args.openssl, args.output / "cosign-fixture.pub", dist / "checksums.sigstore.json",
-                        dist / "checksums.txt", private / "signature")
+            verify_blob(args.openssl, args.output / COSIGN_FIXTURE_PUB, dist / CHECKSUMS_SIGSTORE_JSON,
+                        dist / CHECKSUMS_TXT, private / "signature")
         except ValueError:
             pass
         else:
             raise ValueError("Tampered signed checksums were accepted")
         finally:
-            (dist / "checksums.txt").write_bytes(original)
+            (dist / CHECKSUMS_TXT).write_bytes(original)
         with timestamp_authority(args.openssl, private) as (tsa_url, tsa_cert):
             shutil.copyfile(tsa_cert, args.output / "tsa-fixture.crt")
             workspace = args.output / "attest-workspace"

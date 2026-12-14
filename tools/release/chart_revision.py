@@ -22,6 +22,18 @@ from tools.release import release_metadata as metadata
 from tools.release import release_publish as delivery
 from tools.release import oci_security
 
+HANKOSHELL_OPERATOR_CHART_YAML = "hankoshell-operator/Chart.yaml"
+CHECKPOINT_JSON = "checkpoint.json"
+CHART_DELIVERY_TAR = "chart-delivery.tar"
+CHART_REVISION_JSON = "chart-revision.json"
+SOURCE_REVISION_TXT = "source-revision.txt"
+OPERATOR_SOURCE_REVISION_TXT = "operator-source-revision.txt"
+IMAGE_DIGEST_TXT = "image-digest.txt"
+RELEASE_NOTES_MD = "release-notes.md"
+CHECKSUMS_TXT = "checksums.txt"
+CHECKSUMS_SIGSTORE_JSON = "checksums.sigstore.json"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 REPO = delivery.REPOSITORY
 BUNDLE = "hankoshell-chart-attest.tar.gz"
@@ -82,12 +94,12 @@ def documentation_only(base, revised):
     """Every template, CRD and default value must retain its exact bytes."""
     if set(base) != set(revised):
         raise ValueError("Chart revision changed its file inventory")
-    permitted = {"hankoshell-operator/Chart.yaml", "hankoshell-operator/README.md"}
+    permitted = {HANKOSHELL_OPERATOR_CHART_YAML, "hankoshell-operator/README.md"}
     changed = {name for name in base if base[name] != revised[name]}
     if not changed <= permitted or "hankoshell-operator/README.md" not in changed:
         raise ValueError("Only catalogue metadata and README changes are permitted")
-    old = yaml.safe_load(base["hankoshell-operator/Chart.yaml"])
-    new = yaml.safe_load(revised["hankoshell-operator/Chart.yaml"])
+    old = yaml.safe_load(base[HANKOSHELL_OPERATOR_CHART_YAML])
+    new = yaml.safe_load(revised[HANKOSHELL_OPERATOR_CHART_YAML])
     expected = dict(old)
     expected.update(version=new["version"], description=new["description"], annotations=dict(old["annotations"]))
     expected["annotations"]["artifacthub.io/changes"] = new["annotations"]["artifacthub.io/changes"]
@@ -133,7 +145,7 @@ def binding(root, config, revision):
 
 
 def verify_checkpoint(root, config, revision):
-    record = json.loads((root / "checkpoint.json").read_text())
+    record = json.loads((root / CHECKPOINT_JSON).read_text())
     if record != binding(root, config, revision):
         raise ValueError("Chart checkpoint identity or bytes changed")
     return record
@@ -146,9 +158,9 @@ def restore(registry, reference, root, config, revision):
     with tempfile.TemporaryDirectory() as directory:
         downloaded = Path(directory)
         registry.pull(reference.rsplit(":", 1)[0] + "@" + digest, downloaded)
-        if {p.name for p in downloaded.iterdir()} != {"chart-delivery.tar"}:
+        if {p.name for p in downloaded.iterdir()} != {CHART_DELIVERY_TAR}:
             raise ValueError("Unexpected chart checkpoint layers")
-        delivery.extract(downloaded / "chart-delivery.tar", root)
+        delivery.extract(downloaded / CHART_DELIVERY_TAR, root)
     verify_checkpoint(root, config, revision)
     return True
 
@@ -199,14 +211,14 @@ def prepare(args):
         raise ValueError("Chart revision changed rendered installation resources")
     (dist / "render-equivalence.json").write_text(json.dumps({"result": "pass", "changed_files": changed,
         "normalized_render_sha256": after, "normalization": "metadata.labels helm.sh/chart only"}, indent=2) + "\n")
-    (dist / "chart-revision.json").write_text(json.dumps({**config, "source_revision": revision}, indent=2) + "\n")
-    (dist / "source-revision.txt").write_text(revision + "\n")
-    (dist / "operator-source-revision.txt").write_text(config["operator_revision"] + "\n")
-    (dist / "image-digest.txt").write_text(config["image"] + "\n")
-    (dist / "release-notes.md").write_text(notes(config))
+    (dist / CHART_REVISION_JSON).write_text(json.dumps({**config, "source_revision": revision}, indent=2) + "\n")
+    (dist / SOURCE_REVISION_TXT).write_text(revision + "\n")
+    (dist / OPERATOR_SOURCE_REVISION_TXT).write_text(config["operator_revision"] + "\n")
+    (dist / IMAGE_DIGEST_TXT).write_text(config["image"] + "\n")
+    (dist / RELEASE_NOTES_MD).write_text(notes(config))
     for path in fresh.iterdir():
         shutil.copyfile(path, dist / path.name)
-    (dist / "checksums.txt").write_text("".join(delivery.contract.security.sha256(p) + "  " + p.name + "\n" for p in sorted(dist.iterdir())))
+    (dist / CHECKSUMS_TXT).write_text("".join(delivery.contract.security.sha256(p) + "  " + p.name + "\n" for p in sorted(dist.iterdir())))
     with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
         stream.write("restored=false\n")
 
@@ -216,27 +228,27 @@ def verify_payloads(root, config, revision):
     chart = metadata.chart_file(dist, config["operator_version"])
     if metadata.chart_metadata(chart)["version"] != config["chart_version"]:
         raise ValueError("Unexpected chart version")
-    if json.loads((dist / "chart-revision.json").read_text()) != {**config, "source_revision": revision}:
+    if json.loads((dist / CHART_REVISION_JSON).read_text()) != {**config, "source_revision": revision}:
         raise ValueError("Chart source/operator binding differs")
-    if ((dist / "source-revision.txt").read_text().strip() != revision
-            or (dist / "image-digest.txt").read_text().strip() != config["image"]
-            or (dist / "operator-source-revision.txt").read_text().strip() != config["operator_revision"]
-            or (dist / "release-notes.md").read_text() != notes(config)):
+    if ((dist / SOURCE_REVISION_TXT).read_text().strip() != revision
+            or (dist / IMAGE_DIGEST_TXT).read_text().strip() != config["image"]
+            or (dist / OPERATOR_SOURCE_REVISION_TXT).read_text().strip() != config["operator_revision"]
+            or (dist / RELEASE_NOTES_MD).read_text() != notes(config)):
         raise ValueError("Chart release identity differs")
     files = {p.name: p for p in dist.iterdir()}
-    expected_files = {chart.name, "chart-revision.json", "render-equivalence.json", "source-revision.txt",
-                      "operator-source-revision.txt", "image-digest.txt", "release-notes.md",
+    expected_files = {chart.name, CHART_REVISION_JSON, "render-equivalence.json", SOURCE_REVISION_TXT,
+                      OPERATOR_SOURCE_REVISION_TXT, IMAGE_DIGEST_TXT, RELEASE_NOTES_MD,
                       "artifacthub-repo.yml", metadata.PUBLIC_KEY_FILE, "oci-security.json", "trivy-amd64.json",
-                      "trivy-arm64.json", "checksums.txt", "checksums.sigstore.json"}
+                      "trivy-arm64.json", CHECKSUMS_TXT, CHECKSUMS_SIGSTORE_JSON}
     if set(files) != expected_files or any(p.is_symlink() or not p.is_file() for p in files.values()):
         raise ValueError("Unexpected chart delivery files")
     checksums = {}
-    for line in (dist / "checksums.txt").read_text().splitlines():
+    for line in (dist / CHECKSUMS_TXT).read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64}) {2}([A-Za-z0-9_.-]+)", line)
         if not match or match[2] in checksums:
             raise ValueError("Ambiguous chart checksums")
         checksums[match[2]] = match[1]
-    if set(checksums) != set(files) - {"checksums.txt", "checksums.sigstore.json"} or any(
+    if set(checksums) != set(files) - {CHECKSUMS_TXT, CHECKSUMS_SIGSTORE_JSON} or any(
             files[n].is_symlink() or not files[n].is_file() or metadata.chart_metadata(chart)["appVersion"] != config["operator_version"]
             or delivery.contract.security.sha256(files[n]) != digest for n, digest in checksums.items()):
         raise ValueError("Chart checksums or operator version changed")
@@ -246,8 +258,8 @@ def verify_payloads(root, config, revision):
 def verify_signatures(args, config, revision, tag):
     files = verify_payloads(args.root, config, revision)
     certificate = f"https://github.com/{REPO}/.github/workflows/{WORKFLOW}@refs/tags/{tag}"
-    delivery.run([args.cosign, "verify-blob", "--bundle", files["checksums.sigstore.json"],
-                  "--certificate-identity", certificate, "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", files["checksums.txt"]])
+    delivery.run([args.cosign, "verify-blob", "--bundle", files[CHECKSUMS_SIGSTORE_JSON],
+                  "--certificate-identity", certificate, "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", files[CHECKSUMS_TXT]])
     trust = public_trust()
     attest.validate_public_identity(trust, args.attest)
     with tempfile.TemporaryDirectory() as directory:
@@ -284,7 +296,7 @@ def save(args):
     config, revision, tag = identity()
     verify_signatures(args, config, revision, tag)
     record = binding(args.root, config, revision)
-    (args.root / "checkpoint.json").write_text(json.dumps(record, sort_keys=True) + "\n")
+    (args.root / CHECKPOINT_JSON).write_text(json.dumps(record, sort_keys=True) + "\n")
     registry = delivery.Registry(args.oras, args.helm)
     reference = delivery.CHART + ":chart-delivery-candidate-" + config["chart_version"]
     with tempfile.TemporaryDirectory() as directory:
@@ -292,10 +304,10 @@ def save(args):
         if registry.resolve(reference) is not None:
             restored = path / "existing"
             restore(registry, reference, restored, config, revision)
-            if json.loads((restored / "checkpoint.json").read_text()) != record:
+            if json.loads((restored / CHECKPOINT_JSON).read_text()) != record:
                 raise ValueError("Existing chart delivery differs")
             return
-        archive = path / "chart-delivery.tar"
+        archive = path / CHART_DELIVERY_TAR
         with tarfile.open(archive, "w") as package:
             for file in sorted(args.root.rglob("*")):
                 if file.is_file():

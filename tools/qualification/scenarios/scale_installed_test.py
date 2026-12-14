@@ -21,6 +21,11 @@ from urllib.request import Request, urlopen
 
 import yaml
 
+CA_CRT = "ca.crt"
+HANKO_OPERATOR_HANKO_SH = "hanko-operator.hanko.sh"
+ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000 = "/admin/realms/scale-000/roles/scale-role-000000"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -133,7 +138,7 @@ class Metrics:
         self.pod_names = {}
         self.directory = fixture.private / "scale-metrics"
         self.directory.mkdir(mode=0o700)
-        ca, key = self.directory / "ca.crt", self.directory / "ca.key"
+        ca, key = self.directory / CA_CRT, self.directory / "ca.key"
         run([fixture.args.openssl, "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
              "-keyout", key, "-out", ca, "-days", str(fixture.certificate_days), "-subj", "/CN=scale-fixture", "-addext", "basicConstraints=critical,CA:true"])
         identity = "spiffe://qualification.example/scale/observer"
@@ -152,7 +157,7 @@ class Metrics:
         client, client_key = issue("client", "URI:" + identity, "clientAuth")
         fixture.sensitive.append(key.read_text().strip())
         fixture.apply(fixture.secret("scale-metrics-server", {"tls.crt": server.read_text(), "tls.key": server_key.read_text()}),
-                      fixture.secret("scale-metrics-ca", {"ca.crt": ca.read_text()}))
+                      fixture.secret("scale-metrics-ca", {CA_CRT: ca.read_text()}))
         self.context = ssl.create_default_context(cafile=str(ca))
         self.context.minimum_version = ssl.TLSVersion.TLSv1_3
         self.context.load_cert_chain(client, client_key)
@@ -255,7 +260,7 @@ class Scale(installed.Installed):
             if len(leaders) > 1:
                 raise ValueError("Multiple observed leaders during fixture startup or replacement")
             if leaders:
-                holder = self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity", "").rsplit("_", 1)[0]
+                holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity", "").rsplit("_", 1)[0]
                 if self.scraper.pod_names[leaders[0]] != holder:
                     raise ValueError("Observed metrics leader differs from the current lease holder")
                 return
@@ -292,7 +297,7 @@ class Scale(installed.Installed):
             self.api("POST", f'/admin/realms/master/users/{user["id"]}/role-mappings/clients/{proxy["id"]}', roles)
             self.api("POST", f'/admin/realms/master/clients/{identity["id"]}/scope-mappings/clients/{proxy["id"]}', roles)
         self.apply(self.secret("operator-credentials", {"client-id": "system-operator", "client-secret": self.credential}),
-                   self.secret("operator-ca", {"ca.crt": (self.private / "tls.crt").read_text()}))
+                   self.secret("operator-ca", {CA_CRT: (self.private / "tls.crt").read_text()}))
         token = self.access_token({"client_id": "system-operator", "client_secret": self.credential, "grant_type": "client_credentials"})
         self.api("GET", "/admin/realms/master/clients", token=token, expected=(403,))
         self.api("POST", "/admin/realms", {"realm": "forbidden-scale"}, token=token, expected=(403,))
@@ -370,7 +375,7 @@ class Scale(installed.Installed):
         base = [o for o in self.objects if o["kind"] in ("HankoRealm", "HankoRole", "HankoOrganization")]
         self.apply(*base)
         self.await_converged({"HankoRealm", "HankoRole", "HankoOrganization"}, phase="initial_dependencies")
-        old_holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+        old_holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
         leader = old_holder.rsplit("_", 1)[0]
         path = self.private / "burst.yaml"
         path.write_text(yaml.safe_dump_all(o for o in self.objects if o["kind"] == "HankoApplication"))
@@ -390,8 +395,8 @@ class Scale(installed.Installed):
             raise ValueError("No measured application load before leader removal")
         self.kubectl("delete", "pod", leader, "-n", "auth", "--wait=false")
         self.scraper.close()
-        wait("scale leader replacement", lambda: bool(self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity")) and
-             self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"] != old_holder, 120)
+        wait("scale leader replacement", lambda: bool(self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity")) and
+             self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"] != old_holder, 120)
         self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
         self.await_leader()
         try:
@@ -407,7 +412,7 @@ class Scale(installed.Installed):
         self.record("burst_and_leader_replacement_converge_without_duplicate_native_clients")
 
     def overload(self, target, status):
-        before = self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")
+        before = self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)
         rule = {"method": "GET", "path": "/apis/hanko.sh/" if target == "api" else "/admin/realms/",
                 "path_prefix": True, "action": "http-status", "status": status, "retry_after": 2}
         armed = self.control(target, rule)
@@ -419,13 +424,13 @@ class Scale(installed.Installed):
         self.record(target + "_" + str(status) + "_does_not_report_current_ready",
                     not (current.get("status", {}).get("phase") == "Ready" and current["status"].get("observedGeneration") == current["metadata"]["generation"]))
         if target == "api":
-            self.record("api_throttle_preserves_provider_until_authority_recovers", self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")["description"] == before["description"])
+            self.record("api_throttle_preserves_provider_until_authority_recovers", self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)["description"] == before["description"])
         state = self.control(target, None)
         self.report["faults"][target + "_" + str(status)] = {"triggered": triggered["triggered"],
             "refused_requests": state["traffic"].get("refused_requests", 0) - armed["traffic"].get("refused_requests", 0)}
         self.await_converged(phase=f"{target}_{status}_recovery")
         self.record(target + "_" + str(status) + "_recovers_without_manual_status_reset",
-                    self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")["description"] == description)
+                    self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)["description"] == description)
 
     def checked_sampling_gap(self, previous, observed, previous_wall, observed_wall):
         try:

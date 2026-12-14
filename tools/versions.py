@@ -12,6 +12,10 @@ import json
 from pathlib import Path
 import re
 
+CHARTS_HANKOSHELL_OPERATOR_README_MD = "charts/hankoshell-operator/README.md"
+README_MD = "README.md"
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 DATA = json.loads((ROOT / "versions.json").read_text())
@@ -82,11 +86,11 @@ def generated(root=ROOT, data=None):
     chart = "charts/hankoshell-operator/Chart.yaml"
     replace(chart, r"^(version: ).+$", json.dumps(chart_version(data)))
     replace(chart, r"^(appVersion: ).+$", json.dumps(release))
-    for filename in ("README.md", "charts/hankoshell-operator/README.md"):
+    for filename in (README_MD, CHARTS_HANKOSHELL_OPERATOR_README_MD):
         replace(filename, r"^(  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version )\S+", chart_version(data))
-    replace("README.md", r"^(Operator \*\*)[^*]+(?=\*\* applies)", release)
-    replace("charts/hankoshell-operator/README.md", r"^(Chart \*\*)[^*]+(?=\*\* uses)", chart_version(data))
-    replace("charts/hankoshell-operator/README.md", r"^(Chart \*\*[^*]+\*\* uses the published operator \*\*)[^*]+(?=\*\*)", release)
+    replace(README_MD, r"^(Operator \*\*)[^*]+(?=\*\* applies)", release)
+    replace(CHARTS_HANKOSHELL_OPERATOR_README_MD, r"^(Chart \*\*)[^*]+(?=\*\* uses)", chart_version(data))
+    replace(CHARTS_HANKOSHELL_OPERATOR_README_MD, r"^(Chart \*\*[^*]+\*\* uses the published operator \*\*)[^*]+(?=\*\*)", release)
     replace(chart, r"^(kubeVersion: ).+$", json.dumps(data["kubernetes"]["chart_range"]))
     replace(chart, r'^(  artifacthub.io/prerelease: ).+$', json.dumps(str("-" in chart_version(data)).lower()))
     replace(chart, r"^(      image: ghcr.io/alien6-studio/hankoshell-operator:).+$", release)
@@ -113,7 +117,7 @@ def generated(root=ROOT, data=None):
     for family in ("kubernetes", "keycloak"):
         window.append("| " + family + " | " + ", ".join("`" + value + "`" for value in sorted(data[family]["versions"], key=lambda v: tuple(map(int, v.split("."))))) + " | `" + data[family]["default"] + "` |")
     block = "<!-- support-window:start -->\n" + "\n".join(window) + "\n<!-- support-window:end -->"
-    for filename in ("README.md", "SECURITY.md", "charts/hankoshell-operator/README.md", "docs/support-window.md", "docs/secure-deployment.md"):
+    for filename in (README_MD, "SECURITY.md", CHARTS_HANKOSHELL_OPERATOR_README_MD, "docs/support-window.md", "docs/secure-deployment.md"):
         original = output.get(filename, (root / filename).read_text())
         if original.count("<!-- support-window:start -->") != 1 or original.count("<!-- support-window:end -->") != 1:
             raise ValueError("Missing unique generated support window in " + filename)
@@ -121,9 +125,9 @@ def generated(root=ROOT, data=None):
 
     minor_values = sorted(tuple(map(int, value.split(".")))[:2] for value in data["kubernetes"]["versions"])
     badge = ".".join(map(str, minor_values[0])) + "%E2%80%93" + ".".join(map(str, minor_values[-1]))
-    replace("README.md", r"^(\[!\[Kubernetes\]\(https://img.shields.io/badge/kubernetes-).*?(?=-326CE5\.svg)", badge)
-    replace("README.md", r"^(\[!\[Go\]\(https://img.shields.io/badge/go-).*?(?=-00ADD8\.svg)", data["go"]["toolchain"])
-    replace("README.md", r"^(Use Go )\S+(?=, Python)", data["go"]["toolchain"])
+    replace(README_MD, r"^(\[!\[Kubernetes\]\(https://img.shields.io/badge/kubernetes-).*?(?=-326CE5\.svg)", badge)
+    replace(README_MD, r"^(\[!\[Go\]\(https://img.shields.io/badge/go-).*?(?=-00ADD8\.svg)", data["go"]["toolchain"])
+    replace(README_MD, r"^(Use Go )\S+(?=, Python)", data["go"]["toolchain"])
 
     cosign = data["tools"]["cosign"]
     # One generated shell fragment is sourced by both native and image builds.

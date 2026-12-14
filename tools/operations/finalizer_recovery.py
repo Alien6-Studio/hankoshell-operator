@@ -23,6 +23,9 @@ import yaml
 
 from tools.operations.common import NoRedirect, Refused, name, require
 
+API_V1_NAMESPACES = "/api/v1/namespaces/"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 FORMAT = "hanko.sh/finalizer-release/v1alpha1"
@@ -46,7 +49,7 @@ RESOURCES = {
     "HankoResourceServer": ("hankoresourceservers", ["hanko.sh/resource-server-cleanup"]),
 }
 ADMISSION = "/apis/admissionregistration.k8s.io/v1/"
-RECORDS = "/api/v1/namespaces/" + AUDIT_NAMESPACE + "/configmaps"
+RECORDS = API_V1_NAMESPACES + AUDIT_NAMESPACE + "/configmaps"
 
 
 def canonical(value):
@@ -196,7 +199,7 @@ def guard(kube):
     documents = list(yaml.safe_load_all((ROOT / "config/recovery/approval-policy.yaml").read_text()))
     for expected in documents:
         if expected["kind"] == "Namespace":
-            path = "/api/v1/namespaces/" + AUDIT_NAMESPACE
+            path = API_V1_NAMESPACES + AUDIT_NAMESPACE
         else:
             resource = "validatingadmissionpolicies" if expected["kind"] == "ValidatingAdmissionPolicy" else "validatingadmissionpolicybindings"
             path = ADMISSION + resource + "/" + POLICY_NAME
@@ -253,7 +256,7 @@ def plan(kube, kind, namespace, object_name, finalizer, ttl=900, now=None):
              "nonce": str(uuid.uuid4()), "consent": CONSENT, "guard": installed,
              "target": {"kind": kind, "namespace": namespace, "name": object_name, "finalizer": finalizer}}
     value["clusterUID"] = kube.request("GET", "/api/v1/namespaces/kube-system")["metadata"]["uid"]
-    ns = kube.request("GET", "/api/v1/namespaces/" + namespace)["metadata"]
+    ns = kube.request("GET", API_V1_NAMESPACES + namespace)["metadata"]
     require(not ns.get("deletionTimestamp"), "NamespaceTerminating")
     value["namespaceUID"] = ns["uid"]
     obj = kube.request("GET", target_path(value))
@@ -285,7 +288,7 @@ def current(kube, value, *, expired=False, now=None):
     validate_plan(value, now, expired=expired)
     require(guard(kube) == value["guard"], "AuditGuardChanged")
     require(kube.request("GET", "/api/v1/namespaces/kube-system")["metadata"]["uid"] == value["clusterUID"], "ClusterChanged")
-    ns = kube.request("GET", "/api/v1/namespaces/" + value["target"]["namespace"])["metadata"]
+    ns = kube.request("GET", API_V1_NAMESPACES + value["target"]["namespace"])["metadata"]
     require(ns.get("uid") == value["namespaceUID"] and not ns.get("deletionTimestamp"), "NamespaceChanged")
 
 

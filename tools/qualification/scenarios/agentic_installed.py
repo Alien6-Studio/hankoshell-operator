@@ -10,6 +10,11 @@ import time
 
 import yaml
 
+OAUTH_BOUNDED_DELEGATION_V1 = "oauth.bounded-delegation.v1"
+MESSAGE_SEND = "/message:send"
+INVOICE_READ = "invoice#read"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 BASE = "https://delegation-resource.auth.svc:8445"
 
@@ -44,7 +49,7 @@ def qualify(fixture, wait):
     actor, subject = (fixture.client("managed", name) for name in ("agent-b", "agent-a"))
     actor_user, subject_user = (fixture.api("GET", f'/admin/realms/managed/clients/{client["id"]}/service-account-user')["id"]
                                for client in (actor, subject))
-    document = json.loads(mcp.get("attributes", {})["oauth.bounded-delegation.v1"])
+    document = json.loads(mcp.get("attributes", {})[OAUTH_BOUNDED_DELEGATION_V1])
     if document.get("phase") != "Committed":
         raise ValueError("Agent grant is not committed")
     settings = {"issuer": fixture.provider_url + "/realms/managed", "audience": "agent-mcp-api",
@@ -53,7 +58,7 @@ def qualify(fixture, wait):
                     "downstreamAudience": "agent-business-api", "downstreamResource": native_resource(backend, "invoice"),
                     "actorClient": "agent-b", "actorSubject": actor_user, "subjectClient": "agent-a", "subjectSubject": subject_user,
                     "actorCredentials": "/fixture/actor.json", "subjectCredentials": "/fixture/subject.json",
-                    "publicURL": BASE, "resourceName": "invoice", "policyRevision": hashlib.sha256(mcp["attributes"]["oauth.bounded-delegation.v1"].encode()).hexdigest()}}
+                    "publicURL": BASE, "resourceName": "invoice", "policyRevision": hashlib.sha256(mcp["attributes"][OAUTH_BOUNDED_DELEGATION_V1].encode()).hexdigest()}}
     config = fixture.get("configmap", "delegation-resource")
     config["data"].update({"settings.json": json.dumps(settings),
         "actor.json": json.dumps({"client_id": "agent-b", "client_secret_path": "/actor/client_secret"}),
@@ -120,7 +125,7 @@ def qualify(fixture, wait):
     sender = input_token("agent-a", "agent-b-ingress", "tasks#invoke")
     def invoke():
         body["message"]["messageId"] = secrets.token_hex(16)
-        return probe("request", endpoint=BASE + "/message:send", bearer=input_token("agent-a", "agent-b-ingress", "tasks#invoke"), headers=headers, body=body)
+        return probe("request", endpoint=BASE + MESSAGE_SEND, bearer=input_token("agent-a", "agent-b-ingress", "tasks#invoke"), headers=headers, body=body)
 
     def traces():
         logs = fixture.kubectl("logs", "delegation-resource", "-n", "auth", "--tail=500")
@@ -140,12 +145,12 @@ def qualify(fixture, wait):
     exchange_measurements = []
     for _ in range(3):
         body["message"]["messageId"] = secrets.token_hex(16)
-        result = probe("request", endpoint=BASE + "/message:send", bearer=sender, headers=headers, body=body)
+        result = probe("request", endpoint=BASE + MESSAGE_SEND, bearer=sender, headers=headers, body=body)
         fixture.record("a2a_native_exchange_mcp_backend_allowed", result["http_status"] == 200 and result["completed"] is True)
         measurements.append(result["elapsed_ms"])
         exchange = probe("exchange", client="agent-b", audience="agent-mcp-api",
-                         actor=input_token("agent-b", "agent-mcp-api", "invoice#read"),
-                         subject=input_token("agent-a", "agent-mcp-api", "invoice#read"),
+                         actor=input_token("agent-b", "agent-mcp-api", INVOICE_READ),
+                         subject=input_token("agent-a", "agent-mcp-api", INVOICE_READ),
                          private_secret=fixture.secret_value("agent-b"))
         fixture.record("fresh_native_exchange_latency_sample_issued", exchange["http_status"] == 200 and exchange["issued"])
         exchange_measurements.append(exchange["elapsed_ms"])
@@ -158,15 +163,15 @@ def qualify(fixture, wait):
                        and all(value["coverage"] == "exported" for value in chain))
     for name, changed in (("caller_task_id", {**body, "message": {**body["message"], "taskId": "untrusted-task"}}),
                            ("agent_card_not_authority", {**body, "agentCard": {"scope": "write"}})):
-        result = probe("request", endpoint=BASE + "/message:send", bearer=sender, headers=headers, body=changed)
+        result = probe("request", endpoint=BASE + MESSAGE_SEND, bearer=sender, headers=headers, body=changed)
         fixture.record(name, result["http_status"] == 400 and result["completed"] is False)
-    mcp_input = input_token("agent-b", "agent-mcp-api", "invoice#read")
+    mcp_input = input_token("agent-b", "agent-mcp-api", INVOICE_READ)
     rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_invoice", "arguments": {}}}
     for name, bearer, endpoint, payload, extra, method in (
         ("a2a_token_at_mcp_refused", sender, "/mcp", rpc, {"MCP-Protocol-Version": "2025-11-25"}, None),
         ("mcp_direct_gateway_bypass_refused", mcp_input, "/mcp", rpc, {"MCP-Protocol-Version": "2025-11-25"}, None),
         ("mcp_token_passthrough_to_backend_refused", mcp_input, "/downstream", None, {}, "GET"),
-        ("mcp_token_at_a2a_refused", mcp_input, "/message:send", body, headers, None),
+        ("mcp_token_at_a2a_refused", mcp_input, MESSAGE_SEND, body, headers, None),
     ):
         result = probe("request", endpoint=BASE + endpoint, bearer=bearer, body=payload, headers=extra, method=method)
         fixture.record(name, result["http_status"] in (401, 403) and not result["completed"])
@@ -181,7 +186,7 @@ def qualify(fixture, wait):
             fixture.record("mcp_task_is_exercised_once", sum(value["stage"] == "downstream" and value["decision"] == "allow" for value in events) == 1)
 
     restart_fixture()
-    mcp_input = input_token("agent-b", "agent-mcp-api", "invoice#read")
+    mcp_input = input_token("agent-b", "agent-mcp-api", INVOICE_READ)
     child = probe("request", endpoint=BASE + "/mcp", bearer=mcp_input, body=rpc,
                   headers={"MCP-Protocol-Version": "2025-11-25", "traceparent": headers["traceparent"], "X-Fixture-Task": "parent-task-is-not-authority"}, fork=True)
     fixture.record("forked_child_cannot_inherit_gateway_authority", child["http_status"] == 403 and not child["completed"])
@@ -200,16 +205,16 @@ def qualify(fixture, wait):
     fixture.patch("hankoresourceserver", "agent-mcp-api", {"spec": short})
     wait("short native agent grant", lambda: fixture.iam_reconciled("hankoresourceserver", "agent-mcp-api"), 180)
     current = fixture.client("managed", "agent-mcp-api")
-    current_document = json.loads(current["attributes"]["oauth.bounded-delegation.v1"])
+    current_document = json.loads(current["attributes"][OAUTH_BOUNDED_DELEGATION_V1])
     fixture.record("short_agent_grant_read_back", all(value["maxTTLSeconds"] == 2 for value in current_document["grants"]))
-    settings["agentic"]["policyRevision"] = hashlib.sha256(fixture.client("managed", "agent-mcp-api")["attributes"]["oauth.bounded-delegation.v1"].encode()).hexdigest()
+    settings["agentic"]["policyRevision"] = hashlib.sha256(fixture.client("managed", "agent-mcp-api")["attributes"][OAUTH_BOUNDED_DELEGATION_V1].encode()).hexdigest()
     restart_fixture("expired")
     result = invoke()
     fixture.record("real_expired_mcp_token_refused", result["http_status"] == 403 and not result["completed"])
     fixture.patch("hankoresourceserver", "agent-mcp-api", {"spec": original})
     wait("restored native agent grant", lambda: fixture.iam_reconciled("hankoresourceserver", "agent-mcp-api"), 180)
-    current_document = json.loads(fixture.client("managed", "agent-mcp-api")["attributes"]["oauth.bounded-delegation.v1"])
-    settings["agentic"]["policyRevision"] = hashlib.sha256(fixture.client("managed", "agent-mcp-api")["attributes"]["oauth.bounded-delegation.v1"].encode()).hexdigest()
+    current_document = json.loads(fixture.client("managed", "agent-mcp-api")["attributes"][OAUTH_BOUNDED_DELEGATION_V1])
+    settings["agentic"]["policyRevision"] = hashlib.sha256(fixture.client("managed", "agent-mcp-api")["attributes"][OAUTH_BOUNDED_DELEGATION_V1].encode()).hexdigest()
     restart_fixture()
     fixture.record("trusted_adapter_restart_uses_fresh_evidence", invoke()["completed"] is True)
 
@@ -270,7 +275,7 @@ def qualify(fixture, wait):
     next(value for value in task_spec["permissions"] if value.get("delegation"))["delegation"]["taskAuthorization"] = "required"
     fixture.patch("hankoresourceserver", "agent-mcp-api", {"spec": task_spec})
     wait("issuer-controlled task grant", lambda: fixture.iam_reconciled("hankoresourceserver", "agent-mcp-api"), 180)
-    raw_document = fixture.client("managed", "agent-mcp-api")["attributes"]["oauth.bounded-delegation.v1"]
+    raw_document = fixture.client("managed", "agent-mcp-api")["attributes"][OAUTH_BOUNDED_DELEGATION_V1]
     task_document = json.loads(raw_document)
     fixture.record("task_intent_has_legacy_refusal_wire_guard", task_document["version"] == 2 and task_document["profile"] == "task-bound-software")
     settings["agentic"]["policyRevision"] = hashlib.sha256(raw_document.encode()).hexdigest()
@@ -308,7 +313,7 @@ def qualify(fixture, wait):
     time.sleep(32)
     fixture.patch("hankoresourceserver", "agent-mcp-api", {"spec": original})
     wait("explicit software delegation rollback", lambda: fixture.iam_reconciled("hankoresourceserver", "agent-mcp-api"), 180)
-    raw_document = fixture.client("managed", "agent-mcp-api")["attributes"]["oauth.bounded-delegation.v1"]
+    raw_document = fixture.client("managed", "agent-mcp-api")["attributes"][OAUTH_BOUNDED_DELEGATION_V1]
     fixture.record("software_delegation_rollback_retains_original_wire", json.loads(raw_document)["version"] == 1 and "profile" not in json.loads(raw_document))
     settings["agentic"]["policyRevision"] = hashlib.sha256(raw_document.encode()).hexdigest()
     settings["agentic"].pop("taskAuthorization")
@@ -317,7 +322,7 @@ def qualify(fixture, wait):
 
     # Recreate the actual software CR only after withdrawing its delegation.
     # Old signed input evidence must not follow the reusable Kubernetes name.
-    old_actor = input_token("agent-b", "agent-mcp-api", "invoice#read")
+    old_actor = input_token("agent-b", "agent-mcp-api", INVOICE_READ)
     old_identity = fixture.get("hankoserviceaccount", "agent-b")["metadata"]["uid"]
     old_client = fixture.client("managed", "agent-b")["id"]
     fixture.patch("hankoresourceserver", "agent-mcp-api", {"spec": withdrawn})
@@ -345,10 +350,10 @@ def qualify(fixture, wait):
     wait("backend policy bound to recreated agent UUID", backend_rebound, 180)
     fixture.record("backend_policy_has_current_agent_identity", backend_rebound())
     refused = probe("exchange", client="agent-b", audience="agent-mcp-api", actor=old_actor,
-                    subject=input_token("agent-a", "agent-mcp-api", "invoice#read"), private_secret=fixture.secret_value("agent-b"))
+                    subject=input_token("agent-a", "agent-mcp-api", INVOICE_READ), private_secret=fixture.secret_value("agent-b"))
     fixture.record("recreated_agent_cannot_reuse_old_signed_input", 400 <= refused["http_status"] < 500 and not refused["issued"])
     settings["agentic"]["actorSubject"] = fixture.api("GET", f'/admin/realms/managed/clients/{current_actor["id"]}/service-account-user')["id"]
-    raw_document = fixture.client("managed", "agent-mcp-api")["attributes"]["oauth.bounded-delegation.v1"]
+    raw_document = fixture.client("managed", "agent-mcp-api")["attributes"][OAUTH_BOUNDED_DELEGATION_V1]
     settings["agentic"]["policyRevision"] = hashlib.sha256(raw_document.encode()).hexdigest()
     restart_fixture()
     fixture.record("fresh_agent_evidence_works_after_explicit_rebind", invoke()["completed"] is True)

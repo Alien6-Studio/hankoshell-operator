@@ -12,6 +12,9 @@ import subprocess
 
 from tools import versions as pins
 
+GO_MOD = "go.mod"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -87,8 +90,8 @@ def source_rules(cwd, policy):
     for name in ("GOFLAGS", "GOPRIVATE", "GONOSUMDB", "GOINSECURE"):
         if environment[name]:
             raise ValueError(name + " overrides are incompatible with the dependency policy")
-    if not sources["allow_replace"] and re.search(r"(?m)^\s*replace[\s(]", (cwd / "go.mod").read_text()):
-        raise ValueError("replace directives bypass the module source policy: " + str(cwd / "go.mod"))
+    if not sources["allow_replace"] and re.search(r"(?m)^\s*replace[\s(]", (cwd / GO_MOD).read_text()):
+        raise ValueError("replace directives bypass the module source policy: " + str(cwd / GO_MOD))
     run(["go", "mod", "verify"], cwd)
 
 
@@ -216,7 +219,7 @@ def cosign_workspace(directory):
     """Rebuild the synthetic module the image build uses, from the reviewed cosign pins."""
     cosign = pins.DATA["tools"]["cosign"]
     directory.mkdir(parents=True, exist_ok=True)
-    for name in ("go.mod", "go.sum"):
+    for name in (GO_MOD, "go.sum"):
         (directory / name).unlink(missing_ok=True)
     run(["go", "mod", "init", "hankoshell.local/cosign-build"], directory)
     run(["go", "get", f"{COSIGN_TARGET.rsplit('/cmd/', 1)[0]}/cmd/cosign@{cosign['version']}"], directory)

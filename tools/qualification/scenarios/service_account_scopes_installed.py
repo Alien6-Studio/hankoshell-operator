@@ -16,6 +16,11 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+READ_2 = "/read"
+ADMIN_REALMS_MANAGED_CLIENT_SCOPES = "/admin/realms/managed/client-scopes"
+TIMEOUT_120S = "--timeout=120s"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 READ, WRITE = "registry:oci:artifacts:read", "registry:oci:artifacts:publish"
 ISSUER = "https://keycloak.auth.svc:8443/realms/managed"
@@ -68,7 +73,7 @@ def resource(fixture, run, wait):
         run(["docker", "build", "--network=none", "--tag", image, build])
         built = True
         run([fixture.args.kind, "load", "docker-image", image, "--name", fixture.name])
-        settings = {"issuer": ISSUER, "audience": AUDIENCE, "resources": {"/read": READ, "/publish": WRITE}, "oauth_scopes": True}
+        settings = {"issuer": ISSUER, "audience": AUDIENCE, "resources": {READ_2: READ, "/publish": WRITE}, "oauth_scopes": True}
         fixture.apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "scope-resource", "namespace": "auth"},
                        "data": {"settings.json": json.dumps(settings), "ca.crt": (fixture.private / "tls.crt").read_text()}},
             {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "scope-resource", "namespace": "auth"}, "spec": {
@@ -111,9 +116,9 @@ def qualify(fixture, run, wait):
         print("Installed OAuth scopes: " + name + " passed", flush=True)
 
     for name in (READ, WRITE):
-        existing = [s for s in fixture.api("GET", "/admin/realms/managed/client-scopes") if s.get("name") == name]
+        existing = [s for s in fixture.api("GET", ADMIN_REALMS_MANAGED_CLIENT_SCOPES) if s.get("name") == name]
         if not existing:
-            fixture.api("POST", "/admin/realms/managed/client-scopes", {"name": name, "protocol": "openid-connect",
+            fixture.api("POST", ADMIN_REALMS_MANAGED_CLIENT_SCOPES, {"name": name, "protocol": "openid-connect",
                         "attributes": {"include.in.token.scope": "true"}})
         elif len(existing) != 1 or existing[0].get("protocol") != "openid-connect" or existing[0].get("attributes", {}).get("include.in.token.scope") != "true":
             raise ValueError("Unexpected disposable shared scope definition")
@@ -127,7 +132,7 @@ def qualify(fixture, run, wait):
          for c in fixture.get("hankoserviceaccount", "scope-unresolved").get("status", {}).get("conditions", [])))
     secrets = json.loads(fixture.kubectl("get", "secrets", "-n", "auth", "--field-selector=metadata.name=hanko-sa-scope-unresolved", "-o", "json"))
     record("unresolved_scope_does_not_create_client_or_publish_secret", not secrets["items"] and not fixture.api("GET", "/admin/realms/managed/clients?clientId=scope-unresolved"))
-    fixture.kubectl("delete", "hankoserviceaccount", "scope-unresolved", "-n", "auth", "--wait=true", "--timeout=120s")
+    fixture.kubectl("delete", "hankoserviceaccount", "scope-unresolved", "-n", "auth", "--wait=true", TIMEOUT_120S)
     account["metadata"]["name"] = account["spec"]["clientID"] = "scope-reader"
     account["spec"]["scopes"] = wanted
     fixture.apply_approved(account)
@@ -151,30 +156,30 @@ def qualify(fixture, run, wait):
         record("native_client_credentials_token", status == 200)
         claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
         record("native_machine_identity_and_declared_scope", claims.get("iss") == ISSUER and claims.get("azp") == "scope-reader" and bool(claims.get("jti")) and READ in claims.get("scope", "").split())
-        record("signed_token_allowed_read", access(fixture, endpoint, token, "/read") == 200)
+        record("signed_token_allowed_read", access(fixture, endpoint, token, READ_2) == 200)
         record("undeclared_api_right_refused", access(fixture, endpoint, token, "/publish") == 403)
         record("undeclared_scope_cannot_be_requested", exchange(fixture, credential, WRITE)[0] == 400)
         parts = token.split(".")
         parts[-1] = ("A" if parts[-1][0] != "A" else "B") + parts[-1][1:]
-        record("forged_signature_refused", access(fixture, endpoint, ".".join(parts), "/read") == 401)
+        record("forged_signature_refused", access(fixture, endpoint, ".".join(parts), READ_2) == 401)
         update(None)
         record("omitted_scopes_preserve_existing_grants", sorted(x["name"] for x in native_defaults()) == sorted(wanted))
         update(wanted[:2])
         record("removed_scope_cannot_be_requested", exchange(fixture, credential, READ)[0] == 400)
         status, fresh = exchange(fixture, credential)
-        record("new_token_loses_removed_api_access", status == 200 and access(fixture, endpoint, fresh, "/read") == 403)
-        record("previously_issued_token_retains_rights_until_expiry", access(fixture, endpoint, token, "/read") == 200)
+        record("new_token_loses_removed_api_access", status == 200 and access(fixture, endpoint, fresh, READ_2) == 403)
+        record("previously_issued_token_retains_rights_until_expiry", access(fixture, endpoint, token, READ_2) == 200)
         update([])
         record("explicit_empty_list_survives_controller_updates_and_revokes_all_attachments", fixture.get("hankoserviceaccount", "scope-reader")["spec"].get("scopes") == [] and native_defaults() == [] and native_optional() == [])
         update(wanted)
         checkpoint = fixture.get("hankoserviceaccount", "scope-reader")["status"].get("lastReconciled")
         fixture.kubectl("rollout", "restart", "deployment/system-operator", "-n", "auth")
-        fixture.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=120s")
+        fixture.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", TIMEOUT_120S)
         wait("fresh scope reconciliation after restart", lambda: fixture.ready("hankoserviceaccount", "scope-reader") and
              fixture.get("hankoserviceaccount", "scope-reader")["status"].get("lastReconciled") not in (None, checkpoint))
         record("restart_preserves_client_and_credential", fixture.client("managed", "scope-reader")["id"] == client_uid and fixture.get("secret", "hanko-sa-scope-reader")["metadata"]["uid"] == secret_uid and fixture.get("secret", "hanko-sa-scope-reader")["data"]["client_secret"] == output["data"]["client_secret"])
-        record("restored_declaration_allows_fresh_token", access(fixture, endpoint, exchange(fixture, credential)[1], "/read") == 200)
-    fixture.kubectl("delete", "hankoserviceaccount", "scope-reader", "-n", "auth", "--wait=true", "--timeout=120s")
-    shared = fixture.api("GET", "/admin/realms/managed/client-scopes")
+        record("restored_declaration_allows_fresh_token", access(fixture, endpoint, exchange(fixture, credential)[1], READ_2) == 200)
+    fixture.kubectl("delete", "hankoserviceaccount", "scope-reader", "-n", "auth", "--wait=true", TIMEOUT_120S)
+    shared = fixture.api("GET", ADMIN_REALMS_MANAGED_CLIENT_SCOPES)
     record("owned_client_cleanup_preserves_shared_scope_definitions", not fixture.api("GET", "/admin/realms/managed/clients?clientId=scope-reader") and {READ, WRITE} <= {x["name"] for x in shared})
     return {"result": "pass", "resource_verifier_sha256": digest, "checks": checks}

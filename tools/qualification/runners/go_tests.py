@@ -20,6 +20,9 @@ import xml.etree.ElementTree as ET
 from tools import versions
 from tools.qualification.lib import keycloak_extension_source as extension
 
+JUNIT_XML = "junit.xml"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 ROOT_NAME = re.compile(r"(?a)(?:Test|Example|Fuzz)\w+")
@@ -123,7 +126,7 @@ def checkout_identity():
 
 
 def write_summary(output, label, returncode, selected=None, source=None, require_all_pass=False):
-    cases, suite_errors = parse_junit(output / "junit.xml")
+    cases, suite_errors = parse_junit(output / JUNIT_XML)
     if selected is not None and returncode == 0:
         roots = {c["name"].split("/", 1)[0] for c in cases}
         if roots != set(selected):
@@ -164,7 +167,7 @@ def write_summary(output, label, returncode, selected=None, source=None, require
 def run(suite, gotestsum, output, shard="all"):
     output.mkdir(parents=True, exist_ok=True)
     # Never publish stale success from an earlier local invocation.
-    for name in ("junit.xml", "results.json", "summary.md", "coverage.out", "coverage-functions.txt", "coverage-summary.md", "coverage.json"):
+    for name in (JUNIT_XML, "results.json", "summary.md", "coverage.out", "coverage-functions.txt", "coverage-summary.md", "coverage.json"):
         (output / name).unlink(missing_ok=True)
     actual = subprocess.check_output([gotestsum, "--version"], text=True, timeout=10).strip()
     if actual != "gotestsum version " + versions.get("tools", "gotestsum"):
@@ -202,11 +205,11 @@ def run(suite, gotestsum, output, shard="all"):
             deadline = "25m" if shard == "all" else "10m"
         tags = "keycloak_integration,keycloak_extension_integration" if suite == "keycloak-extension" else "keycloak_integration"
         args += ["-tags=" + tags, "-timeout=" + deadline, "-run", expression, "./internal/controller"]
-    result = subprocess.run([gotestsum, "--format=standard-verbose", "--junitfile", str(output / "junit.xml"), "--", *args], cwd=ROOT, check=False)
+    result = subprocess.run([gotestsum, "--format=standard-verbose", "--junitfile", str(output / JUNIT_XML), "--", *args], cwd=ROOT, check=False)
     try:
         changed = write_summary(output, label, result.returncode, selected, source, suite == "keycloak-extension")
         if suite == "keycloak-extension" and result.returncode == 0:
-            cases, errors = parse_junit(output / "junit.xml")
+            cases, errors = parse_junit(output / JUNIT_XML)
             if errors or any(c["outcome"] != "passed" for c in cases):
                 raise ValueError("Extension qualification requires every selected test to pass without skips")
     except (OSError, ValueError, ET.ParseError) as error:

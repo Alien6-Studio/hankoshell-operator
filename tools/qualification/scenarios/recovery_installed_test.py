@@ -14,6 +14,12 @@ import signal
 import tempfile
 import time
 
+ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000 = "/admin/realms/scale-000/roles/scale-role-000000"
+HANKO_OPERATOR_HANKO_SH = "hanko-operator.hanko.sh"
+WAIT_FALSE = "--wait=false"
+ADMIN_REALMS = "/admin/realms/"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 spec = importlib.util.spec_from_file_location("recovery_scale", ROOT / "tools/qualification/scenarios/scale_installed_test.py")
@@ -41,7 +47,7 @@ class Recovery(scale.Scale):
                 if not route.endswith("/protocol/openid-connect/token")}
 
     def api_outage(self):
-        before = self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")
+        before = self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)
         identities = self.snapshot_clients()
         armed = self.control("api", {"method": "GET", "path": "/api", "path_prefix": True,
             "action": "http-status", "status": 503, "retry_after": 2})
@@ -57,7 +63,7 @@ class Recovery(scale.Scale):
         # interval remains part of the independently observed outage duration.
         time.sleep(10)
         baseline = self.writes(self.control("keycloak", None))
-        lease = self.get("lease", "hanko-operator.hanko.sh")["spec"]
+        lease = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
         while time.monotonic() - started < OUTAGE_SECONDS:
             now = time.monotonic()
             gap = scale.measure.sampling_gap(previous, now)
@@ -66,11 +72,11 @@ class Recovery(scale.Scale):
             current = self.get("hankorole", "scale-role-000000")
             if current.get("status", {}).get("observedGeneration") == current["metadata"]["generation"] and current.get("status", {}).get("phase") == "Ready":
                 raise ValueError("API outage allowed current-generation Ready")
-            if self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")["description"] != before["description"]:
+            if self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)["description"] != before["description"]:
                 raise ValueError("API outage allowed provider mutation without fresh authority")
             if self.writes(self.control("keycloak", None)) != baseline:
                 raise ValueError("Provider configuration writes continued after outage drain")
-            if self.get("lease", "hanko-operator.hanko.sh")["spec"].get("renewTime") != lease.get("renewTime"):
+            if self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("renewTime") != lease.get("renewTime"):
                 raise ValueError("Operator API outage did not block lease renewal")
             evidence.update(observed_seconds=round(time.monotonic() - started, 3), samples=evidence["samples"] + 1)
             self.persist_progress()
@@ -87,7 +93,7 @@ class Recovery(scale.Scale):
         self.await_leader()
         self.await_converged(phase="api_outage_recovery")
         self.record("api_outage_recovers_without_manual_restart_or_status_reset",
-            self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")["description"] == "after-api-outage"
+            self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)["description"] == "after-api-outage"
             and self.snapshot_clients() == identities)
 
     def exists(self, kind, name):
@@ -98,7 +104,7 @@ class Recovery(scale.Scale):
             return
         kind = objects[0]["kind"]
         names = [obj["metadata"]["name"] for obj in objects]
-        self.kubectl("delete", scale.RESOURCE[kind], *names, "-n", "auth", "--wait=false")
+        self.kubectl("delete", scale.RESOURCE[kind], *names, "-n", "auth", WAIT_FALSE)
         wait("explicit realm child cleanup", lambda: not any(self.exists(scale.RESOURCE[kind], name) for name in names), self.args.converge_timeout)
 
     def owned_deletion(self):
@@ -111,35 +117,35 @@ class Recovery(scale.Scale):
         self.report["active_phase"] = "owned_realm_deletion"
         evidence = {"dependents": len(cohort), "applications": len(applications), "complete": False}
         self.report["owned_deletion"] = evidence
-        self.kubectl("delete", "hankorealm", target, "-n", "auth", "--wait=false")
+        self.kubectl("delete", "hankorealm", target, "-n", "auth", WAIT_FALSE)
         def blocked():
             current = self.get("hankorealm", target)
             return current.get("metadata", {}).get("deletionTimestamp") and any(
                 c.get("type") == "Synced" and c.get("status") == "False" and c.get("reason") == "DependenciesRemain"
                 for c in current.get("status", {}).get("conditions", []))
         wait("owned realm waits for dependents", blocked, 90)
-        self.api("GET", "/admin/realms/" + target)
+        self.api("GET", ADMIN_REALMS + target)
         self.delete_children([obj for obj in cohort if obj["kind"] == "HankoResourceServer"])
         self.delete_children(applications)
-        self.api("GET", "/admin/realms/" + target)
+        self.api("GET", ADMIN_REALMS + target)
         self.record("realm_survives_application_cleanup_while_roles_and_organizations_remain", blocked())
         organizations = [obj for obj in cohort if obj["kind"] == "HankoOrganization"]
         self.delete_children([obj for obj in organizations if obj["spec"].get("parentRef")])
         self.delete_children([obj for obj in organizations if not obj["spec"].get("parentRef")])
-        self.api("GET", "/admin/realms/" + target)
+        self.api("GET", ADMIN_REALMS + target)
         self.record("realm_survives_until_last_role_dependency_is_removed", blocked())
-        path = "/admin/realms/" + target
+        path = ADMIN_REALMS + target
         self.control("keycloak", {"method": "DELETE", "path": path, "action": "lost-ack"}, reset=True)
         self.delete_children([obj for obj in cohort if obj["kind"] == "HankoRole"])
         self.await_fault("keycloak")
         self.api("GET", path, expected=(404,))
         self.record("accepted_realm_delete_retains_finalizer_when_acknowledgement_is_lost",
                     "hanko.sh/realm-cleanup" in self.get("hankorealm", target)["metadata"].get("finalizers", []))
-        old = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
-        self.kubectl("delete", "pod", old.rsplit("_", 1)[0], "-n", "auth", "--wait=false")
+        old = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
+        self.kubectl("delete", "pod", old.rsplit("_", 1)[0], "-n", "auth", WAIT_FALSE)
         self.scraper.close()
         self.control("keycloak", None)
-        wait("realm cleanup leader replacement", lambda: self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity") not in (None, "", old), 120)
+        wait("realm cleanup leader replacement", lambda: self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") not in (None, "", old), 120)
         self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
         self.await_leader()
         wait("realm finalizer resumes after accepted DELETE", lambda: not self.exists("hankorealm", target), 180)

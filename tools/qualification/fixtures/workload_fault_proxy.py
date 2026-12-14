@@ -16,6 +16,9 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
+APPLICATION_JSON = "application/json"
+
+
 LOCK = threading.Lock()
 STATE = {"rule": None, "blocked": False, "triggered": False, "counts": {}, "attempted_counts": {}, "metadata_activations": {}, "upstream_status": None, "traffic": {}, "credential_reads": {}}
 
@@ -112,7 +115,7 @@ class Proxy(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Keep request logs out of the qualification output.
 
-    def reply(self, status, body, content_type="application/json", retry_after=None):
+    def reply(self, status, body, content_type=APPLICATION_JSON, retry_after=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -221,13 +224,13 @@ class Proxy(BaseHTTPRequestHandler):
                 count_peer("peer_attempted_counts", peer, key)
         try:
             with urlopen(request, context=self.server.context, timeout=35) as response:
-                content_type = response.headers.get("Content-Type", "application/json")
+                content_type = response.headers.get("Content-Type", APPLICATION_JSON)
                 if self.command == "GET" and parse_qs(urlsplit(self.path).query).get("watch") in (["true"], ["1"]):
                     self.relay_watch(response, content_type)
                     return
                 status, response_body = response.status, response.read(8 * 2**20)
         except HTTPError as error:
-            content_type = error.headers.get("Content-Type", "application/json")
+            content_type = error.headers.get("Content-Type", APPLICATION_JSON)
             status, response_body = error.code, error.read(2**20)
         except Exception:
             self.reply(502, b"{}")
