@@ -24,10 +24,10 @@ SOURCE = "hanko.sh/adoption-source"
 APPROVAL = "hanko.sh/adoption-contract"
 CANDIDATE = "hanko.sh/adoption-candidate"
 LEGACY = {"hanko.sh/migrate-keycloak-client-uuid", "hanko.sh/migrate-keycloak-observation"}
-KINDS = {kind: plural for kind, plural in (
+KINDS = dict((
     ("HankoApplication", "hankoapplications"), ("HankoServiceAccount", "hankoserviceaccounts"),
     ("HankoRole", "hankoroles"), ("HankoOrganization", "hankoorganizations"),
-    ("HankoResourceServer", "hankoresourceservers"))}
+    ("HankoResourceServer", "hankoresourceservers")))
 MAX_TARGETS = 1024
 MANAGED_FINALIZERS = {
     "HankoApplication": "hanko.sh/client-cleanup",

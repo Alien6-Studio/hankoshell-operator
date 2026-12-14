@@ -9,7 +9,7 @@ COUNTERS = {"rest_client_requests_total": "api_requests", "hanko_operator_provid
             "process_cpu_seconds_total": "cpu_seconds"}
 GAUGES = {"process_resident_memory_bytes": "rss_bytes", "go_memstats_heap_alloc_bytes": "heap_bytes",
           "go_goroutines": "goroutines", "process_start_time_seconds": "process_started", "hanko_operator_leader": "leader"}
-LINE = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^\n]*)\})?\s+([^\s]+)(?:\s+[0-9]+)?")
+LINE = re.compile(r"(?a)([a-zA-Z_:][\w:]*)(?:\{([^\n]*)\})?\s+([^\s]+)(?:\s+\d+)?")
 
 
 def sampling_gap(previous, current):
@@ -93,7 +93,7 @@ class Ledger:
     """Track process epochs; never treat disappeared counters as a zero sample."""
     def __init__(self):
         self.last = {}
-        self.counters = {name: 0 for name in COUNTERS.values()}
+        self.counters = dict.fromkeys(COUNTERS.values(), 0)
         self.reconciles, self.latency, self.peak_workers = {}, {}, {}
         self.rss_peak, self.frames = 0, 0
         self.current_processes = set()

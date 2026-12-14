@@ -122,7 +122,7 @@ def validate_policy(policy):
             raise ValueError("Invalid coverage package identity")
     for name in policy["functions"]:
         parts = name.rsplit(":", 1)
-        if len(parts) != 2 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parts[1]):
+        if len(parts) != 2 or not re.fullmatch(r"(?a)[A-Za-z_]\w*", parts[1]):
             raise ValueError("Invalid security function identity")
         path = source_path(MODULE + parts[0])
         if str(Path(path).parent) not in policy["packages"]:

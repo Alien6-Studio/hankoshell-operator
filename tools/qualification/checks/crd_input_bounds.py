@@ -25,13 +25,17 @@ def member(node, key):
     raise ValueError("Missing reviewed schema member: " + key)
 
 
+COLLECTION_MEMBERS = {"[]": "items", "{}": "additionalProperties"}
+LIMIT_TYPES = {"maxItems": "array", "maxProperties": "object"}
+
+
 def resolve(schema, path):
     if not re.fullmatch(r"(?:spec|status)(?:\.[A-Za-z][A-Za-z0-9]*|\[\]|\{\})+", path):
         raise ValueError("Invalid input-bound path")
     group, suffix = path.split(".", 1)
     node = member(member(schema, "properties"), group)
     for part in re.findall(r"\.[A-Za-z][A-Za-z0-9]*|\[\]|\{\}", "." + suffix):
-        node = member(node, "items" if part == "[]" else "additionalProperties") if part in ("[]", "{}") else member(member(node, "properties"), part[1:])
+        node = member(node, COLLECTION_MEMBERS[part]) if part in COLLECTION_MEMBERS else member(member(node, "properties"), part[1:])
     return node
 
 
@@ -43,7 +47,7 @@ def constrain(node, limits):
         raise ValueError("Unreviewed validation keyword")
     added = {}
     for key, value in limits.items():
-        expected = "array" if key == "maxItems" else "object" if key == "maxProperties" else "string"
+        expected = LIMIT_TYPES.get(key, "string")
         if kind != expected and not (expected == "string" and integer_or_string):
             raise ValueError("Input-bound schema type changed")
         if key == "pattern":

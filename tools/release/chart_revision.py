@@ -232,7 +232,7 @@ def verify_payloads(root, config, revision):
         raise ValueError("Unexpected chart delivery files")
     checksums = {}
     for line in (dist / "checksums.txt").read_text().splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
+        match = re.fullmatch(r"([0-9a-f]{64}) {2}([A-Za-z0-9_.-]+)", line)
         if not match or match[2] in checksums:
             raise ValueError("Ambiguous chart checksums")
         checksums[match[2]] = match[1]

@@ -187,8 +187,9 @@ class Fixture(system.System):
              "-keyout", key, "-out", cert, "-days", str(getattr(self, "certificate_days", 1)), "-subj", "/CN=keycloak.auth.svc",
              "-addext", "subjectAltName=DNS:keycloak.auth.svc,DNS:localhost" + getattr(self, "extra_certificate_names", ""),
              "-addext", "basicConstraints=critical,CA:true"])
-        self.http = ssl.create_default_context(cafile=str(cert))
-        self.http.minimum_version = ssl.TLSVersion.TLSv1_3
+        http = ssl.create_default_context(cafile=str(cert))
+        http.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.http = http
         self.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "auth", "labels": {
             "pod-security.kubernetes.io/enforce": "restricted",
             "pod-security.kubernetes.io/enforce-version": "v" + self.args.kubernetes_version.rsplit(".", 1)[0]}}},
@@ -659,7 +660,7 @@ except urllib.error.HTTPError as e:
             "--https-protocols=TLSv1.3", "--https-certificate-file=/fixture/tls.crt", "--https-certificate-key-file=/fixture/tls.key",
             "--truststore-paths=/fixture/external-kube-ca.crt"])
         address = run(["docker", "port", self.external_name, "8443/tcp"]).strip()
-        if not re.fullmatch(r"127\.0\.0\.1:[0-9]+", address):
+        if not re.fullmatch(r"(?a)127\.0\.0\.1:\d+", address):
             raise ValueError("External fixture must bind only loopback")
         saved = self.endpoint, self.token, self.token_at
         self.endpoint, self.token = "https://localhost:" + address.rsplit(":", 1)[1], ""
@@ -667,7 +668,7 @@ except urllib.error.HTTPError as e:
             try:
                 with urlopen(self.endpoint + "/realms/master/.well-known/openid-configuration", context=self.http, timeout=2) as response:
                     return response.status == 200
-            except (OSError, HTTPError):
+            except OSError:
                 return False
         try:
             system.wait("External HTTPS Keycloak", started, 120)

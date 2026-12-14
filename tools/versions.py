@@ -97,7 +97,7 @@ def generated(root=ROOT, data=None):
                 "keycloak": data["keycloak"]["versions"],
                 "workload-keycloak": sorted(data["keycloak"]["versions"])}
     for name, values in matrices.items():
-        count = 7 if name == "workload-keycloak" else (8 if name == "kubernetes" else 3)
+        count = {"workload-keycloak": 7, "kubernetes": 8}.get(name, 3)
         replace(ci, rf"^(        (?:version|keycloak|kubernetes): ).+(?= # versions:{name}$)",
                 json.dumps(values), count)
     for family in ("kubernetes",):
@@ -128,13 +128,13 @@ def generated(root=ROOT, data=None):
     cosign = data["tools"]["cosign"]
     # One generated shell fragment is sourced by both native and image builds.
     dependencies = " ".join(module + "@" + version for module, version in cosign["dependencies"].items())
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", cosign["version"]):
+    if not re.fullmatch(r"(?a)v\d+\.\d+\.\d+", cosign["version"]):
         raise ValueError("Expected a pinned cosign release version")
     for pin in cosign["dependencies"].values():
         # Go publishes security fixes as checksum-verified pseudo-versions
         # before the next stable module release. Keep the timestamp and commit
         # exact; branches, ranges and arbitrary shell fragments remain invalid.
-        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-0\.[0-9]{14}-[0-9a-f]{12})?", pin):
+        if not re.fullmatch(r"(?a)v\d+\.\d+\.\d+(?:-0\.\d{14}-[0-9a-f]{12})?", pin):
             raise ValueError("Expected a pinned cosign dependency version")
     for module in cosign["dependencies"]:
         if not re.fullmatch(r"[a-zA-Z0-9./_-]+", module):
@@ -162,12 +162,12 @@ def check(root=ROOT, data=None):
 
 
 def validate(data):
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", chart_version(data)):
+    if not re.fullmatch(r"(?a)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", chart_version(data)):
         raise ValueError("Expected a pinned chart version")
     for family, count in (("kubernetes", 3), ("keycloak", 2)):
         values = data[family]["versions"]
         if (len(values) != count or len(values) != len(set(values)) or data[family]["default"] not in values
-                or any(not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) for value in values)):
+                or any(not re.fullmatch(r"(?a)\d+\.\d+\.\d+", value) for value in values)):
             raise ValueError("Invalid qualification versions for " + family)
         ordered = sorted(tuple(map(int, value.split("."))) for value in values)
         if (data[family]["default"] != ".".join(map(str, ordered[-1]))

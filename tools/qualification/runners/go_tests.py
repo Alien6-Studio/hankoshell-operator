@@ -22,7 +22,7 @@ from tools.qualification.lib import keycloak_extension_source as extension
 
 ROOT = Path(__file__).resolve().parents[3]
 
-ROOT_NAME = re.compile(r"(?:Test|Example|Fuzz)[A-Za-z0-9_]+")
+ROOT_NAME = re.compile(r"(?a)(?:Test|Example|Fuzz)\w+")
 SHARDS = ("core", "adoption", "protocols")
 EXTENSION_ROOTS = ("TestRealKeycloakBoundedDelegationExtension",)
 
@@ -39,7 +39,7 @@ def test_inventory(tagged, extension=False):
 
 
 def partition(tagged, ordinary, manifest):
-    if set(manifest) != set(SHARDS) or not ordinary or not ordinary <= tagged:
+    if set(manifest) != set(SHARDS) or not ordinary or not tagged >= ordinary:
         raise ValueError("Invalid shard groups or compiled test inventories")
     assigned = []
     for names in manifest.values():
@@ -196,7 +196,10 @@ def run(suite, gotestsum, output, shard="all"):
             label += "/" + version + "/" + shard
             selected = keycloak_selection(shard)
         expression = "^(" + "|".join(selected) + ")$"
-        deadline = "8m" if suite == "keycloak-extension" else "25m" if shard == "all" else "10m"
+        if suite == "keycloak-extension":
+            deadline = "8m"
+        else:
+            deadline = "25m" if shard == "all" else "10m"
         tags = "keycloak_integration,keycloak_extension_integration" if suite == "keycloak-extension" else "keycloak_integration"
         args += ["-tags=" + tags, "-timeout=" + deadline, "-run", expression, "./internal/controller"]
     result = subprocess.run([gotestsum, "--format=standard-verbose", "--junitfile", str(output / "junit.xml"), "--", *args], cwd=ROOT, check=False)

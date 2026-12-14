@@ -13,7 +13,6 @@ import secrets
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.request
 import uuid
 
@@ -90,7 +89,7 @@ def qualify(output, gotestsum):
                     with urllib.request.urlopen(upstream + "/-/health/ready/", timeout=3) as response:
                         if response.status == 200:
                             break
-                except (OSError, urllib.error.URLError):
+                except OSError:
                     pass
                 if time.monotonic() >= deadline:
                     raise TimeoutError("provider fixture readiness timed out")

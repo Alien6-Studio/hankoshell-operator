@@ -45,7 +45,7 @@ def read_policy(path=POLICY, today=None):
         fields = {"cve", "package", "target", "installed_version", "justification", "expires"}
         if not isinstance(exception, dict) or set(exception) != fields or any(not isinstance(v, str) or not v.strip() for v in exception.values()):
             raise ValueError("Invalid vulnerability exception fields")
-        if not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", exception["cve"]) or len(exception["justification"].strip()) < 20:
+        if not re.fullmatch(r"(?a)CVE-\d{4}-\d{4,}", exception["cve"]) or len(exception["justification"].strip()) < 20:
             raise ValueError("Exception needs an exact CVE and justification")
         if any(c in exception[field] for field in ("package", "target", "installed_version") for c in "*?[]"):
             raise ValueError("Broad vulnerability exceptions are forbidden")
@@ -171,7 +171,7 @@ def evaluate(report, config_digest, policy):
             raise ValueError("Scanner omitted a shipped Go binary: " + target)
         if not any(p.get("Name") == "stdlib" for p in binaries[target]["Packages"]):
             raise ValueError("Scanner omitted Go runtime metadata: " + target)
-    if not any(p.get("Name") == "github.com/sigstore/cosign/v3" and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", p.get("Version") or "")
+    if not any(p.get("Name") == "github.com/sigstore/cosign/v3" and re.fullmatch(r"(?a)v\d+\.\d+\.\d+", p.get("Version") or "")
                for p in binaries["usr/local/bin/cosign"]["Packages"]):
         raise ValueError("Scanner omitted the embedded cosign main module version")
     if not any(result.get("Class") == "os-pkgs" and result.get("Packages") for result in results):

@@ -28,6 +28,7 @@ class TokenAPI:
         self.server = cluster["server"].rstrip("/")
         self.token = token
         tls = ssl.create_default_context(cadata=base64.b64decode(cluster["certificate-authority-data"]).decode())
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
         self.opener = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), NoRedirect())
 
     def __call__(self, method, path, body=None, dry=False):

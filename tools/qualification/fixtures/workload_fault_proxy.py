@@ -79,7 +79,7 @@ def matches(rule, method, path, body):
         try:
             if parse_qs(body.decode("utf-8"), max_num_fields=24).get("grant_type") != [grant]:
                 return False
-        except (UnicodeError, ValueError):
+        except ValueError:
             return False
     if "step" in rule:
         try:
@@ -110,7 +110,7 @@ def matches(rule, method, path, body):
 
 class Proxy(BaseHTTPRequestHandler):
     def log_message(self, *args):
-        pass
+        pass  # Keep request logs out of the qualification output.
 
     def reply(self, status, body, content_type="application/json", retry_after=None):
         self.send_response(status)
@@ -281,7 +281,9 @@ class FixtureServer(ThreadingHTTPServer):
 def serve(port, upstream, ca):
     server = FixtureServer(("0.0.0.0", port), Proxy)
     server.upstream = upstream
-    server.context = ssl.create_default_context(cafile=ca)
+    upstream_tls = ssl.create_default_context(cafile=ca)
+    upstream_tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    server.context = upstream_tls
     front = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     front.minimum_version = ssl.TLSVersion.TLSv1_3
     front.load_cert_chain("/tls/tls.crt", "/tls/tls.key")

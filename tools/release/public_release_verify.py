@@ -90,7 +90,7 @@ def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=git
          "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", image])
     hashes = {}
     for line in files["checksums.txt"].read_text().splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
+        match = re.fullmatch(r"([0-9a-f]{64}) {2}([A-Za-z0-9_.-]+)", line)
         if not match or match[2] in hashes or match[2] not in files:
             raise ValueError("Historical checksum manifest is ambiguous")
         hashes[match[2]] = match[1]

@@ -25,7 +25,7 @@ def digest(value):
 def capture(objects, schemas, version, revision, image, sensitive=()):
     if not IDENTITY.fullmatch(revision) or not IMAGE.fullmatch(image):
         raise ValueError("Capture needs exact installed source and image identities")
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?", version):
+    if not re.fullmatch(r"(?a)(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc\.[1-9]\d*)?", version):
         raise ValueError("Invalid capture version")
     if not 1 <= len(objects) <= 64:
         raise ValueError("Synthetic capture object budget exceeded")
@@ -87,8 +87,8 @@ def approve(capture_path, verification_path, reports, review):
             or verified.get("published") is not True or verified.get("fixture_sha256") != hashlib.sha256(raw).hexdigest()):
         raise ValueError("Public delivery verification does not bind this captured corpus")
     if (not isinstance(reports, list) or not reports or len(set(reports)) != len(reports)
-            or any(not re.fullmatch(r"EVID-[0-9]{4,8}", report) for report in reports)
-            or not re.fullmatch(r"https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9][0-9]*", review)):
+            or any(not re.fullmatch(r"(?a)EVID-\d{4,8}", report) for report in reports)
+            or not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9]\d*", review)):
         raise ValueError("Import requires real report references and a human privacy review PR")
     captured.update(published=True, state="reviewed-public-predecessor", compatibility_reports=reports,
                     review=review, captured_sha256=hashlib.sha256(raw).hexdigest(), verification=verified)

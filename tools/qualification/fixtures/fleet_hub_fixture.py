@@ -14,7 +14,7 @@ LOCK = threading.Lock()
 
 class Hub(BaseHTTPRequestHandler):
     def log_message(self, *_):
-        pass
+        pass  # Keep request logs out of the qualification output.
 
     def reply(self, status, value):
         body = value.encode() if isinstance(value, str) else json.dumps(value).encode()

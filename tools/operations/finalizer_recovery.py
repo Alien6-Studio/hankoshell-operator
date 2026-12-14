@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 import uuid
@@ -120,7 +120,7 @@ class Kubernetes:
             while time.monotonic() < deadline:
                 raw = path.read_bytes()
                 require(len(raw) < 65536 and self.process.poll() is None, "KubernetesProxyUnavailable")
-                match = re.search(rb"127\.0\.0\.1:([0-9]{1,5})", raw)
+                match = re.search(rb"127\.0\.0\.1:(\d{1,5})", raw)
                 if match:
                     self.origin = "http://127.0.0.1:" + match[1].decode()
                     return self
@@ -158,7 +158,7 @@ class Kubernetes:
         if method == "PATCH":
             require(isinstance(value, list) and len(value) == 5 and [p.get("op") for p in value] == ["test"] * 4 + ["remove"]
                     and [p.get("path") for p in value[:4]] == ["/metadata/uid", "/metadata/resourceVersion", "/metadata/deletionTimestamp", "/metadata/finalizers"]
-                    and re.fullmatch(r"/metadata/finalizers/[0-9]{1,3}", value[4].get("path", "")), "InvalidFinalizerPatch")
+                    and re.fullmatch(r"(?a)/metadata/finalizers/\d{1,3}", value[4].get("path", "")), "InvalidFinalizerPatch")
         data = None if value is None else canonical(value).encode()
         content_type = "application/json-patch+json" if method == "PATCH" else "application/json"
         try:
@@ -177,7 +177,7 @@ class Kubernetes:
             if error.code == 404 and optional:
                 return None
             raise Refused("ConcurrentModification" if error.code in (409, 422) else "KubernetesRequestRefused") from None
-        except (URLError, TimeoutError, OSError):
+        except OSError:
             raise Refused("KubernetesReadUnavailable" if method == "GET" else "KubernetesWriteOutcomeUnknown") from None
 
 
@@ -342,15 +342,24 @@ def approved(kube, value):
     return {"requestUID": request_uid, "approvalUID": approval_uid, "decision": CONSENT}
 
 
+def target_observation(obj, target):
+    if obj is None:
+        return "TargetAbsent"
+    metadata = obj.get("metadata", {})
+    if metadata.get("uid") != target["uid"]:
+        return "TargetReplaced"
+    if target["finalizer"] in metadata.get("finalizers", []):
+        return "SelectedFinalizerPresent"
+    return "SelectedFinalizerAbsent"
+
+
 def observe(kube, value, *, now=None):
     current(kube, value, expired=True, now=now)
     actor = identity(kube, EXECUTORS)
     require(actor == value["requestor"], "RequestorChanged")
     intent_uid = record(kube, value, "intent", actor, approved(kube, value))
     obj = kube.request("GET", target_path(value), optional=True)
-    outcome = ("TargetAbsent" if obj is None else "TargetReplaced" if obj.get("metadata", {}).get("uid") != value["target"]["uid"]
-               else "SelectedFinalizerPresent" if value["target"]["finalizer"] in obj.get("metadata", {}).get("finalizers", [])
-               else "SelectedFinalizerAbsent")
+    outcome = target_observation(obj, value["target"])
     # This is an observation, never proof of cleanup or proof of who changed it.
     payload = {"intentUID": intent_uid, "observation": outcome}
     existing = kube.request("GET", RECORDS + "/" + record_name(value, "receipt"), optional=True)
@@ -369,7 +378,7 @@ def execute(kube, value, *, now=None):
     authorization = approved(kube, value)
     require(kube.request("GET", RECORDS + "/" + record_name(value, "intent"), optional=True) is None, "IntentAlreadyRecordedUseObserve")
     quiescent(kube)
-    obj = unchanged(kube, value)
+    unchanged(kube, value)
     record(kube, value, "intent", actor, authorization, create=True)
     # Recheck after the durable intent acknowledgement. No target write is made
     # if the recorder, approval, policy, namespace or maintenance checks fail.

@@ -105,7 +105,7 @@ def approved(change, key, policy, root, today):
                       and tuple(map(int, r["version"].split(".")[:2])) > tuple(map(int, entry["announced_in"].split(".")[:2]))}
         if len(subsequent) < policy["notice_rules"]["minimum_minor_releases"] or (today - announced).days < policy["notice_rules"]["minimum_days"]:
             continue
-        if not re.fullmatch(r"https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9][0-9]*", entry.get("review", "")):
+        if not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9]\d*", entry.get("review", "")):
             continue
         if not re.fullmatch(r"[A-Z][A-Z0-9_-]{2,63}", entry.get("notice_id", "")):
             continue
@@ -145,7 +145,7 @@ def check(root=ROOT):
     if not policy["baseline"]:
         if policy["public_releases"] or policy["notices"] or policy["exceptions"]:
             raise ValueError("Public compatibility claims require authentic retained release baselines")
-        if any(re.fullmatch(r"v[1-9][0-9]*(?:beta[1-9][0-9]*)?", key.split("/")[1]) for key in current):
+        if any(re.fullmatch(r"(?a)v[1-9]\d*(?:beta[1-9]\d*)?", key.split("/")[1]) for key in current):
             raise ValueError("New stable API requires a reviewed conversion/baseline decision")
         return {"state": "NoPublishedPredecessor", "experimental_schemas": len(current), "stable_comparisons": 0}
     baseline_file = local_file(root, policy["baseline"]["path"])
@@ -192,7 +192,7 @@ def check_versions(root, policy):
                     identifier = notice.get("id", "")
                     if (not re.fullmatch(r"[A-Z][A-Z0-9_-]{2,63}", identifier) or not warning or identifier not in warning
                             or identifier not in (root / "CHANGELOG.md").read_text()
-                            or not re.fullmatch(r"https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9][0-9]*", notice.get("review", ""))
+                            or not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9]\d*", notice.get("review", ""))
                             or not any(r["version"] == notice.get("announced_in") and date.fromisoformat(r["published_on"]) <= date.today() for r in policy["public_releases"])):
                         continue
                     try:

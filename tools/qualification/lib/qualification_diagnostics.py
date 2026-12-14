@@ -25,7 +25,33 @@ READ_LIMIT = 256 * 1024
 FILE_LIMIT = 64 * 1024
 TOTAL_LIMIT = 2 * 1024 * 1024
 COLLECTION_SECONDS = 30
-SECRET_KEY = re.compile(r"(?i)(?:password|passwd|secret|credential|private.?key|(?:access|refresh|id|hub|actor)?[_-]?token|client.?assertion|kubeconfig)")
+SECRET_KEY = re.compile(r"(?i)password|passwd|secret|credential|private.?key|token|client.?assertion|kubeconfig")
+PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+ASSIGNED_SECRET = re.compile(
+    r"""(?i)["']?(?:password|passwd|secret|private[_-]?key|token|credential|client[_-]?assertion)["']?\s*[:=]\s*""")
+ASSIGNED_VALUE = re.compile(r""""(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+""")
+
+
+def redact_private_keys(text):
+    parts, position = [], 0
+    while begin := PRIVATE_KEY_BEGIN.search(text, position):
+        end = PRIVATE_KEY_END.search(text, begin.end())
+        parts += [text[position:begin.start()], "[REDACTED PRIVATE KEY]"]
+        position = end.end() if end else len(text)
+    return "".join(parts) + text[position:]
+
+
+def redact_assignments(text):
+    parts, position, start = [], 0, 0
+    while key := ASSIGNED_SECRET.search(text, start):
+        value = ASSIGNED_VALUE.match(text, key.end())
+        if value is None:
+            start = key.start() + 1
+            continue
+        parts += [text[position:key.end()], '"[REDACTED]"']
+        position = start = value.end()
+    return "".join(parts) + text[position:]
 
 
 class DeadlineExceeded(RuntimeError):
@@ -83,13 +109,11 @@ class Collector:
     def redact(self, text):
         for value in sorted(self.secrets, key=len, reverse=True):
             text = text.replace(value, "[REDACTED]")
-        text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
-                      "[REDACTED PRIVATE KEY]", text, flags=re.S)
+        text = redact_private_keys(text)
         # Consume complete components once, including hostile dot-free runs.
         text = redact_jwts(text, json_header=False)
         text = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[^\s\"',}]+", "[REDACTED AUTHORIZATION]", text)
-        text = re.sub(r'''(?ix)(["']?(?:password|passwd|secret|client[_-]?secret|private[_-]?key|(?:access|refresh|id|hub|actor)[_-]?token|token|credential|client[_-]?assertion)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+)''',
-                      r'\1"[REDACTED]"', text)
+        text = redact_assignments(text)
         return text
 
     def public_object(self, value):

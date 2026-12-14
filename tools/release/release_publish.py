@@ -207,7 +207,7 @@ def verify_attest(root, tool, config):
         if (workspace / "attest.yaml").read_bytes() != (ROOT / "attest.yaml").read_bytes():
             raise ValueError("Checkpoint uses a different Attest verification pipeline")
         delivery = workspace / "delivery"
-        if set(path.name for path in delivery.iterdir()) != set(path.name for path in (root / "dist").iterdir()) | {"manifest.json"}:
+        if {path.name for path in delivery.iterdir()} != {path.name for path in (root / "dist").iterdir()} | {"manifest.json"}:
             raise ValueError("Unexpected Attest delivery artifacts")
         for path in (root / "dist").iterdir():
             if (delivery / path.name).read_bytes() != path.read_bytes():
@@ -271,7 +271,9 @@ class GitHub:
             body = response.read(budget + 1)
         if len(body) > budget:
             raise ValueError("GitHub API response exceeds the size budget")
-        return body if headers["Accept"] == "application/octet-stream" else json.loads(body) if body else None
+        if headers["Accept"] == "application/octet-stream":
+            return body
+        return json.loads(body) if body else None
 
     def release(self, tag):
         contract.versioning.from_tag(tag)
@@ -327,7 +329,7 @@ def rehearse_promotion(registry, github, root, *, image_repository, chart_reposi
     # Rehearsals share retry logic, but cannot target GHCR or a real GitHub API.
     if (not isinstance(github, NonpublishableGitHubFixture) or isinstance(github, GitHub)
             or registry.flags != ["--plain-http"]
-            or not all(re.fullmatch(r"127\.0\.0\.1:[0-9]+/[a-z0-9/-]+", value)
+            or not all(re.fullmatch(r"(?a)127\.0\.0\.1:\d+/[a-z0-9/-]+", value)
                        for value in (image_repository, chart_repository))
             or image_repository.split("/")[0] != chart_repository.split("/")[0]):
         raise ValueError("Nonpublishable rehearsal requires loopback registry and in-memory GitHub storage")
