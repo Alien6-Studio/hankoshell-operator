@@ -301,7 +301,7 @@ func (r *HankoApplicationReconciler) reconcileApplicationContract(ctx context.Co
 		return r.applicationContractError(ctx, app, patch, &plan, &state, applications.ErrProtocolMismatch)
 	}
 	if !observe {
-		errState, result, handled, err := r.applyManagedApplication(ctx, app, kc, driver, patch, plan, e, state)
+		errState, result, handled, err := r.applyManagedApplication(ctx, app, kc, applicationReadBack{driver: driver, evidence: e}, patch, plan, state)
 		if handled {
 			return result, err
 		}
@@ -356,12 +356,20 @@ func (r *HankoApplicationReconciler) observeApplicationClient(ctx context.Contex
 	return state, err
 }
 
+// applicationReadBack carries the driver and evidence used to prove an applied
+// managed application by provider read-back.
+type applicationReadBack struct {
+	driver   applications.Driver
+	evidence iamEvidence
+}
+
 // applyManagedApplication reconciles the children and secrets of a managed
 // application and proves the result by provider read-back. On failure it
 // returns the state to report with the error, or nil when none is trustworthy.
 // When handled is true the returned result and error are final and not an
 // application contract error.
-func (r *HankoApplicationReconciler) applyManagedApplication(ctx context.Context, app *api.HankoApplication, kc *keycloak.Client, driver applications.Driver, patch client.Patch, plan applications.Plan, e iamEvidence, state applications.State) (*applications.State, ctrl.Result, bool, error) {
+func (r *HankoApplicationReconciler) applyManagedApplication(ctx context.Context, app *api.HankoApplication, kc *keycloak.Client, readBack applicationReadBack, patch client.Patch, plan applications.Plan, state applications.State) (*applications.State, ctrl.Result, bool, error) {
+	driver, e := readBack.driver, readBack.evidence
 	// Each existing child reconciler retains its local authorization/journal
 	// behavior. The adapter independently reads their semantic results back.
 	if err := r.syncApplicationChildren(ctx, app, kc, plan, state); err != nil {

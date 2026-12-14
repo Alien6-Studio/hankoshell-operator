@@ -426,17 +426,7 @@ func (r *HankoImportReconciler) observeInventoryClientProvider(ctx context.Conte
 	} else {
 		observeInventoryMappers(item, mappers)
 	}
-	scopes, err := kc.GetClientRealmRoleScopes(ctx, realm, c.ClientID)
-	if err != nil {
-		item.failedRead("client_scopes_unreadable", err)
-	} else {
-		ids := []string{}
-		for _, role := range scopes {
-			ids = append(ids, role.Name)
-			item.ids = append(item.ids, role.ID)
-		}
-		item.fact("realmRoles", setValue(ids))
-	}
+	observeInventoryClientScopes(ctx, kc, item, realm, c.ClientID)
 	spec, qualified := importedApplicationSpec(realm, c, rs, mappers)
 	if qualified {
 		if kind == adoptionKindServiceAccount {
@@ -452,6 +442,21 @@ func (r *HankoImportReconciler) observeInventoryClientProvider(ctx context.Conte
 	if err != nil || current == nil || current.ID != c.ID {
 		item.failed("provider_identity_changed")
 	}
+}
+
+// observeInventoryClientScopes records the realm roles in a client's scope.
+func observeInventoryClientScopes(ctx context.Context, kc *keycloak.Client, item *adoptionInventoryItem, realm, clientID string) {
+	scopes, err := kc.GetClientRealmRoleScopes(ctx, realm, clientID)
+	if err != nil {
+		item.failedRead("client_scopes_unreadable", err)
+		return
+	}
+	ids := []string{}
+	for _, role := range scopes {
+		ids = append(ids, role.Name)
+		item.ids = append(item.ids, role.ID)
+	}
+	item.fact("realmRoles", setValue(ids))
 }
 func sortedRoles(values []keycloak.RealmRole) []keycloak.RealmRole {
 	slices.SortFunc(values, func(a, b keycloak.RealmRole) int { return strings.Compare(a.ID, b.ID) })
