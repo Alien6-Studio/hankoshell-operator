@@ -130,6 +130,21 @@ def load(root=ROOT, today=None):
     return releases, reports
 
 
+def report_lines(report):
+    lines = [f"## {report['id']}", "", f"[Source report]({report['source_issue']}); [privacy and evidence review]({report['review']}).", "",
+             f"- Installation: `{report['installation']}`; mode: {report['mode']}; observed: {report['reported_on']}.",
+             f"- Path: {report['from_version']} → {report['to_version']}; Kubernetes {report['kubernetes']}; Keycloak {report['keycloak']}.",
+             f"- Resources: {', '.join(sorted(report['resources']))}.",
+             f"- Scenarios: {', '.join(sorted(report['scenarios']))}; outcome: **{report['outcome']}**; migration: {report['migration']}."]
+    for incident in report["incidents"]:
+        resolution = f"; [resolution]({incident['resolution']})" if incident["resolution"] else ""
+        lines.append(f"- [{incident['id']}]({incident['issue']}): {incident['status']}{resolution}.")
+    for fixture in report["fixtures"]:
+        lines.append(f"- [Retained fixture](../../{fixture['path']}); SHA-256 `{fixture['sha256']}`.")
+    lines.append("")
+    return lines
+
+
 def render(releases, reports):
     pages = {}
     lines = ["# Public compatibility evidence", "", "Generated from the reviewed [registry](../compatibility-evidence.json).",
@@ -147,17 +162,7 @@ def render(releases, reports):
         if not selected:
             page += ["No reviewed production report received for this release.", ""]
         for report in selected:
-            page += [f"## {report['id']}", "", f"[Source report]({report['source_issue']}); [privacy and evidence review]({report['review']}).", "",
-                     f"- Installation: `{report['installation']}`; mode: {report['mode']}; observed: {report['reported_on']}.",
-                     f"- Path: {report['from_version']} → {report['to_version']}; Kubernetes {report['kubernetes']}; Keycloak {report['keycloak']}.",
-                     f"- Resources: {', '.join(sorted(report['resources']))}.",
-                     f"- Scenarios: {', '.join(sorted(report['scenarios']))}; outcome: **{report['outcome']}**; migration: {report['migration']}."]
-            for incident in report["incidents"]:
-                resolution = f"; [resolution]({incident['resolution']})" if incident["resolution"] else ""
-                page.append(f"- [{incident['id']}]({incident['issue']}): {incident['status']}{resolution}.")
-            for fixture in report["fixtures"]:
-                page.append(f"- [Retained fixture](../../{fixture['path']}); SHA-256 `{fixture['sha256']}`.")
-            page.append("")
+            page += report_lines(report)
         pages[f"v{version}.md"] = "\n".join(page).rstrip() + "\n"
     pages["README.md"] = "\n".join(lines).rstrip() + "\n"
     return pages

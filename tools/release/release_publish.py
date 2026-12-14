@@ -425,6 +425,20 @@ def _promote(registry, github, root, *, image_repository, chart_repository, fres
         raise ValueError("Release asset upload changed content")
 
 
+def restore_checkpoint(registry, reference, args):
+    candidate = args.candidate_digest or registry.resolve(reference)
+    if candidate and not re.fullmatch(r"sha256:[0-9a-f]{64}", candidate):
+        raise ValueError("Invalid checkpoint manifest digest")
+    record = restore(registry, IMAGE + "@" + candidate, args.root, args.version, args.revision) if candidate else None
+    if args.candidate_digest and record is None:
+        raise ValueError("The selected immutable release checkpoint is missing")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("restored=" + str(record is not None).lower() + "\n")
+        if record:
+            output.write("digest=" + record["image"].split("@")[1] + "\n")
+            output.write("candidate_digest=" + candidate + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("restore", "manifest", "save", "verify-attest", "promote"))
@@ -442,17 +456,7 @@ def main():
     registry = Registry(args.oras, args.helm)
     reference = IMAGE + ":delivery-candidate-" + args.version
     if args.mode == "restore":
-        candidate = args.candidate_digest or registry.resolve(reference)
-        if candidate and not re.fullmatch(r"sha256:[0-9a-f]{64}", candidate):
-            raise ValueError("Invalid checkpoint manifest digest")
-        record = restore(registry, IMAGE + "@" + candidate, args.root, args.version, args.revision) if candidate else None
-        if args.candidate_digest and record is None:
-            raise ValueError("The selected immutable release checkpoint is missing")
-        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write("restored=" + str(record is not None).lower() + "\n")
-            if record:
-                output.write("digest=" + record["image"].split("@")[1] + "\n")
-                output.write("candidate_digest=" + candidate + "\n")
+        restore_checkpoint(registry, reference, args)
     elif args.mode == "manifest":
         record = checkpoint(args.root, args.version, args.revision, args.image)
         (args.root / CHECKPOINT_JSON).write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")

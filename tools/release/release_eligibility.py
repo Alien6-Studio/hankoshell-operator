@@ -61,7 +61,8 @@ def record_source(environment, event, git):
             "run_id": int(environment["GITHUB_RUN_ID"]), "run_attempt": int(environment["GITHUB_RUN_ATTEMPT"])}
 
 
-def source_proof(repository, run, expected, api, download):
+def latest_proof_artifact(repository, run, api):
+    """Return the newest attempt's single qualification artifact, or (None, None)."""
     base = f"repos/{repository}/actions/runs/{run['id']}"
     require(type(run["run_attempt"]) is int and 1 <= run["run_attempt"] <= 100, "Invalid CI attempt")
     for attempt in range(run["run_attempt"], 0, -1):
@@ -73,10 +74,26 @@ def source_proof(repository, run, expected, api, download):
                 "Ambiguous qualification proof")
         artifact = artifacts["artifacts"][0]
         require(artifact.get("name") == name, "Unexpected qualification artifact")
-        break
+        return artifact, attempt
+    return None, None
+
+
+def require_tested_scope(run, expected, proof, tested):
+    if run["event"] == "pull_request":
+        number = expected["pull_request"]
+        require(proof.get("pull_request") == number and proof.get("ref") == f"refs/pull/{number}/merge",
+                "Qualification belongs to another pull request")
+        require(proof["revision"] == run["head_sha"] or
+                run["head_sha"] in {p["sha"] for p in tested.get("parents", [])},
+                "Tested merge does not contain the reviewed PR head")
     else:
-        return None
-    if artifact.get("expired") is True:
+        require(proof["revision"] == expected["revision"] and proof.get("pull_request") is None,
+                "Manual or scheduled qualification must test the exact integrated commit")
+
+
+def source_proof(repository, run, expected, api, download):
+    artifact, attempt = latest_proof_artifact(repository, run, api)
+    if artifact is None or artifact.get("expired") is True:
         return None
     require(artifact.get("expired") is False and 0 < artifact.get("size_in_bytes", 0) <= 16384,
             "Qualification proof exceeds its size budget")
@@ -99,16 +116,7 @@ def source_proof(repository, run, expected, api, download):
     tested = api(f"repos/{repository}/git/commits/{proof['revision']}")
     require(tested.get("sha") == proof["revision"] and tested.get("tree", {}).get("sha") == expected["tree"],
             "Actual tested Git tree differs from the integrated source")
-    if run["event"] == "pull_request":
-        number = expected["pull_request"]
-        require(proof.get("pull_request") == number and proof.get("ref") == f"refs/pull/{number}/merge",
-                "Qualification belongs to another pull request")
-        require(proof["revision"] == run["head_sha"] or
-                run["head_sha"] in {p["sha"] for p in tested.get("parents", [])},
-                "Tested merge does not contain the reviewed PR head")
-    else:
-        require(proof["revision"] == expected["revision"] and proof.get("pull_request") is None,
-                "Manual or scheduled qualification must test the exact integrated commit")
+    require_tested_scope(run, expected, proof, tested)
     return {"run_id": run["id"], "artifact_id": artifact["id"], "tree": expected["tree"],
             "qualified_revision": proof["revision"], "revision": expected["revision"]}
 

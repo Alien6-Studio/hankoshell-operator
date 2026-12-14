@@ -108,6 +108,15 @@ def unique_object(pairs):
     return result
 
 
+def validate_function_identity(name, packages):
+    parts = name.rsplit(":", 1)
+    if len(parts) != 2 or not re.fullmatch(r"(?a)[A-Za-z_]\w*", parts[1]):
+        raise ValueError("Invalid security function identity")
+    path = source_path(MODULE + parts[0])
+    if str(Path(path).parent) not in packages:
+        raise ValueError("Security function has no package floor: " + name)
+
+
 def validate_policy(policy):
     if (not isinstance(policy, dict) or set(policy) != {"schema", "global", "packages", "functions"}
             or type(policy["schema"]) is not int or policy["schema"] != 1):
@@ -121,12 +130,7 @@ def validate_policy(policy):
         if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", package):
             raise ValueError("Invalid coverage package identity")
     for name in policy["functions"]:
-        parts = name.rsplit(":", 1)
-        if len(parts) != 2 or not re.fullmatch(r"(?a)[A-Za-z_]\w*", parts[1]):
-            raise ValueError("Invalid security function identity")
-        path = source_path(MODULE + parts[0])
-        if str(Path(path).parent) not in policy["packages"]:
-            raise ValueError("Security function has no package floor: " + name)
+        validate_function_identity(name, policy["packages"])
     return policy
 
 

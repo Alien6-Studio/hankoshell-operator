@@ -37,6 +37,19 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def check_exception(exception, today):
+    fields = {"cve", "package", "target", "installed_version", "justification", "expires"}
+    if not isinstance(exception, dict) or set(exception) != fields or any(not isinstance(v, str) or not v.strip() for v in exception.values()):
+        raise ValueError("Invalid vulnerability exception fields")
+    if not re.fullmatch(r"(?a)CVE-\d{4}-\d{4,}", exception["cve"]) or len(exception["justification"].strip()) < 20:
+        raise ValueError("Exception needs an exact CVE and justification")
+    if any(c in exception[field] for field in ("package", "target", "installed_version") for c in "*?[]"):
+        raise ValueError("Broad vulnerability exceptions are forbidden")
+    expiry = date.fromisoformat(exception["expires"])
+    if expiry.isoformat() != exception["expires"] or not today < expiry <= today + timedelta(days=90):
+        raise ValueError("Exception must be unexpired and reviewed within 90 days")
+
+
 def read_policy(path=POLICY, today=None):
     policy = json.loads(path.read_text())
     if (set(policy) != {"schema_version", "fail_severities", "only_fixable", "exceptions"}
@@ -46,16 +59,7 @@ def read_policy(path=POLICY, today=None):
     today = today or datetime.now(timezone.utc).date()
     seen = set()
     for exception in policy["exceptions"]:
-        fields = {"cve", "package", "target", "installed_version", "justification", "expires"}
-        if not isinstance(exception, dict) or set(exception) != fields or any(not isinstance(v, str) or not v.strip() for v in exception.values()):
-            raise ValueError("Invalid vulnerability exception fields")
-        if not re.fullmatch(r"(?a)CVE-\d{4}-\d{4,}", exception["cve"]) or len(exception["justification"].strip()) < 20:
-            raise ValueError("Exception needs an exact CVE and justification")
-        if any(c in exception[field] for field in ("package", "target", "installed_version") for c in "*?[]"):
-            raise ValueError("Broad vulnerability exceptions are forbidden")
-        expiry = date.fromisoformat(exception["expires"])
-        if expiry.isoformat() != exception["expires"] or not today < expiry <= today + timedelta(days=90):
-            raise ValueError("Exception must be unexpired and reviewed within 90 days")
+        check_exception(exception, today)
         key = tuple(exception[field] for field in ("cve", "package", "target", "installed_version"))
         if key in seen:
             raise ValueError("Duplicate vulnerability exception")

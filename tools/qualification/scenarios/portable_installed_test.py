@@ -40,6 +40,15 @@ SELECTOR = "hanko.sh/provider-connection"
 CORPUS = ROOT / "internal/iamconformance/testdata/portable-v1/corpus.json"
 
 
+def check_expectation(expected):
+    supported = expected["classification"] == "lossless"
+    if (expected["classification"] not in ("lossless", "unsupported") or not expected["evidence"]
+            or expected["phase"] != ("Ready" if supported else "Error")
+            or bool(expected["reason"]) == supported or bool(expected["statusReason"]) == supported
+            or (not supported and expected["planEvidence"])):
+        raise ValueError("Unreviewed semantic loss or observation")
+
+
 def read_corpus():
     data = CORPUS.read_bytes()
     if len(data) > 262144:
@@ -53,12 +62,7 @@ def read_corpus():
             raise ValueError("Missing portable fixture classification")
         names.add(fixture["name"])
         for expected in fixture["expected"].values():
-            supported = expected["classification"] == "lossless"
-            if (expected["classification"] not in ("lossless", "unsupported") or not expected["evidence"]
-                    or expected["phase"] != ("Ready" if supported else "Error")
-                    or bool(expected["reason"]) == supported or bool(expected["statusReason"]) == supported
-                    or (not supported and expected["planEvidence"])):
-                raise ValueError("Unreviewed semantic loss or observation")
+            check_expectation(expected)
     return corpus
 
 

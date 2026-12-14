@@ -106,6 +106,15 @@ def resource(fixture, run, wait):
             run(["docker", "image", "rm", image])
 
 
+def ensure_shared_scope(fixture, name):
+    existing = [s for s in fixture.api("GET", ADMIN_REALMS_MANAGED_CLIENT_SCOPES) if s.get("name") == name]
+    if not existing:
+        fixture.api("POST", ADMIN_REALMS_MANAGED_CLIENT_SCOPES, {"name": name, "protocol": "openid-connect",
+                    "attributes": {"include.in.token.scope": "true"}})
+    elif len(existing) != 1 or existing[0].get("protocol") != "openid-connect" or existing[0].get("attributes", {}).get("include.in.token.scope") != "true":
+        raise ValueError("Unexpected disposable shared scope definition")
+
+
 def qualify(fixture, run, wait):
     checks = []
 
@@ -116,12 +125,7 @@ def qualify(fixture, run, wait):
         print("Installed OAuth scopes: " + name + " passed", flush=True)
 
     for name in (READ, WRITE):
-        existing = [s for s in fixture.api("GET", ADMIN_REALMS_MANAGED_CLIENT_SCOPES) if s.get("name") == name]
-        if not existing:
-            fixture.api("POST", ADMIN_REALMS_MANAGED_CLIENT_SCOPES, {"name": name, "protocol": "openid-connect",
-                        "attributes": {"include.in.token.scope": "true"}})
-        elif len(existing) != 1 or existing[0].get("protocol") != "openid-connect" or existing[0].get("attributes", {}).get("include.in.token.scope") != "true":
-            raise ValueError("Unexpected disposable shared scope definition")
+        ensure_shared_scope(fixture, name)
     wanted = ["basic", "service_account", READ]
     account = {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoServiceAccount", "metadata": {"name": "scope-unresolved", "namespace": "auth"},
                "spec": {"realmRef": "managed", "clientID": "scope-unresolved", "scopes": ["missing-fixture-scope"],

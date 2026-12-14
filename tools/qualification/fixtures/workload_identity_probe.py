@@ -502,6 +502,27 @@ except urllib.error.HTTPError as e:
             failure.chmod(0o600)
             raise RuntimeError("Native production controller action failed: " + action)
 
+    def controller_transition(self, request, legacy, credential, fields):
+        fallback = request == "prepare-fallback"
+        self.controller_action(request)
+        before_approval = self.client(CONTROLLER_REALM, "controller-secret")
+        if before_approval["clientAuthenticatorType"] != ("federated-jwt" if fallback else "client-secret"):
+            raise ValueError("Controller changed native authentication before exact approval")
+        self.controller_action("approve")
+        applied = self.client(CONTROLLER_REALM, "controller-secret")
+        if applied["clientAuthenticatorType"] != ("client-secret" if fallback else "federated-jwt"):
+            raise ValueError("Approved controller method was not applied")
+        self.controller_check("controller_" + request + "_assertion", self.assertion(self.projected("controller-legacy", path="controller-assertion"), "controller-secret", CONTROLLER_REALM), (400, 401) if fallback else 200)
+        self.controller_check("controller_" + request + "_secret", self.exchange(fields, CONTROLLER_REALM), 200 if fallback else (400, 401))
+        if not fallback:
+            # AuthReviewed is authored by this external workload fixture
+            # only after its actual projected assertion succeeded.
+            self.controller_action("review")
+        after = self.client(CONTROLLER_REALM, "controller-secret")
+        retained = self.api("GET", f'/admin/realms/{CONTROLLER_REALM}/clients/{after["id"]}/client-secret')["value"]
+        if after["id"] != legacy["id"] or retained != credential or after["defaultClientScopes"] != legacy["defaultClientScopes"] or after["optionalClientScopes"] != legacy["optionalClientScopes"] or after["attributes"].get("locale") != "fr":
+            raise ValueError("Controller transition changed native identity, recovery credential or independent configuration")
+
     def controller_authentication(self):
         self.api("POST", ADMIN_REALMS, {"realm": CONTROLLER_REALM, "enabled": True})
         profiles = {"controller-observer": ["view-identity-providers", "view-realm"],
@@ -531,26 +552,7 @@ except urllib.error.HTTPError as e:
         self.controller_check("controller_legacy_secret", self.exchange(fields, CONTROLLER_REALM), 200)
         self.controller_check("controller_legacy_rejects_assertion", self.assertion(self.projected("controller-legacy", path="controller-assertion"), "controller-secret", CONTROLLER_REALM), (400, 401))
         for request in ("prepare-federated", "prepare-fallback", "prepare-return"):
-            self.controller_action(request)
-            before_approval = self.client(CONTROLLER_REALM, "controller-secret")
-            expected_before = "federated-jwt" if request == "prepare-fallback" else "client-secret"
-            if before_approval["clientAuthenticatorType"] != expected_before:
-                raise ValueError("Controller changed native authentication before exact approval")
-            self.controller_action("approve")
-            applied = self.client(CONTROLLER_REALM, "controller-secret")
-            if applied["clientAuthenticatorType"] != ("client-secret" if request == "prepare-fallback" else "federated-jwt"):
-                raise ValueError("Approved controller method was not applied")
-            fallback = request == "prepare-fallback"
-            self.controller_check("controller_" + request + "_assertion", self.assertion(self.projected("controller-legacy", path="controller-assertion"), "controller-secret", CONTROLLER_REALM), (400, 401) if fallback else 200)
-            self.controller_check("controller_" + request + "_secret", self.exchange(fields, CONTROLLER_REALM), 200 if fallback else (400, 401))
-            if not fallback:
-                # AuthReviewed is authored by this external workload fixture
-                # only after its actual projected assertion succeeded.
-                self.controller_action("review")
-            after = self.client(CONTROLLER_REALM, "controller-secret")
-            retained = self.api("GET", f'/admin/realms/{CONTROLLER_REALM}/clients/{after["id"]}/client-secret')["value"]
-            if after["id"] != legacy["id"] or retained != credential or after["defaultClientScopes"] != legacy["defaultClientScopes"] or after["optionalClientScopes"] != legacy["optionalClientScopes"] or after["attributes"].get("locale") != "fr":
-                raise ValueError("Controller transition changed native identity, recovery credential or independent configuration")
+            self.controller_transition(request, legacy, credential, fields)
         self.report["controller_authentication"] = {"fresh_creation": True, "same_client_round_trip": True,
             "retained_credential_without_rotation": True, "external_projected_review": True,
             "typed_claims_qualified": True,

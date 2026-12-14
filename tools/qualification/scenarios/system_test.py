@@ -1184,6 +1184,13 @@ class System:
             raise ValueError("Trust controller acquired external realm lifecycle")
         self.api("GET", ADMIN_REALMS + realm)
 
+    def require_named_binding_grant(self, namespace):
+        for verb, resource in (("list", "serviceaccounts"), ("create", "serviceaccounts/token"), ("create", "configmaps"), ("delete", "configmaps")):
+            result = subprocess.run([str(self.args.kubectl), "--kubeconfig", str(self.config), "auth", "can-i", verb, resource,
+                "-n", namespace, "--as=system:serviceaccount:auth:system-operator"], capture_output=True, timeout=30, check=False)
+            if result.returncode != 1 or result.stdout.decode().strip() != "no":
+                raise ValueError("Installed binding grant exceeds named get/patch boundary")
+
     def workload_binding(self, realm):
         namespace = "workload-binding"
         self.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace}},
@@ -1248,11 +1255,7 @@ class System:
         before["enabled"] = False
         if before != after or self.get("configmap", "identity", namespace)["data"] != metadata["data"]:
             raise ValueError("UID containment changed independent native fields or delivered stale metadata")
-        for verb, resource in (("list", "serviceaccounts"), ("create", "serviceaccounts/token"), ("create", "configmaps"), ("delete", "configmaps")):
-            result = subprocess.run([str(self.args.kubectl), "--kubeconfig", str(self.config), "auth", "can-i", verb, resource,
-                "-n", namespace, "--as=system:serviceaccount:auth:system-operator"], capture_output=True, timeout=30, check=False)
-            if result.returncode != 1 or result.stdout.decode().strip() != "no":
-                raise ValueError("Installed binding grant exceeds named get/patch boundary")
+        self.require_named_binding_grant(namespace)
         # Fixture administration retires the deliberately invalidated native
         # child only after containment/preservation has been measured. The
         # controller remains blocked on the old workload UID/output consent;
