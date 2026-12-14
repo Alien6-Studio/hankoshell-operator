@@ -31,18 +31,43 @@ def request(url, context, fields=None, bearer=None):
     return status, json.loads(raw)
 
 
-def execute(settings):
-    context = ssl.create_default_context(cafile="/ca/ca.crt")
-    context.minimum_version = ssl.TLSVersion.TLSv1_3
-    if settings["action"] == "access":
-        status, body = request(settings["resource_endpoint"], context, bearer=settings["token"])
-        return {"http_status": status, "allowed": body.get("allowed") is True}
+def projected_assertion(settings):
     assertion = Path("/var/run/hanko/assertion.jwt").read_text().strip()
     projected = decode(assertion)
     if (projected.get("aud") != [settings["issuer"]] or projected["exp"] - projected["iat"] != 600
             or projected["sub"] != "system:serviceaccount:workload:" + settings["account"]
             or projected["kubernetes.io"]["serviceaccount"]["uid"] != settings["uid"]):
         raise ValueError("Unexpected projected workload identity")
+    return assertion
+
+
+def exchange_fields(authentication, settings):
+    fields = {**authentication, "grant_type": GRANT, "subject_token": settings["subject"], "subject_token_type": ACCESS,
+              "actor_token": settings["actor"], "actor_token_type": ACCESS, "audience": settings["audience"]}
+    for key, value in settings.get("fields", {}).items():
+        if value is None:
+            fields.pop(key, None)
+        else:
+            fields[key] = value
+    return fields
+
+
+def actor_depth(claims):
+    depth, actor = 0, claims.get("act")
+    while isinstance(actor, dict):
+        depth, actor = depth + 1, actor.get("act")
+        if depth > 4:
+            raise ValueError("Over-limit native actor history")
+    return depth
+
+
+def execute(settings):
+    context = ssl.create_default_context(cafile="/ca/ca.crt")
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    if settings["action"] == "access":
+        status, body = request(settings["resource_endpoint"], context, bearer=settings["token"])
+        return {"http_status": status, "allowed": body.get("allowed") is True}
+    assertion = projected_assertion(settings)
     authentication = {"client_id": settings["client"], "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": assertion}
     if settings["action"] == "input":
         status, body = request(settings["endpoint"], context, {**authentication, "grant_type": "client_credentials"})
@@ -51,14 +76,7 @@ def execute(settings):
         status, body = request(settings["endpoint"], context, {"grant_type": "urn:ietf:params:oauth:grant-type:uma-ticket",
             "audience": settings["audience"], "permission": settings["permissions"]}, body["access_token"])
     elif settings["action"] == "exchange":
-        fields = {**authentication, "grant_type": GRANT, "subject_token": settings["subject"], "subject_token_type": ACCESS,
-                  "actor_token": settings["actor"], "actor_token_type": ACCESS, "audience": settings["audience"]}
-        for key, value in settings.get("fields", {}).items():
-            if value is None:
-                fields.pop(key, None)
-            else:
-                fields[key] = value
-        status, body = request(settings["endpoint"], context, fields)
+        status, body = request(settings["endpoint"], context, exchange_fields(authentication, settings))
     else:
         raise ValueError("Unknown private fixture action")
     if status != 200:
@@ -70,11 +88,7 @@ def execute(settings):
     claims = decode(token)
     authorization = claims.get("authorization")
     permissions = authorization.get("permissions") if isinstance(authorization, dict) else None
-    depth, actor = 0, claims.get("act")
-    while isinstance(actor, dict):
-        depth, actor = depth + 1, actor.get("act")
-        if depth > 4:
-            raise ValueError("Over-limit native actor history")
+    depth = actor_depth(claims)
     return {"http_status": status, "access_token": token, "expires_at": claims.get("exp"),
             "permissions_present": isinstance(permissions, list) and bool(permissions),
             "depth": depth, "refresh_token_absent": not body.get("refresh_token"),

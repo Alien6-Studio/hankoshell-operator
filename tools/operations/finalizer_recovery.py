@@ -96,6 +96,30 @@ def decode(raw):
         raise Refused("InvalidJSON") from None
 
 
+def check_operation(method, path, value, probe):
+    base = path.split("?", 1)[0]
+    target = re.fullmatch(r"/apis/hanko\.sh/v1alpha1/namespaces/([^/]+)/([^/]+)/([^/]+)", base)
+    target_ok = target and target[2] in {r[0] for r in RESOURCES.values()}
+    allowed_get = base in ("/api/v1/pods", "/apis/apps/v1/deployments") or re.fullmatch(
+        r"/api/v1/namespaces/[a-z0-9.-]+", base) or base.startswith(RECORDS + "/hanko-release-") or base in (
+            ADMISSION + "validatingadmissionpolicies/" + POLICY_NAME,
+            ADMISSION + "validatingadmissionpolicybindings/" + POLICY_NAME)
+    require((method == "GET" and (target_ok or allowed_get))
+            or (method == "POST" and base in (RECORDS, "/apis/authentication.k8s.io/v1/selfsubjectreviews"))
+            or (method == "PATCH" and target_ok), "InvalidKubernetesOperation")
+    require(not probe or (method == "POST" and path == RECORDS + "?dryRun=All"), "InvalidAuditProbe")
+    if method == "PATCH":
+        require(isinstance(value, list) and len(value) == 5 and [p.get("op") for p in value] == ["test"] * 4 + ["remove"]
+                and [p.get("path") for p in value[:4]] == ["/metadata/uid", "/metadata/resourceVersion", "/metadata/deletionTimestamp", "/metadata/finalizers"]
+                and re.fullmatch(r"(?a)/metadata/finalizers/\d{1,3}", value[4].get("path", "")), "InvalidFinalizerPatch")
+
+
+def require_guard_refusal(result):
+    message = result.get("message", "")
+    require(POLICY_NAME in message and "Finalizer release requires authenticated independent administrator provenance" in message,
+            "AuditGuardNotEnforcing")
+
+
 class Kubernetes:
     """Native kubeconfig auth, bounded responses, no provider/Secret/delete API."""
 
@@ -147,21 +171,7 @@ class Kubernetes:
             self.directory.cleanup()
 
     def request(self, method, path, value=None, *, optional=False, probe=False):
-        base = path.split("?", 1)[0]
-        target = re.fullmatch(r"/apis/hanko\.sh/v1alpha1/namespaces/([^/]+)/([^/]+)/([^/]+)", base)
-        target_ok = target and target[2] in {r[0] for r in RESOURCES.values()}
-        allowed_get = base in ("/api/v1/pods", "/apis/apps/v1/deployments") or re.fullmatch(
-            r"/api/v1/namespaces/[a-z0-9.-]+", base) or base.startswith(RECORDS + "/hanko-release-") or base in (
-                ADMISSION + "validatingadmissionpolicies/" + POLICY_NAME,
-                ADMISSION + "validatingadmissionpolicybindings/" + POLICY_NAME)
-        require((method == "GET" and (target_ok or allowed_get))
-                or (method == "POST" and base in (RECORDS, "/apis/authentication.k8s.io/v1/selfsubjectreviews"))
-                or (method == "PATCH" and target_ok), "InvalidKubernetesOperation")
-        require(not probe or (method == "POST" and path == RECORDS + "?dryRun=All"), "InvalidAuditProbe")
-        if method == "PATCH":
-            require(isinstance(value, list) and len(value) == 5 and [p.get("op") for p in value] == ["test"] * 4 + ["remove"]
-                    and [p.get("path") for p in value[:4]] == ["/metadata/uid", "/metadata/resourceVersion", "/metadata/deletionTimestamp", "/metadata/finalizers"]
-                    and re.fullmatch(r"(?a)/metadata/finalizers/\d{1,3}", value[4].get("path", "")), "InvalidFinalizerPatch")
+        check_operation(method, path, value, probe)
         data = None if value is None else canonical(value).encode()
         content_type = "application/json-patch+json" if method == "PATCH" else "application/json"
         try:
@@ -172,10 +182,7 @@ class Kubernetes:
                 return result
         except HTTPError as error:
             if probe and error.code == 403:
-                result = decode(error.read(MAX_BYTES + 1))
-                message = result.get("message", "")
-                require(POLICY_NAME in message and "Finalizer release requires authenticated independent administrator provenance" in message,
-                        "AuditGuardNotEnforcing")
+                require_guard_refusal(decode(error.read(MAX_BYTES + 1)))
                 return None
             if error.code == 404 and optional:
                 return None

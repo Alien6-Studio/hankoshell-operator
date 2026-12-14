@@ -67,82 +67,105 @@ def read_policy(path=POLICY, today=None):
     return policy
 
 
+class OciArchive:
+    """Checksummed read access to the metadata of an OCI layout tarball."""
+
+    def __init__(self, package):
+        self.package, self.members, self.checked = package, {}, set()
+        for member in package.getmembers():
+            name = member.name.rstrip("/")
+            if member.isdir():
+                continue
+            if (name in self.members or not member.isfile() or str(PurePosixPath(name)) != name
+                    or not (name in {INDEX_JSON, "oci-layout"} or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", name))):
+                raise ValueError("Unsafe or duplicate OCI archive member")
+            self.members[name] = member
+
+    def data(self, name):
+        member = self.members[name]
+        if member.size > 32 * 1024 * 1024:
+            raise ValueError("Oversize OCI metadata")
+        with self.package.extractfile(member) as source:
+            return json.load(source)
+
+    def blob(self, descriptor, metadata=False):
+        value = descriptor["digest"]
+        if not DIGEST.fullmatch(value):
+            raise ValueError("Unsupported OCI blob digest")
+        name = "blobs/sha256/" + value.split(":")[1]
+        member = self.members[name]
+        if member.size != descriptor["size"]:
+            raise ValueError("OCI blob size mismatch")
+        if value not in self.checked:
+            with self.package.extractfile(member) as source:
+                if "sha256:" + hashlib.file_digest(source, "sha256").hexdigest() != value:
+                    raise ValueError("OCI blob checksum mismatch")
+            self.checked.add(value)
+        return self.data(name) if metadata else None
+
+
+def runtime_record(platform, descriptor, manifest, config):
+    architecture = platform.get("architecture", "")
+    if platform != {"os": "linux", "architecture": architecture}:
+        raise ValueError("Duplicate or ambiguous runtime platform")
+    if config.get("os") != "linux" or config.get("architecture") != architecture:
+        raise ValueError("Runtime configuration architecture mismatch")
+    return {"digest": descriptor["digest"], "config_digest": manifest["config"]["digest"]}
+
+
+def attestation_predicates(oci, manifest, target):
+    predicates = set()
+    for layer in manifest["layers"]:
+        statement = oci.blob(layer, True)
+        subjects = statement.get("subject", [])
+        # OCI exporter evidence may leave subjects empty; the index's
+        # attestation descriptor binds it to the runtime digest.
+        if subjects and not any("sha256:" + subject.get("digest", {}).get("sha256", "") == target for subject in subjects):
+            raise ValueError("BuildKit evidence subject mismatch")
+        predicates.add(statement["predicateType"])
+    return predicates
+
+
+def check_attestations(runtime, attestations):
+    if set(runtime) != set(PLATFORMS):
+        raise ValueError("Both AMD64 and ARM64 runtime images must be scanned")
+    for record in runtime.values():
+        evidence = [predicates for target, predicates in attestations if target == record["digest"]]
+        if (len(evidence) != 1 or "https://spdx.dev/Document" not in evidence[0]
+                or not {"https://slsa.dev/provenance/v0.2", "https://slsa.dev/provenance/v1"}.intersection(evidence[0])):
+            raise ValueError("Missing per-platform BuildKit SBOM or provenance")
+
+
 def image_manifests(archive, digest):
     """Verify the OCI graph without executing binaries or extracting layers."""
     if not DIGEST.fullmatch(digest):
         raise ValueError("Expected the immutable OCI index digest")
     with tarfile.open(archive) as package:
-        members = {}
-        for member in package.getmembers():
-            name = member.name.rstrip("/")
-            if member.isdir():
-                continue
-            if (name in members or not member.isfile() or str(PurePosixPath(name)) != name
-                    or not (name in {INDEX_JSON, "oci-layout"} or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", name))):
-                raise ValueError("Unsafe or duplicate OCI archive member")
-            members[name] = member
-        def data(name):
-            member = members[name]
-            if member.size > 32 * 1024 * 1024:
-                raise ValueError("Oversize OCI metadata")
-            with package.extractfile(member) as source:
-                return json.load(source)
-        if data("oci-layout") != {"imageLayoutVersion": "1.0.0"}:
+        oci = OciArchive(package)
+        if oci.data("oci-layout") != {"imageLayoutVersion": "1.0.0"}:
             raise ValueError("Unsupported OCI layout")
-        roots = data(INDEX_JSON)["manifests"]
+        roots = oci.data(INDEX_JSON)["manifests"]
         if len(roots) != 1 or roots[0]["digest"] != digest:
             raise ValueError("OCI archive index differs from the BuildKit digest")
-        checked = set()
-        def blob(descriptor, metadata=False):
-            value = descriptor["digest"]
-            if not DIGEST.fullmatch(value):
-                raise ValueError("Unsupported OCI blob digest")
-            name = "blobs/sha256/" + value.split(":")[1]
-            member = members[name]
-            if member.size != descriptor["size"]:
-                raise ValueError("OCI blob size mismatch")
-            if value not in checked:
-                with package.extractfile(member) as source:
-                    if "sha256:" + hashlib.file_digest(source, "sha256").hexdigest() != value:
-                        raise ValueError("OCI blob checksum mismatch")
-                checked.add(value)
-            return data(name) if metadata else None
-        index = blob(roots[0], True)
+        index = oci.blob(roots[0], True)
         runtime, attestations = {}, []
         for descriptor in index["manifests"]:
-            manifest = blob(descriptor, True)
-            config = blob(manifest["config"], True)
+            manifest = oci.blob(descriptor, True)
+            config = oci.blob(manifest["config"], True)
             for layer in manifest["layers"]:
-                blob(layer)
+                oci.blob(layer)
             platform = descriptor.get("platform", {})
             platform_name = platform.get("os", "") + "/" + platform.get("architecture", "")
             if platform_name in PLATFORMS:
-                if platform_name in runtime or platform != {"os": "linux", "architecture": platform_name.split("/")[1]}:
+                if platform_name in runtime:
                     raise ValueError("Duplicate or ambiguous runtime platform")
-                if config.get("os") != "linux" or config.get("architecture") != platform_name.split("/")[1]:
-                    raise ValueError("Runtime configuration architecture mismatch")
-                runtime[platform_name] = {"digest": descriptor["digest"], "config_digest": manifest["config"]["digest"]}
+                runtime[platform_name] = runtime_record(platform, descriptor, manifest, config)
             elif descriptor.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest":
                 target = descriptor["annotations"]["vnd.docker.reference.digest"]
-                predicates = set()
-                for layer in manifest["layers"]:
-                    statement = blob(layer, True)
-                    subjects = statement.get("subject", [])
-                    # OCI exporter evidence may leave subjects empty; the index's
-                    # attestation descriptor binds it to the runtime digest.
-                    if subjects and not any("sha256:" + subject.get("digest", {}).get("sha256", "") == target for subject in subjects):
-                        raise ValueError("BuildKit evidence subject mismatch")
-                    predicates.add(statement["predicateType"])
-                attestations.append((target, predicates))
+                attestations.append((target, attestation_predicates(oci, manifest, target)))
             else:
                 raise ValueError("Unexpected OCI platform or manifest")
-        if set(runtime) != set(PLATFORMS):
-            raise ValueError("Both AMD64 and ARM64 runtime images must be scanned")
-        for record in runtime.values():
-            evidence = [predicates for target, predicates in attestations if target == record["digest"]]
-            if (len(evidence) != 1 or "https://spdx.dev/Document" not in evidence[0]
-                    or not {"https://slsa.dev/provenance/v0.2", "https://slsa.dev/provenance/v1"}.intersection(evidence[0])):
-                raise ValueError("Missing per-platform BuildKit SBOM or provenance")
+        check_attestations(runtime, attestations)
         return runtime
 
 
@@ -173,6 +196,36 @@ def evaluate(report, config_digest, policy):
             or report.get("Metadata", {}).get("ImageID") != config_digest or not isinstance(report.get("Results"), list)):
         raise ValueError("Scanner report does not identify the expected runtime image")
     results = report["Results"]
+    check_inventory(results)
+    blocked, allowed, unfixed = [], [], []
+    for result in results:
+        for vulnerability in result.get("Vulnerabilities") or []:
+            finding = blocking_finding(result, vulnerability, policy)
+            if not finding:
+                continue
+            if not finding["fixed_version"]:
+                if finding["severity"] in ("HIGH", "CRITICAL"):
+                    unfixed.append(finding)
+                continue
+            exception = next((entry for entry in policy["exceptions"] if all(entry[key] == finding[key] for key in ("cve", "package", "target", "installed_version"))), None)
+            if finding["severity"] == "HIGH" and exception:
+                allowed.append(finding)
+            else:
+                blocked.append(finding)
+    return {"blocked": blocked, "exceptions_applied": allowed, "unfixed_high_critical": unfixed}
+
+
+def blocking_finding(result, vulnerability, policy):
+    severity = vulnerability["Severity"]
+    if severity not in policy["fail_severities"]:
+        return None
+    return {"cve": vulnerability["VulnerabilityID"], "package": vulnerability["PkgName"],
+            "target": "os:" + result["Type"] if result.get("Class") == "os-pkgs" else result["Target"].lstrip("/"),
+            "installed_version": vulnerability["InstalledVersion"],
+            "severity": severity, "fixed_version": vulnerability.get("FixedVersion", "")}
+
+
+def check_inventory(results):
     binaries = {result.get("Target", "").lstrip("/"): result for result in results if result.get("Type") == "gobinary"}
     for target in ("hankoshell-operator", "usr/local/bin/cosign"):
         if target not in binaries or not binaries[target].get("Packages"):
@@ -184,26 +237,6 @@ def evaluate(report, config_digest, policy):
         raise ValueError("Scanner omitted the embedded cosign main module version")
     if not any(result.get("Class") == "os-pkgs" and result.get("Packages") for result in results):
         raise ValueError("Scanner omitted OS package inventory")
-    blocked, allowed, unfixed = [], [], []
-    for result in results:
-        for vulnerability in result.get("Vulnerabilities") or []:
-            severity = vulnerability["Severity"]
-            if severity not in policy["fail_severities"]:
-                continue
-            finding = {"cve": vulnerability["VulnerabilityID"], "package": vulnerability["PkgName"],
-                       "target": "os:" + result["Type"] if result.get("Class") == "os-pkgs" else result["Target"].lstrip("/"),
-                       "installed_version": vulnerability["InstalledVersion"],
-                       "severity": severity, "fixed_version": vulnerability.get("FixedVersion", "")}
-            if not finding["fixed_version"]:
-                if severity in ("HIGH", "CRITICAL"):
-                    unfixed.append(finding)
-                continue
-            exception = next((entry for entry in policy["exceptions"] if all(entry[key] == finding[key] for key in ("cve", "package", "target", "installed_version"))), None)
-            if severity == "HIGH" and exception:
-                allowed.append(finding)
-            else:
-                blocked.append(finding)
-    return {"blocked": blocked, "exceptions_applied": allowed, "unfixed_high_critical": unfixed}
 
 
 def scanner_env():
@@ -263,14 +296,29 @@ def scan(args):
             raise ValueError("Fixable HIGH/CRITICAL vulnerabilities block the OCI delivery; inspect the JSON reports")
 
 
-def verify(evidence, revision, version, digest, archive=None, *, fresh=True):
-    policy = read_policy()
-    summary = json.loads((evidence / SUMMARY).read_text())
+def check_identity(summary, revision, version, digest):
     if (summary.get("schema_version") != 1 or summary.get("verdict") != "pass" or summary.get("revision") != revision
             or summary.get("version") != version or summary.get("index_digest") != digest or summary.get("policy_sha256") != sha256(POLICY)
             or summary.get("scanner", {}).get("name") != "trivy" or summary["scanner"].get("version") != SCANNER_VERSION
             or set(summary.get("platforms", {})) != set(PLATFORMS)):
         raise ValueError("OCI security evidence identity or policy mismatch")
+
+
+def check_platform_report(report, record, policy):
+    verdict = evaluate(json.loads(report.read_text()), record["config_digest"], policy)
+    if record["report_sha256"] != sha256(report) or verdict["blocked"] or any(record[key] != verdict[key] for key in verdict):
+        raise ValueError("OCI scanner report or verdict changed")
+    verifier = record.get("verifier", {})
+    if (verifier.get("deprecated_openpgp_absent") is not True or not isinstance(verifier.get("package_count"), int)
+            or verifier["package_count"] < 100
+            or any(not re.fullmatch(r"[0-9a-f]{64}", verifier.get(key, "")) for key in ("binary_sha256", "evidence_sha256"))):
+        raise ValueError("Compiled verifier package evidence is absent or invalid")
+
+
+def verify(evidence, revision, version, digest, archive=None, *, fresh=True):
+    policy = read_policy()
+    summary = json.loads((evidence / SUMMARY).read_text())
+    check_identity(summary, revision, version, digest)
     if summary.get("licenses_sha256") != repository_licenses():
         raise ValueError("Scanned image license notices differ from the repository files")
     scanned = datetime.fromisoformat(summary["scanned_at"])
@@ -283,15 +331,7 @@ def verify(evidence, revision, version, digest, archive=None, *, fresh=True):
     for platform, record in summary["platforms"].items():
         if records and any(record[key] != records[platform][key] for key in ("digest", "config_digest")):
             raise ValueError("Verified platform digest changed")
-        report = evidence / REPORTS[platform]
-        verdict = evaluate(json.loads(report.read_text()), record["config_digest"], policy)
-        if record["report_sha256"] != sha256(report) or verdict["blocked"] or any(record[key] != verdict[key] for key in verdict):
-            raise ValueError("OCI scanner report or verdict changed")
-        verifier = record.get("verifier", {})
-        if (verifier.get("deprecated_openpgp_absent") is not True or not isinstance(verifier.get("package_count"), int)
-                or verifier["package_count"] < 100
-                or any(not re.fullmatch(r"[0-9a-f]{64}", verifier.get(key, "")) for key in ("binary_sha256", "evidence_sha256"))):
-            raise ValueError("Compiled verifier package evidence is absent or invalid")
+        check_platform_report(evidence / REPORTS[platform], record, policy)
     if archive:
         with tempfile.TemporaryDirectory() as directory:
             layout = Path(directory)

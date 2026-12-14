@@ -197,6 +197,40 @@ def check_cluster(kube, value):
     require(source_identity(kube, value["namespace"], value["source"]["name"]) == value["source"], "ClaimSourceChanged")
 
 
+def approved(obj, target):
+    annotations = obj["metadata"].get("annotations") or {}
+    return annotations.get(APPROVAL) == CONTRACT and annotations.get(CANDIDATE) == target["candidateHash"]
+
+
+def receipt_verified(obj, target):
+    receipt = obj.get("status", {}).get("adoptionReceipt") or {}
+    return receipt == {"contractVersion": CONTRACT, "candidateHash": target["candidateHash"], "state": "Verified"}
+
+
+def requested(obj, target, finish):
+    return obj["spec"].get("mode") == "Manage" if finish else approved(obj, target)
+
+
+def restore_prior_finalizers(original, target):
+    # A controller may append its own cleanup finalizer immediately
+    # after the explicitly consented mode change, before our read-back.
+    # Bind every original finalizer and tolerate only this exact addition;
+    # old plans without the snapshot keep their strict binding behavior.
+    prior = target["finalizers"]
+    require(prior is None or isinstance(prior, list) and all(isinstance(v, str) for v in prior), "InvalidClaimInput")
+    actual = original["metadata"].get("finalizers")
+    if actual == prior:
+        return
+    managed = MANAGED_FINALIZERS[target["kind"]]
+    require(isinstance(actual, list) and managed not in (prior or [])
+            and actual.count(managed) == 1
+            and [v for v in actual if v != managed] == (prior or []), "ClaimTargetChanged")
+    if prior is None:
+        original["metadata"].pop("finalizers", None)
+    else:
+        original["metadata"]["finalizers"] = copy.deepcopy(prior)
+
+
 def reviewed_object(kube, value, target, *, finish=False):
     obj = kube.get(target)
     require(identity(obj) == {key: target[key] for key in ("kind", "namespace", "name", "uid")}, "ClaimTargetReplaced")
@@ -206,37 +240,15 @@ def reviewed_object(kube, value, target, *, finish=False):
         original["spec"]["mode"] = "Observe"
         original["metadata"]["generation"] = target["generation"]
         if "finalizers" in target:
-            # A controller may append its own cleanup finalizer immediately
-            # after the explicitly consented mode change, before our read-back.
-            # Bind every original finalizer and tolerate only this exact addition;
-            # old plans without the snapshot keep their strict binding behavior.
-            prior = target["finalizers"]
-            require(prior is None or isinstance(prior, list) and all(isinstance(v, str) for v in prior), "InvalidClaimInput")
-            actual = original["metadata"].get("finalizers")
-            if actual != prior:
-                managed = MANAGED_FINALIZERS[target["kind"]]
-                require(isinstance(actual, list) and managed not in (prior or [])
-                        and actual.count(managed) == 1
-                        and [v for v in actual if v != managed] == (prior or []), "ClaimTargetChanged")
-                if prior is None:
-                    original["metadata"].pop("finalizers", None)
-                else:
-                    original["metadata"]["finalizers"] = copy.deepcopy(prior)
+            restore_prior_finalizers(original, target)
     require(binding(original) == target["binding"], "ClaimTargetChanged")
     if finish:
-        annotations = obj["metadata"].get("annotations") or {}
-        require(annotations.get(APPROVAL) == CONTRACT and annotations.get(CANDIDATE) == target["candidateHash"], "ClaimApprovalConflict")
-        receipt = obj.get("status", {}).get("adoptionReceipt") or {}
-        require(receipt == {"contractVersion": CONTRACT, "candidateHash": target["candidateHash"], "state": "Verified"}, "ClaimNotVerified")
+        require(approved(obj, target), "ClaimApprovalConflict")
+        require(receipt_verified(obj, target), "ClaimNotVerified")
         # Status is only a prerequisite for explicit Manage consent. The
         # controller independently verifies the durable native receipt again.
-    else:
-        receipt = obj.get("status", {}).get("adoptionReceipt") or {}
-        annotations = obj["metadata"].get("annotations") or {}
-        verified = (receipt == {"contractVersion": CONTRACT, "candidateHash": target["candidateHash"], "state": "Verified"}
-                    and annotations.get(APPROVAL) == CONTRACT and annotations.get(CANDIDATE) == target["candidateHash"])
-        if not verified:
-            require(candidate(obj, value["source"], value["resumeManage"]) == target["candidateHash"], "ClaimObservationChanged")
+    elif not (receipt_verified(obj, target) and approved(obj, target)):
+        require(candidate(obj, value["source"], value["resumeManage"]) == target["candidateHash"], "ClaimObservationChanged")
     return obj
 
 
@@ -253,6 +265,21 @@ def patch_operations(obj, *, finish=False, reviewed_hash=None):
     return operations
 
 
+def request_target(kube, value, target, finish):
+    for _ in range(3):
+        check_cluster(kube, value)
+        obj = reviewed_object(kube, value, target, finish=finish)
+        if requested(obj, target, finish):
+            return
+        try:
+            kube.patch(target, patch_operations(obj, finish=finish, reviewed_hash=target["candidateHash"]))
+        except Refused:
+            # Lost acknowledgement or CAS conflict: a fresh exact review
+            # is mandatory before another conditional, idempotent patch.
+            pass
+    require(requested(reviewed_object(kube, value, target, finish=finish), target, finish), "ClaimPatchUnconfirmed")
+
+
 def execute(kube, value, approval, *, finish=False):
     validate_plan(value, approval)
     require(not finish or value["resumeManage"], "ManageNotApprovedInClaimPlan")
@@ -260,30 +287,9 @@ def execute(kube, value, approval, *, finish=False):
     # Reject a stale member before approving any member of this invocation.
     for target in value["targets"]:
         reviewed_object(kube, value, target, finish=finish)
-    completed = 0
     for target in value["targets"]:
-        for attempt in range(3):
-            check_cluster(kube, value)
-            obj = reviewed_object(kube, value, target, finish=finish)
-            annotations = obj["metadata"].get("annotations") or {}
-            done = obj["spec"].get("mode") == "Manage" if finish else (
-                annotations.get(APPROVAL) == CONTRACT and annotations.get(CANDIDATE) == target["candidateHash"])
-            if done:
-                break
-            try:
-                kube.patch(target, patch_operations(obj, finish=finish, reviewed_hash=target["candidateHash"]))
-            except Refused:
-                # Lost acknowledgement or CAS conflict: a fresh exact review
-                # is mandatory before another conditional, idempotent patch.
-                pass
-            if attempt == 2:
-                current = reviewed_object(kube, value, target, finish=finish)
-                done = current["spec"].get("mode") == "Manage" if finish else (
-                    current["metadata"].get("annotations", {}).get(APPROVAL) == CONTRACT
-                    and current["metadata"].get("annotations", {}).get(CANDIDATE) == target["candidateHash"])
-                require(done, "ClaimPatchUnconfirmed")
-        completed += 1
-    return {"complete": True, "phase": "ManageRequested" if finish else "AcquisitionRequested", "targets": completed,
+        request_target(kube, value, target, finish)
+    return {"complete": True, "phase": "ManageRequested" if finish else "AcquisitionRequested", "targets": len(value["targets"]),
             "deferred": len(value["deferred"]), "providerOwnershipVerifiedByThisTool": False}
 
 

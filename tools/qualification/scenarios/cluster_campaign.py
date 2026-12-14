@@ -156,25 +156,29 @@ class Campaign(observer.Observer):
         self.report["ha"]["application_burst_leader_loss"] = {"complete": True,
             "new_holder": True, "two_ready_replicas": True, "seconds": round(time.monotonic() - started, 3)}
 
+    def realm_clients(self, realm):
+        first = 0
+        while True:
+            page = self.provider("GET", f"/admin/realms/{realm}/clients?first={first}&max=100")
+            yield from page
+            if len(page) < 100:
+                return
+            first += len(page)
+            if first > 3000:
+                raise ValueError("Unbounded native client inventory")
+
     def native_clients(self):
         found = {}
         for obj in self.config["objects"]:
             if obj["kind"] != "HankoRealm":
                 continue
-            realm, first = obj["metadata"]["name"], 0
-            while True:
-                page = self.provider("GET", f"/admin/realms/{realm}/clients?first={first}&max=100")
-                for client in page:
-                    if client.get("clientId", "").startswith("scale-app-"):
-                        name = client["clientId"]
-                        if name in found or not client.get("id"):
-                            raise ValueError("Duplicate or missing native application identity")
-                        found[name] = client["id"]
-                if len(page) < 100:
-                    break
-                first += len(page)
-                if first > 3000:
-                    raise ValueError("Unbounded native client inventory")
+            for client in self.realm_clients(obj["metadata"]["name"]):
+                name = client.get("clientId", "")
+                if not name.startswith("scale-app-"):
+                    continue
+                if name in found or not client.get("id"):
+                    raise ValueError("Duplicate or missing native application identity")
+                found[name] = client["id"]
         if len(found) != self.args.counts["HankoApplication"]:
             raise ValueError("Native application count differs from the corpus")
         return hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()

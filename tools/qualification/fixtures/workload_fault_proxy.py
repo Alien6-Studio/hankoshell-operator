@@ -20,6 +20,7 @@ APPLICATION_JSON = "application/json"
 
 
 LOCK = threading.Lock()
+WRITES = ("POST", "PUT", "PATCH", "DELETE")
 STATE = {"rule": None, "blocked": False, "triggered": False, "counts": {}, "attempted_counts": {}, "metadata_activations": {}, "upstream_status": None, "traffic": {}, "credential_reads": {}}
 
 
@@ -67,48 +68,134 @@ def persisted_application_create(method, path, status):
             and parts[0:2] == ["apis", "hanko.sh"] and parts[3] == "namespaces" and parts[5] == "hankoapplications")
 
 
+def increment(counts, key):
+    counts[key] = counts.get(key, 0) + 1
+
+
+def grant_matches(rule, body):
+    # Match a bounded discriminator only; never retain form values/tokens.
+    grant = rule["oauth_grant"]
+    if grant not in ("client_credentials", "urn:ietf:params:oauth:grant-type:uma-ticket",
+                     "urn:ietf:params:oauth:grant-type:token-exchange"):
+        return False
+    try:
+        return parse_qs(body.decode("utf-8"), max_num_fields=24).get("grant_type") == [grant]
+    except ValueError:
+        return False
+
+
+def step_matches(rule, body):
+    try:
+        value = json.loads(body).get("metadata", {}).get("annotations", {}).get(
+            rule.get("annotation", "hanko.sh/workload-auth-transition"), "{}")
+        return json.loads(value).get("step") == rule["step"]
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def json_path_matches(rule, body):
+    try:
+        value = json.loads(body)
+        for key in rule["json_path"]:
+            value = value[key]
+        return value == rule["equals"]
+    except (ValueError, TypeError, KeyError, IndexError):
+        return False
+
+
+def document_matches(rule, body):
+    try:
+        value = json.loads(json.loads(body)["attributes"][rule["document_attribute"]])
+        return value.get("phase") == rule["phase"]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+BODY_MATCHERS = (("oauth_grant", grant_matches), ("step", step_matches),
+                 ("json_path", json_path_matches), ("document_attribute", document_matches))
+
+
 def matches(rule, method, path, body):
     if not rule or method != rule["method"]:
         return False
     actual = path.split("?")[0]
     if not (actual.startswith(rule["path"]) if rule.get("path_prefix") else actual == rule["path"]):
         return False
-    if "oauth_grant" in rule:
-        # Match a bounded discriminator only; never retain form values/tokens.
-        grant = rule["oauth_grant"]
-        if grant not in ("client_credentials", "urn:ietf:params:oauth:grant-type:uma-ticket",
-                         "urn:ietf:params:oauth:grant-type:token-exchange"):
-            return False
-        try:
-            if parse_qs(body.decode("utf-8"), max_num_fields=24).get("grant_type") != [grant]:
-                return False
-        except ValueError:
-            return False
-    if "step" in rule:
-        try:
-            value = json.loads(body).get("metadata", {}).get("annotations", {}).get(
-                rule.get("annotation", "hanko.sh/workload-auth-transition"), "{}")
-            if json.loads(value).get("step") != rule["step"]:
-                return False
-        except (ValueError, TypeError, AttributeError):
-            return False
-    if "json_path" in rule:
-        try:
+    return all(check(rule, body) for key, check in BODY_MATCHERS if key in rule)
+
+
+def control(command, body):
+    with LOCK:
+        if command == "POST":
             value = json.loads(body)
-            for key in rule["json_path"]:
-                value = value[key]
-            if value != rule["equals"]:
-                return False
-        except (ValueError, TypeError, KeyError, IndexError):
-            return False
-    if "document_attribute" in rule:
-        try:
-            value = json.loads(json.loads(body)["attributes"][rule["document_attribute"]])
-            if value.get("phase") != rule["phase"]:
-                return False
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return False
-    return True
+            STATE.update({"rule": value.get("rule"), "blocked": False, "triggered": False, "upstream_status": None, "fault_matches": 0})
+            if value.get("reset_counts"):
+                for key in ("counts", "attempted_counts", "metadata_activations", "traffic", "credential_reads",
+                            "peer_counts", "peer_attempted_counts", "peer_requests"):
+                    STATE[key] = {}
+                STATE.update(document_transitions=[], last_document_digest=None, document_transitions_overflow=False)
+            if "track_document" in value:
+                STATE["track_document"] = value["track_document"]
+                STATE["last_document_digest"] = (value["track_document"] or {}).get("initial_digest")
+        return json.dumps(STATE).encode()
+
+
+def observe_traffic(command, path, peer):
+    """Count every relayed request, under LOCK."""
+    route = path.split("?")[0]
+    peers = STATE.setdefault("peer_requests", {})
+    if peer:
+        increment(peers, peer)
+    traffic = STATE.setdefault("traffic", {})
+    increment(traffic, "requests")
+    if route.endswith("/protocol/openid-connect/token"):
+        increment(traffic, "token_requests")
+    if command == "GET" and route.endswith("/client-secret"):
+        increment(traffic, "credential_read_requests")
+        increment(STATE.setdefault("credential_reads", {}), route)
+
+
+def select_fault(rule, peer, command, path, body):
+    """Decide, under LOCK, whether this request arms or meets the active fault."""
+    matched = source_matches(rule, peer) and matches(rule, command, path, body)
+    if matched:
+        STATE["fault_matches"] = STATE.get("fault_matches", 0) + 1
+    selected = matched and not STATE["triggered"]
+    blocked = STATE["blocked"] and source_matches(rule, peer)
+    if selected and rule["action"] in ("deny", "conflict", "http-status"):
+        STATE["triggered"] = True
+        STATE["blocked"] = True
+    status_fault = None
+    if rule and rule["action"] == "http-status" and (selected or blocked):
+        status = rule.get("status")
+        retry_after = rule.get("retry_after", 1)
+        if type(status) is not int or status not in (429, 503) or type(retry_after) is not int or not 1 <= retry_after <= 30:
+            status, retry_after = 503, 1
+        increment(STATE.setdefault("traffic", {}), "refused_requests")
+        status_fault = (status, retry_after)
+    return selected, blocked, status_fault
+
+
+def record_metadata_activation(key, body):
+    try:
+        document = json.loads(json.loads(body).get("data", {}).get("workload-identity.json", "{}"))
+        activation = document.get("authenticationActivation")
+        if document.get("schemaVersion") == "hanko.sh/workload-runtime/v1alpha1" and activation in ("ManagedSeparately", "Federated"):
+            increment(STATE.setdefault("metadata_activations", {}).setdefault(key, {}), activation)
+    except (ValueError, TypeError):
+        pass
+
+
+def record_accepted_write(command, path, body, status, peer):
+    """Private observation of an accepted write, under LOCK."""
+    key = command + " " + path.split("?")[0]
+    increment(STATE["counts"], key)
+    count_peer("peer_counts", peer, key)
+    track_document(command, path, body, status, peer)
+    if persisted_application_create(command, path, status):
+        increment(STATE.setdefault("traffic", {}), "kubernetes_application_creates")
+    if command == "PATCH" and "/configmaps/" in path:
+        record_metadata_activation(key, body)
 
 
 class Proxy(BaseHTTPRequestHandler):
@@ -141,6 +228,42 @@ class Proxy(BaseHTTPRequestHandler):
             # watch/relist after disconnect. Never export exception contents.
             pass
 
+    def refuse(self, rule, selected, blocked, status_fault):
+        if status_fault:
+            self.reply(status_fault[0], b"{}", retry_after=status_fault[1])
+        elif blocked:
+            self.reply(503, b"{}")
+        elif selected and rule["action"] in ("deny", "conflict"):
+            self.reply(403 if rule["action"] == "deny" else 409, b"{}")
+        else:
+            return False
+        return True
+
+    def relay(self, payload, peer):
+        """Forward upstream; None once the response is streamed or refused."""
+        # Go automatically requests gzip. This relay asks upstream for identity
+        # bytes and preserves the actual media type (including Kubernetes
+        # protobuf); otherwise valid token/API responses become decode errors.
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "content-length", "accept-encoding")}
+        request = Request(self.server.upstream + self.path, data=payload, method=self.command, headers=headers)
+        if self.command in WRITES:
+            with LOCK:
+                key = self.command + " " + self.path.split("?")[0]
+                increment(STATE.setdefault("attempted_counts", {}), key)
+                count_peer("peer_attempted_counts", peer, key)
+        try:
+            with urlopen(request, context=self.server.context, timeout=35) as response:
+                content_type = response.headers.get("Content-Type", APPLICATION_JSON)
+                if self.command == "GET" and parse_qs(urlsplit(self.path).query).get("watch") in (["true"], ["1"]):
+                    self.relay_watch(response, content_type)
+                    return None
+                return response.status, response.read(8 * 2**20), content_type
+        except HTTPError as error:
+            return error.code, error.read(2**20), error.headers.get("Content-Type", APPLICATION_JSON)
+        except Exception:
+            self.reply(502, b"{}")
+            return None
+
     def handle_request(self):
         size = int(self.headers.get("Content-Length", "0"))
         if size > 2**20:
@@ -148,116 +271,31 @@ class Proxy(BaseHTTPRequestHandler):
             return
         body = self.rfile.read(size)
         if self.path == "/__fixture/control":
-            with LOCK:
-                if self.command == "POST":
-                    value = json.loads(body)
-                    STATE.update({"rule": value.get("rule"), "blocked": False, "triggered": False, "upstream_status": None, "fault_matches": 0})
-                    if value.get("reset_counts"):
-                        STATE["counts"] = {}
-                        STATE["attempted_counts"] = {}
-                        STATE["metadata_activations"] = {}
-                        STATE["traffic"] = {}
-                        STATE["credential_reads"] = {}
-                        for key in ("peer_counts", "peer_attempted_counts", "peer_requests"):
-                            STATE[key] = {}
-                        STATE.update(document_transitions=[], last_document_digest=None, document_transitions_overflow=False)
-                    if "track_document" in value:
-                        STATE["track_document"] = value["track_document"]
-                        STATE["last_document_digest"] = (value["track_document"] or {}).get("initial_digest")
-                result = json.dumps(STATE).encode()
-            self.reply(200, result)
+            self.reply(200, control(self.command, body))
             return
         peer = getattr(self, "client_address", ("",))[0]
         with LOCK:
-            peers = STATE.setdefault("peer_requests", {})
-            if peer:
-                peers[peer] = peers.get(peer, 0) + 1
-            traffic = STATE.setdefault("traffic", {})
-            traffic["requests"] = traffic.get("requests", 0) + 1
-            if self.path.split("?")[0].endswith("/protocol/openid-connect/token"):
-                traffic["token_requests"] = traffic.get("token_requests", 0) + 1
-            if self.command == "GET" and self.path.split("?")[0].endswith("/client-secret"):
-                traffic["credential_read_requests"] = traffic.get("credential_read_requests", 0) + 1
-                path = self.path.split("?")[0]
-                reads = STATE.setdefault("credential_reads", {})
-                reads[path] = reads.get(path, 0) + 1
+            observe_traffic(self.command, self.path, peer)
             rule = STATE["rule"]
-            matched = source_matches(rule, peer) and matches(rule, self.command, self.path, body)
-            if matched:
-                STATE["fault_matches"] = STATE.get("fault_matches", 0) + 1
-            selected = matched and not STATE["triggered"]
-            blocked = STATE["blocked"] and source_matches(rule, peer)
-            if selected and rule["action"] in ("deny", "conflict", "http-status"):
-                STATE["triggered"] = True
-                STATE["blocked"] = True
-            status_fault = rule and rule["action"] == "http-status" and (selected or blocked)
-            if status_fault:
-                status = rule.get("status")
-                retry_after = rule.get("retry_after", 1)
-                if type(status) is not int or status not in (429, 503) or type(retry_after) is not int or not 1 <= retry_after <= 30:
-                    status, retry_after = 503, 1
-                traffic["refused_requests"] = traffic.get("refused_requests", 0) + 1
-        if status_fault:
-            self.reply(status, b"{}", retry_after=retry_after)
+            selected, blocked, status_fault = select_fault(rule, peer, self.command, self.path, body)
+        if self.refuse(rule, selected, blocked, status_fault):
             return
-        if blocked:
-            self.reply(503, b"{}")
-            return
-        if selected and rule["action"] in ("deny", "conflict"):
-            self.reply(403 if rule["action"] == "deny" else 409, b"{}")
-            return
-        # Go automatically requests gzip. This relay asks upstream for identity
-        # bytes and preserves the actual media type (including Kubernetes
-        # protobuf); otherwise valid token/API responses become decode errors.
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "content-length", "accept-encoding")}
         if selected and rule["action"] == "resource-version-conflict":
             value = json.loads(body)
             value.setdefault("metadata", {})["resourceVersion"] = "1"
             body = json.dumps(value).encode()
-        payload = body if size else None
-        request = Request(self.server.upstream + self.path, data=payload, method=self.command, headers=headers)
-        if self.command in ("POST", "PUT", "PATCH", "DELETE"):
-            with LOCK:
-                key = self.command + " " + self.path.split("?")[0]
-                attempts = STATE.setdefault("attempted_counts", {})
-                attempts[key] = attempts.get(key, 0) + 1
-                count_peer("peer_attempted_counts", peer, key)
-        try:
-            with urlopen(request, context=self.server.context, timeout=35) as response:
-                content_type = response.headers.get("Content-Type", APPLICATION_JSON)
-                if self.command == "GET" and parse_qs(urlsplit(self.path).query).get("watch") in (["true"], ["1"]):
-                    self.relay_watch(response, content_type)
-                    return
-                status, response_body = response.status, response.read(8 * 2**20)
-        except HTTPError as error:
-            content_type = error.headers.get("Content-Type", APPLICATION_JSON)
-            status, response_body = error.code, error.read(2**20)
-        except Exception:
-            self.reply(502, b"{}")
+        relayed = self.relay(body if size else None, peer)
+        if relayed is None:
             return
+        status, response_body, content_type = relayed
         # A conflict/rejection is not an accepted write with a lost ACK. Relay
         # it normally and keep the rule armed for the successful retry. Only
         # the explicit resource-version-conflict scenario gates a rejection.
         with LOCK:
             selected = (selected and STATE["rule"] is rule and not STATE["triggered"]
                         and (200 <= status < 300 or rule["action"] == "resource-version-conflict"))
-            if self.command in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 300:
-                key = self.command + " " + self.path.split("?")[0]
-                STATE["counts"][key] = STATE["counts"].get(key, 0) + 1
-                count_peer("peer_counts", peer, key)
-                track_document(self.command, self.path, body, status, peer)
-                if persisted_application_create(self.command, self.path, status):
-                    traffic = STATE.setdefault("traffic", {})
-                    traffic["kubernetes_application_creates"] = traffic.get("kubernetes_application_creates", 0) + 1
-                if self.command == "PATCH" and "/configmaps/" in self.path:
-                    try:
-                        document = json.loads(json.loads(body).get("data", {}).get("workload-identity.json", "{}"))
-                        activation = document.get("authenticationActivation")
-                        if document.get("schemaVersion") == "hanko.sh/workload-runtime/v1alpha1" and activation in ("ManagedSeparately", "Federated"):
-                            phases = STATE.setdefault("metadata_activations", {}).setdefault(key, {})
-                            phases[activation] = phases.get(activation, 0) + 1
-                    except (ValueError, TypeError):
-                        pass
+            if self.command in WRITES and 200 <= status < 300:
+                record_accepted_write(self.command, self.path, body, status, peer)
             if selected:
                 STATE.update({"triggered": True, "blocked": True, "upstream_status": status})
         if selected and rule["action"] == "lost-ack":
