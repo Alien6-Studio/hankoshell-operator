@@ -117,6 +117,21 @@ def document_summary(result, label, document, current, self_reference, resource_
                                     for name in ("scopes", "resources", "policies", "permissions")}
 
 
+def journal_objects(current, fallback):
+    try:
+        journal = json.loads(current.get("attributes", {}).get(HANKO_SH_RESOURCE_SERVER_OWNERSHIP, "{}"))
+        return journal.get("objects", {})
+    except (ValueError, TypeError, AttributeError):
+        return fallback
+
+
+def journal_coverage(recorded, values):
+    owned = {value.get("id") for value in recorded if isinstance(value, dict) and isinstance(value.get("id"), str)}
+    live = {value.get("id") or value.get("_id") for value in values if isinstance(value, dict)
+            and isinstance(value.get("id") or value.get("_id"), str)}
+    return {"recorded": len(owned), "recorded_missing_live": len(owned - live), "live_unrecorded": len(live - owned)}
+
+
 def ownership_summary(current, kind, uid, resource_uid):
     """Fixed booleans/counts only; no native values or private representations."""
     attrs = current.get("attributes", {})
@@ -620,76 +635,74 @@ class Delegation(installed.Installed):
                 "keycloak_version", "kubernetes_version", "complete", "publishable", "started_at", "completed_at", "checks", "recovery", "ha_recovery", "initial_convergence_seconds", "revocation_seconds", "keycloak_profiles", "hub_payloads_inspected", "limits", "active_phase", "failure_ownership")
         return {key: self.report[key] for key in (*keys, "agentic", "child_execution_coverage") if key in self.report}
 
+    def diagnostic_kube(self, state, kind, name):
+        if time.monotonic() >= state["deadline"]:
+            raise ValueError()
+        raw = system.diagnostics.bounded_command([str(self.args.kubectl), "--kubeconfig", str(self.config),
+            "--request-timeout=2s", "get", kind, name, "-n", "auth", "-o", "json"], 2)
+        return json.loads(raw)["metadata"]["uid"]
+
+    def diagnostic_token(self):
+        fields = {"client_id": "admin-cli", "grant_type": "password", "username": "fixture-admin", "password": self.password}
+        request = Request(self.endpoint + "/realms/master/protocol/openid-connect/token", data=urlencode(fields).encode())
+        with urlopen(request, context=self.http, timeout=2) as response:
+            raw = response.read(65_537)
+        if len(raw) > 65_536:
+            raise ValueError()
+        token = json.loads(raw)["access_token"]
+        if not isinstance(token, str) or not token:
+            raise ValueError()
+        self.sensitive.append(token)
+        return token
+
+    def diagnostic_get(self, state, path):
+        if time.monotonic() >= state["deadline"]:
+            raise ValueError()
+        if state["token"] is None:
+            state["token"] = self.diagnostic_token()
+        request = Request(self.endpoint + path, headers={"Authorization": "Bearer " + state["token"]})
+        with urlopen(request, context=self.http, timeout=2) as response:
+            raw = response.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise ValueError()
+        return json.loads(raw)
+
+    def diagnostic_clients(self, state, snapshot, resource_uid, by_name):
+        audience_objects = {}
+        for name, kind, resource in [("installed-api", "HankoApplication", "hankoapplication"),
+                                      *((name, "HankoServiceAccount", "hankoserviceaccount") for name in IDENTITIES)]:
+            uid = self.diagnostic_kube(state, resource, name)
+            identifier = by_name[name]
+            if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", identifier):
+                raise ValueError()
+            current = self.diagnostic_get(state, ADMIN_REALMS_MANAGED_CLIENTS + quote(identifier, safe=""))
+            summary = ownership_summary(current, kind, uid, resource_uid)
+            summary["native_id_matches"] = current.get("id") == identifier
+            snapshot["clients"].append(summary)
+            if name == "installed-api":
+                audience_objects = journal_objects(current, audience_objects)
+        return audience_objects
+
     def capture_ownership_failure(self):
         # Best effort, read-only, <=25 seconds plus a final token/read pair
         # (<=4 seconds). Diagnostic failures never replace the original error.
         snapshot = {"complete": False, "clients": [], "native_counts": {}, "journal_coverage": {}}
         self.report["failure_ownership"] = snapshot
-        deadline = time.monotonic() + 25
-        diagnostic_token = None
-
-        def kube(kind, name):
-            if time.monotonic() >= deadline:
-                raise ValueError()
-            raw = system.diagnostics.bounded_command([str(self.args.kubectl), "--kubeconfig", str(self.config),
-                "--request-timeout=2s", "get", kind, name, "-n", "auth", "-o", "json"], 2)
-            return json.loads(raw)["metadata"]["uid"]
-
-        def get(path):
-            nonlocal diagnostic_token
-            if time.monotonic() >= deadline:
-                raise ValueError()
-            if diagnostic_token is None:
-                fields = {"client_id": "admin-cli", "grant_type": "password", "username": "fixture-admin", "password": self.password}
-                request = Request(self.endpoint + "/realms/master/protocol/openid-connect/token", data=urlencode(fields).encode())
-                with urlopen(request, context=self.http, timeout=2) as response:
-                    raw = response.read(65_537)
-                if len(raw) > 65_536:
-                    raise ValueError()
-                diagnostic_token = json.loads(raw)["access_token"]
-                if not isinstance(diagnostic_token, str) or not diagnostic_token:
-                    raise ValueError()
-                self.sensitive.append(diagnostic_token)
-            request = Request(self.endpoint + path, headers={"Authorization": "Bearer " + diagnostic_token})
-            with urlopen(request, context=self.http, timeout=2) as response:
-                raw = response.read(1_048_577)
-            if len(raw) > 1_048_576:
-                raise ValueError()
-            return json.loads(raw)
-
+        state = {"deadline": time.monotonic() + 25, "token": None}
         try:
-            resource_uid = kube("hankoresourceserver", "installed-server")
-            clients = get("/admin/realms/managed/clients?first=0&max=100")
+            resource_uid = self.diagnostic_kube(state, "hankoresourceserver", "installed-server")
+            clients = self.diagnostic_get(state, "/admin/realms/managed/clients?first=0&max=100")
             if not isinstance(clients, list) or len(clients) >= 100:
                 raise ValueError()
             by_name = {value["clientId"]: value["id"] for value in clients}
-            audience_objects = {}
-            for name, kind, resource in [("installed-api", "HankoApplication", "hankoapplication"),
-                                          *((name, "HankoServiceAccount", "hankoserviceaccount") for name in IDENTITIES)]:
-                uid = kube(resource, name)
-                identifier = by_name[name]
-                if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", identifier):
-                    raise ValueError()
-                current = get(ADMIN_REALMS_MANAGED_CLIENTS + quote(identifier, safe=""))
-                summary = ownership_summary(current, kind, uid, resource_uid)
-                summary["native_id_matches"] = current.get("id") == identifier
-                snapshot["clients"].append(summary)
-                if name == "installed-api":
-                    try:
-                        journal = json.loads(current.get("attributes", {}).get(HANKO_SH_RESOURCE_SERVER_OWNERSHIP, "{}"))
-                        audience_objects = journal.get("objects", {})
-                    except (ValueError, TypeError, AttributeError):
-                        pass
+            audience_objects = self.diagnostic_clients(state, snapshot, resource_uid, by_name)
             audience = quote(by_name["installed-api"], safe="")
             for name, key in (("scope", "scopes"), ("resource", "resources"), ("policy", "policies"), ("permission", "permissions")):
-                values = get(f"/admin/realms/managed/clients/{audience}/authz/resource-server/{name}?first=0&max=100")
+                values = self.diagnostic_get(state, f"/admin/realms/managed/clients/{audience}/authz/resource-server/{name}?first=0&max=100")
                 if not isinstance(values, list) or len(values) >= 100:
                     raise ValueError()
                 snapshot["native_counts"][name] = len(values)
-                owned = {value.get("id") for value in audience_objects.get(key, []) if isinstance(value, dict) and isinstance(value.get("id"), str)}
-                live = {value.get("id") or value.get("_id") for value in values if isinstance(value, dict)
-                        and isinstance(value.get("id") or value.get("_id"), str)}
-                snapshot["journal_coverage"][name] = {"recorded": len(owned), "recorded_missing_live": len(owned - live), "live_unrecorded": len(live - owned)}
+                snapshot["journal_coverage"][name] = journal_coverage(audience_objects.get(key, []), values)
             snapshot["complete"] = True
         except Exception:
             pass

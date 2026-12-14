@@ -120,6 +120,74 @@ def public_spec(fixture, aliases):
     return spec
 
 
+def check_organization_policies(policies, objects):
+    expected_groups = {value["status"]["groupID"] for value in objects}
+    if (len(policies) != 1 or {entry["id"] for entry in policies[0].get("groups", [])} != expected_groups
+            or len(policies[0].get("groups", [])) != len(expected_groups)
+            or any(entry.get("extendChildren") is not False for entry in policies[0]["groups"])
+            or policies[0].get("groupsClaim")):
+        raise ValueError("Installed organizational policy group contract differs")
+
+
+def check_structural_provenance(explanation, status):
+    paths = explanation["paths"]
+    if (explanation["source"] != "Applied" or explanation["sourcePlanHash"] != status["appliedPlanHash"]
+            or explanation["sourceGeneration"] != status["appliedGeneration"] or explanation["truncated"]
+            or not any(p["sourceKind"] == "organization" and p.get("organizationRef") == "root" and p["relationship"] == "direct" for p in paths)
+            or not any(p["sourceKind"] == "organization" and p.get("organizationRef") == "child" and p["relationship"] == "descendant" and p["ancestry"] == ["root", "child"] for p in paths)
+            or not any(p["sourceKind"] == "realm_role" and p["relationship"] == "generic" and not p.get("organizationRef") for p in paths)
+            or not any(p["sourceKind"] == "realm_role" and p.get("organizationRef") == "root" and p["relationship"] == "mapped_role" for p in paths)):
+        raise ValueError("Installed structural provenance differs")
+
+
+def configmap_create_denied(rules):
+    blocked, protected = [], False
+    for rule in rules:
+        if "" in rule.get("apiGroups", []) and "configmaps" in rule.get("resources", []) and "create" in rule.get("verbs", []):
+            protected = True
+            others = [resource for resource in rule["resources"] if resource != "configmaps"]
+            if others:
+                blocked.append({**rule, "resources": others})
+            blocked.append({**rule, "resources": ["configmaps"], "verbs": [verb for verb in rule["verbs"] if verb != "create"]})
+        else:
+            blocked.append(rule)
+    if not protected:
+        raise ValueError("Lifecycle fixture cannot establish its ConfigMap create denial")
+    return blocked
+
+
+def check_clone_children(operation, snapshot, snapshot_before, target, imported, source):
+    steps = {step["name"]: step for step in operation["status"]["steps"]}
+    if (set(steps) != {"Snapshot", "CreateTarget", "ImportConfig", "Validate"}
+            or any(step["status"] != "Done" for step in steps.values())
+            or operation["status"].get("instanceUID") != source["metadata"]["uid"]
+            or operation["status"].get("startedGeneration") != operation["metadata"]["generation"]
+            or not any(c.get("type") == "Completed" and c.get("status") == "True"
+                       and c.get("observedGeneration") == operation["metadata"]["generation"] for c in operation["status"].get("conditions", []))
+            or snapshot["metadata"]["uid"] != snapshot_before["metadata"]["uid"]
+            or steps["Snapshot"].get("childUID") != snapshot["metadata"]["uid"]
+            or steps["CreateTarget"].get("childUID") != target["metadata"]["uid"]
+            or steps["ImportConfig"].get("childUID") != imported["metadata"]["uid"]):
+        raise ValueError("Installed Clone did not preserve exact durable child identities")
+
+
+def check_clone_capture(capture, snapshot, realm):
+    if (capture["metadata"]["uid"] != snapshot["status"].get("configMapUID") or capture.get("immutable") is not True
+            or hashlib.sha256(capture["data"]["snapshot.json"].encode()).hexdigest() != snapshot["status"].get("configHash")
+            or [item["metadata"]["name"] for item in json.loads(capture["data"]["snapshot.json"]).get("realms", [])] != [realm]):
+        raise ValueError("Installed Clone did not validate its immutable configuration capture")
+
+
+def check_clone_target(target, imported, source):
+    if (target["spec"]["mode"] != "external" or target.get("status", {}).get("phase") != "Ready" or target["spec"]["adminRef"] != source["spec"]["adminRef"]
+            or target["spec"]["tlsCARef"] != source["spec"]["tlsCARef"] or target["spec"].get("hardenMasterRealm", False)
+            or not any(c.get("type") == "AdminAPIReachable" and c.get("status") == "True"
+                       and c.get("observedGeneration") == target["metadata"]["generation"] for c in target.get("status", {}).get("conditions", []))
+            or imported["status"].get("phase") != "Done" or not imported["status"].get("coverage", {}).get("complete")
+            or imported["status"]["coverage"].get("truncated", False)):
+        raise ValueError("Installed Clone did not retain verified TLS and complete provider observation")
+
+
 class System:
     def __init__(self, args, private):
         self.args, self.private = args, private
@@ -429,12 +497,7 @@ class System:
             if result != expected:
                 raise ValueError("Operator Kubernetes namespace boundary differs")
 
-    def standalone_organizations(self):
-        # Isolate the existing optional group/organization profile. The common
-        # operator's user/IdP denial checks and credentials remain unchanged.
-        realm, namespace = "organization-target", "org-auth"
-        credential = secrets.token_hex(32)
-        self.sensitive.append(credential)
+    def organization_provider(self, realm, credential):
         self.api("POST", ADMIN_REALMS_2, {"realm": realm, "enabled": True})
         self.api("POST", f"/admin/realms/{realm}/roles", {"name": "reader"})
         self.api("POST", f"/admin/realms/{realm}/clients", {"clientId": "organization-app", "enabled": True, "publicClient": True})
@@ -455,6 +518,9 @@ class System:
                      f"/admin/realms/{realm}/identity-provider/instances"):
             self.api("GET", path, token=constrained, expected=(403,))
         self.api("POST", ADMIN_REALMS_2, {"realm": "organization-denied"}, token=constrained, expected=(403,))
+        return app
+
+    def install_organization_operator(self, namespace, credential):
         self.apply_approved({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace, "labels": {
             POD_SECURITY_KUBERNETES_IO_ENFORCE: "restricted", POD_SECURITY_KUBERNETES_IO_ENFORCE_VERSION: V1_37}}},
             self.secret("operator-credentials", {"client-id": "organization-operator", "client-secret": credential}, namespace),
@@ -476,17 +542,18 @@ class System:
                 or "HANKO_API_URL" in env or "HANKO_API_TOKEN" in env):
             raise ValueError("Installed standalone projection/image contract differs")
 
-        def organization_ready(name):
-            value = self.get("hankoorganization", name, namespace)
-            status, generation = value.get("status", {}), value["metadata"]["generation"]
-            conditions = {condition["type"]: condition for condition in status.get("conditions", [])}
-            return (status.get("phase") == "Ready" and status.get("observedGeneration") == generation
-                    and status.get("groupID") and not status.get("positionID")
-                    and all(conditions.get(kind, {}).get("status") == outcome
-                            and conditions[kind].get("reason") == reason
-                            and conditions[kind].get("observedGeneration") == generation
-                            for kind, outcome, reason in (("Synced", "True", "Reconciled"), ("Projection", "Unknown", "Disabled"))))
+    def organization_ready(self, name, namespace):
+        value = self.get("hankoorganization", name, namespace)
+        status, generation = value.get("status", {}), value["metadata"]["generation"]
+        conditions = {condition["type"]: condition for condition in status.get("conditions", [])}
+        return (status.get("phase") == "Ready" and status.get("observedGeneration") == generation
+                and status.get("groupID") and not status.get("positionID")
+                and all(conditions.get(kind, {}).get("status") == outcome
+                        and conditions[kind].get("reason") == reason
+                        and conditions[kind].get("observedGeneration") == generation
+                        for kind, outcome, reason in (("Synced", "True", "Reconciled"), ("Projection", "Unknown", "Disabled"))))
 
+    def organization_hierarchy(self, realm, namespace, app):
         for name, parent in (("root", ""), ("child", "root")):
             desired = {"realmRef": realm, "name": name, "roles": ["reader"],
                        "clientRoles": [{"client": "organization-app", "roles": ["access"]}]}
@@ -497,7 +564,7 @@ class System:
             self.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoOrganization",
                         "metadata": {"name": name, "namespace": namespace}, "spec": desired})
         for name in ("root", "child"):
-            wait("installed standalone organization " + name, lambda name=name: organization_ready(name))
+            wait("installed standalone organization " + name, lambda name=name: self.organization_ready(name, namespace))
         objects = [self.get("hankoorganization", name, namespace) for name in ("root", "child")]
         for value, path in zip(objects, ("/root", "/root/child")):
             group_id = value["status"]["groupID"]
@@ -513,6 +580,19 @@ class System:
         if (native["alias"] != "system-organization" or native.get("attributes", {}).get("hanko.sh/organization-uid") != [objects[0]["metadata"]["uid"]]
                 or {domain["name"] for domain in native.get("domains", [])} != {"company.invalid"}):
             raise ValueError("Installed root Organization alias/domains/UID differs")
+        return objects, native_id
+
+    def organization_grant_current(self, namespace):
+        value = self.get("hankoresourceserver", "organization-server", namespace)
+        status = value.get("status", {})
+        return (status.get("phase") == "Ready" and status.get("appliedGeneration") == value["metadata"]["generation"]
+                and status.get("appliedPlanHash") == status.get("evaluatedPlanHash")
+                and status.get("observationComplete") is True and status.get("driftState") == "InSync"
+                and status.get("capabilities", {}).get("organizationPrincipals") is True
+                and status.get("capabilities", {}).get("organizationDescendants") is True
+                and status.get("authorizationExplanation", {}).get("complete") is True)
+
+    def organization_grant(self, realm, namespace, objects):
         # Exercise organizational grants with the already-installed exact image.
         # This process also provisions organizations, so it retains the separate
         # existing organization-writer profile. The two-version suite qualifies
@@ -529,34 +609,12 @@ class System:
                              "scopes": [{"name": "read"}], "resources": [{"name": "invoice", "scopes": ["read"]}],
                              "permissions": [{"name": "invoice-read", "scopes": ["read"], "resources": ["invoice"],
                                               "principals": [{"kind": "organization", "ref": "root", "includeDescendants": True}, {"kind": "realm_role", "ref": "reader"}]}]}})
-        def grant_current():
-            value = self.get("hankoresourceserver", "organization-server", namespace)
-            status = value.get("status", {})
-            return (status.get("phase") == "Ready" and status.get("appliedGeneration") == value["metadata"]["generation"]
-                    and status.get("appliedPlanHash") == status.get("evaluatedPlanHash")
-                    and status.get("observationComplete") is True and status.get("driftState") == "InSync"
-                    and status.get("capabilities", {}).get("organizationPrincipals") is True
-                    and status.get("capabilities", {}).get("organizationDescendants") is True
-                    and status.get("authorizationExplanation", {}).get("complete") is True)
-        wait("installed organizational current applied evidence", grant_current)
+        wait("installed organizational current applied evidence", lambda: self.organization_grant_current(namespace))
         resource_client = self.client(realm, "system-organization-api")
-        policies = self.api("GET", f'/admin/realms/{realm}/clients/{resource_client["id"]}/authz/resource-server/policy/group')
-        expected_groups = {value["status"]["groupID"] for value in objects}
-        if (len(policies) != 1 or {entry["id"] for entry in policies[0].get("groups", [])} != expected_groups
-                or len(policies[0].get("groups", [])) != len(expected_groups)
-                or any(entry.get("extendChildren") is not False for entry in policies[0]["groups"])
-                or policies[0].get("groupsClaim")):
-            raise ValueError("Installed organizational policy group contract differs")
+        check_organization_policies(self.api("GET", f'/admin/realms/{realm}/clients/{resource_client["id"]}/authz/resource-server/policy/group'), objects)
         explanation = self.get("hankoresourceserver", "organization-server", namespace)["status"]["authorizationExplanation"]
         status = self.get("hankoresourceserver", "organization-server", namespace)["status"]
-        paths = explanation["paths"]
-        if (explanation["source"] != "Applied" or explanation["sourcePlanHash"] != status["appliedPlanHash"]
-                or explanation["sourceGeneration"] != status["appliedGeneration"] or explanation["truncated"]
-                or not any(p["sourceKind"] == "organization" and p.get("organizationRef") == "root" and p["relationship"] == "direct" for p in paths)
-                or not any(p["sourceKind"] == "organization" and p.get("organizationRef") == "child" and p["relationship"] == "descendant" and p["ancestry"] == ["root", "child"] for p in paths)
-                or not any(p["sourceKind"] == "realm_role" and p["relationship"] == "generic" and not p.get("organizationRef") for p in paths)
-                or not any(p["sourceKind"] == "realm_role" and p.get("organizationRef") == "root" and p["relationship"] == "mapped_role" for p in paths)):
-            raise ValueError("Installed structural provenance differs")
+        check_structural_provenance(explanation, status)
         encoded = json.dumps(explanation)
         if any(word in encoded for word in ("username", "email", "password", "access_token", "client_secret")):
             raise ValueError("Installed explanation exported subject or credential data")
@@ -564,6 +622,18 @@ class System:
         journal = json.loads(resource_client.get("attributes", {}).get(HANKO_SH_RESOURCE_SERVER_OWNERSHIP, "{}"))
         if (journal.get("ownerUID") != server_uid or len(journal.get("objects", {}).get("policies", [])) != 2):
             raise ValueError("Installed organization grant journal differs")
+        return resource_client
+
+    def standalone_organizations(self):
+        # Isolate the existing optional group/organization profile. The common
+        # operator's user/IdP denial checks and credentials remain unchanged.
+        realm, namespace = "organization-target", "org-auth"
+        credential = secrets.token_hex(32)
+        self.sensitive.append(credential)
+        app = self.organization_provider(realm, credential)
+        self.install_organization_operator(namespace, credential)
+        objects, native_id = self.organization_hierarchy(realm, namespace, app)
+        resource_client = self.organization_grant(realm, namespace, objects)
         self.kubectl("delete", "hankoresourceserver", "organization-server", "-n", namespace, WAIT_TRUE, TIMEOUT_120S)
         remaining_client = self.client(realm, "system-organization-api")
         if (remaining_client.get("authorizationServicesEnabled", False)
@@ -1010,6 +1080,53 @@ class System:
         self.kubectl("--as=lifecycle-fixture-administrator", "--as-group=system:masters",
                      "patch", kind, name, "-n", namespace, TYPE_MERGE, "-p", json.dumps(patch))
 
+    def lifecycle_blocked_snapshot(self, namespace):
+        operation = self.get("hankooperation", "clone", namespace)
+        step = next((s for s in operation.get("status", {}).get("steps", []) if s["name"] == "Snapshot"), {})
+        if not step.get("childUID"):
+            return False
+        snapshot = self.get("hankosnapshot", "op-clone-snap", namespace)
+        return (snapshot["metadata"]["uid"] == step["childUID"] and snapshot.get("status", {}).get("intentHash")
+                and not snapshot["status"].get("configMapUID") and snapshot["status"].get("phase") == "Running")
+
+    def lifecycle_clone_complete(self, namespace):
+        phase = self.get("hankooperation", "clone", namespace).get("status", {}).get("phase")
+        if phase == "Failed":
+            raise ValueError("Installed Clone failed before complete provider verification")
+        return phase == "Done"
+
+    def lifecycle_foreign(self, namespace, source):
+        # Existing aliases remain foreign even when their connection spec matches.
+        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"name": "foreign", "namespace": namespace}, "spec": source["spec"]})
+        foreign = self.get("hankokeycloakinstance", "foreign", namespace)
+        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoOperation", "metadata": {"name": "foreign", "namespace": namespace},
+                    "spec": {"type": "Clone", "instanceRef": "source", "snapshotBefore": False, "clone": {"targetName": "foreign"}}})
+        self.approve_lifecycle("hankooperation", "foreign", namespace)
+        wait("installed Clone refuses foreign target", lambda: self.get("hankooperation", "foreign", namespace).get("status", {}).get("phase") == "Failed")
+        current = self.get("hankokeycloakinstance", "foreign", namespace)
+        if (current["metadata"]["uid"] != foreign["metadata"]["uid"] or current["spec"] != foreign["spec"]
+                or current["metadata"].get("ownerReferences") or self.exists("hankoimport", "op-foreign-import", namespace)):
+            raise ValueError("Installed Clone took ownership of a foreign alias")
+
+    def lifecycle_incomplete(self, namespace, realm):
+        credential = self.adoption_identity("lifecycle-incomplete-reader", realm, ["view-realm", "view-clients", "view-users"])
+        token = self.access_token({"client_id": "lifecycle-incomplete-reader", "client_secret": credential, "grant_type": "client_credentials"})
+        self.api("GET", f"/admin/realms/{realm}/identity-provider/instances", token=token, expected=(403,))
+        self.apply(self.secret("incomplete-inventory", {"HANKO_KEYCLOAK_URL": HTTPS_KEYCLOAK_AUTH_SVC_8443,
+            "HANKO_KC_CLIENT_ID": "lifecycle-incomplete-reader", "HANKO_KC_CLIENT_SECRET": credential}, namespace),
+            {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"name": "incomplete-source", "namespace": namespace},
+             "spec": {"mode": "external", "adminRef": {"name": "incomplete-inventory"}, "tlsCARef": "operator-ca"}},
+            {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoOperation", "metadata": {"name": "incomplete", "namespace": namespace},
+             "spec": {"type": "Clone", "instanceRef": "incomplete-source", "snapshotBefore": False, "clone": {"targetName": "incomplete-alias"}}})
+        self.approve_lifecycle("hankooperation", "incomplete", namespace)
+        wait("installed Clone propagates a real denied inventory read", lambda: self.get("hankooperation", "incomplete", namespace).get("status", {}).get("phase") == "Failed", 180)
+        failed = self.get("hankooperation", "incomplete", namespace)["status"]
+        child = self.get("hankoimport", "op-incomplete-import", namespace)
+        if (child.get("status", {}).get("phase") != "Failed" or child["status"].get("coverage", {}).get("complete", False)
+                or not any(step["name"] == "ImportConfig" and step["status"] == "Failed" for step in failed["steps"])
+                or not any(c.get("type") == "Completed" and c.get("status") == "False" for c in failed.get("conditions", []))):
+            raise ValueError("Installed Clone reported success after incomplete provider discovery")
+
     def lifecycle_alias(self):
         """Exercise real Clone/configuration recovery with a read-only provider identity."""
         realm, namespace = "lifecycle-target", "lifecycle-auth"
@@ -1028,34 +1145,14 @@ class System:
         self.api("PUT", f'/admin/realms/{realm}/clients/{client_before["id"]}', {"enabled": False}, token=inventory_token, expected=(403,))
         deployment = namespace + "-operator"
         role = self.get("role", deployment, namespace)
-        blocked, protected = [], False
-        for rule in role["rules"]:
-            if "" in rule.get("apiGroups", []) and "configmaps" in rule.get("resources", []) and "create" in rule.get("verbs", []):
-                protected = True
-                others = [resource for resource in rule["resources"] if resource != "configmaps"]
-                if others:
-                    blocked.append({**rule, "resources": others})
-                blocked.append({**rule, "resources": ["configmaps"], "verbs": [verb for verb in rule["verbs"] if verb != "create"]})
-            else:
-                blocked.append(rule)
-        if not protected:
-            raise ValueError("Lifecycle fixture cannot establish its ConfigMap create denial")
+        blocked = configmap_create_denied(role["rules"])
         self.kubectl("patch", "role", deployment, "-n", namespace, TYPE_MERGE, "-p", json.dumps({"rules": blocked}))
         self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoOperation", "metadata": {"name": "clone", "namespace": namespace},
                     "spec": {"type": "Clone", "instanceRef": "source", "clone": {"targetName": "alias"}}})
 
         self.approve_lifecycle("hankooperation", "clone", namespace)
 
-        def blocked_snapshot():
-            operation = self.get("hankooperation", "clone", namespace)
-            step = next((s for s in operation.get("status", {}).get("steps", []) if s["name"] == "Snapshot"), {})
-            if not step.get("childUID"):
-                return False
-            snapshot = self.get("hankosnapshot", "op-clone-snap", namespace)
-            return (snapshot["metadata"]["uid"] == step["childUID"] and snapshot.get("status", {}).get("intentHash")
-                    and not snapshot["status"].get("configMapUID") and snapshot["status"].get("phase") == "Running")
-
-        wait("installed lifecycle durable checkpoint under real RBAC denial", blocked_snapshot)
+        wait("installed lifecycle durable checkpoint under real RBAC denial", lambda: self.lifecycle_blocked_snapshot(namespace))
         snapshot_before = self.get("hankosnapshot", "op-clone-snap", namespace)
         if self.exists("configmap", "snap-op-clone-snap-config", namespace):
             raise ValueError("Lifecycle fixture did not deny capture creation")
@@ -1064,71 +1161,19 @@ class System:
         self.kubectl("patch", "role", deployment, "-n", namespace, TYPE_MERGE, "-p", json.dumps({"rules": role["rules"]}))
         self.kubectl("scale", DEPLOYMENT + deployment, "-n", namespace, "--replicas=1")
         self.kubectl("rollout", "status", DEPLOYMENT + deployment, "-n", namespace, "--timeout=180s")
-        def clone_complete():
-            phase = self.get("hankooperation", "clone", namespace).get("status", {}).get("phase")
-            if phase == "Failed":
-                raise ValueError("Installed Clone failed before complete provider verification")
-            return phase == "Done"
-
-        wait("installed configuration alias Clone completion", clone_complete, 240)
+        wait("installed configuration alias Clone completion", lambda: self.lifecycle_clone_complete(namespace), 240)
         operation = self.get("hankooperation", "clone", namespace)
         snapshot = self.get("hankosnapshot", "op-clone-snap", namespace)
         target, imported = self.get("hankokeycloakinstance", "alias", namespace), self.get("hankoimport", "op-clone-import", namespace)
-        steps = {step["name"]: step for step in operation["status"]["steps"]}
-        if (set(steps) != {"Snapshot", "CreateTarget", "ImportConfig", "Validate"}
-                or any(step["status"] != "Done" for step in steps.values())
-                or operation["status"].get("instanceUID") != source["metadata"]["uid"]
-                or operation["status"].get("startedGeneration") != operation["metadata"]["generation"]
-                or not any(c.get("type") == "Completed" and c.get("status") == "True"
-                           and c.get("observedGeneration") == operation["metadata"]["generation"] for c in operation["status"].get("conditions", []))
-                or snapshot["metadata"]["uid"] != snapshot_before["metadata"]["uid"]
-                or steps["Snapshot"].get("childUID") != snapshot["metadata"]["uid"]
-                or steps["CreateTarget"].get("childUID") != target["metadata"]["uid"]
-                or steps["ImportConfig"].get("childUID") != imported["metadata"]["uid"]):
-            raise ValueError("Installed Clone did not preserve exact durable child identities")
+        check_clone_children(operation, snapshot, snapshot_before, target, imported, source)
         capture = self.get("configmap", snapshot["status"]["configMapRef"], namespace)
-        if (capture["metadata"]["uid"] != snapshot["status"].get("configMapUID") or capture.get("immutable") is not True
-                or hashlib.sha256(capture["data"]["snapshot.json"].encode()).hexdigest() != snapshot["status"].get("configHash")
-                or [item["metadata"]["name"] for item in json.loads(capture["data"]["snapshot.json"]).get("realms", [])] != [realm]):
-            raise ValueError("Installed Clone did not validate its immutable configuration capture")
-        if (target["spec"]["mode"] != "external" or target.get("status", {}).get("phase") != "Ready" or target["spec"]["adminRef"] != source["spec"]["adminRef"]
-                or target["spec"]["tlsCARef"] != source["spec"]["tlsCARef"] or target["spec"].get("hardenMasterRealm", False)
-                or not any(c.get("type") == "AdminAPIReachable" and c.get("status") == "True"
-                           and c.get("observedGeneration") == target["metadata"]["generation"] for c in target.get("status", {}).get("conditions", []))
-                or imported["status"].get("phase") != "Done" or not imported["status"].get("coverage", {}).get("complete")
-                or imported["status"]["coverage"].get("truncated", False)):
-            raise ValueError("Installed Clone did not retain verified TLS and complete provider observation")
+        check_clone_capture(capture, snapshot, realm)
+        check_clone_target(target, imported, source)
         for resource in ("hankosnapshots", "hankoimports"):
             if len(json.loads(self.kubectl("get", resource, "-n", namespace, "-o", "json"))["items"]) != 1:
                 raise ValueError("Installed Clone restart duplicated a child")
-        # Existing aliases remain foreign even when their connection spec matches.
-        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"name": "foreign", "namespace": namespace}, "spec": source["spec"]})
-        foreign = self.get("hankokeycloakinstance", "foreign", namespace)
-        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoOperation", "metadata": {"name": "foreign", "namespace": namespace},
-                    "spec": {"type": "Clone", "instanceRef": "source", "snapshotBefore": False, "clone": {"targetName": "foreign"}}})
-        self.approve_lifecycle("hankooperation", "foreign", namespace)
-        wait("installed Clone refuses foreign target", lambda: self.get("hankooperation", "foreign", namespace).get("status", {}).get("phase") == "Failed")
-        current = self.get("hankokeycloakinstance", "foreign", namespace)
-        if (current["metadata"]["uid"] != foreign["metadata"]["uid"] or current["spec"] != foreign["spec"]
-                or current["metadata"].get("ownerReferences") or self.exists("hankoimport", "op-foreign-import", namespace)):
-            raise ValueError("Installed Clone took ownership of a foreign alias")
-        credential = self.adoption_identity("lifecycle-incomplete-reader", realm, ["view-realm", "view-clients", "view-users"])
-        token = self.access_token({"client_id": "lifecycle-incomplete-reader", "client_secret": credential, "grant_type": "client_credentials"})
-        self.api("GET", f"/admin/realms/{realm}/identity-provider/instances", token=token, expected=(403,))
-        self.apply(self.secret("incomplete-inventory", {"HANKO_KEYCLOAK_URL": HTTPS_KEYCLOAK_AUTH_SVC_8443,
-            "HANKO_KC_CLIENT_ID": "lifecycle-incomplete-reader", "HANKO_KC_CLIENT_SECRET": credential}, namespace),
-            {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"name": "incomplete-source", "namespace": namespace},
-             "spec": {"mode": "external", "adminRef": {"name": "incomplete-inventory"}, "tlsCARef": "operator-ca"}},
-            {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoOperation", "metadata": {"name": "incomplete", "namespace": namespace},
-             "spec": {"type": "Clone", "instanceRef": "incomplete-source", "snapshotBefore": False, "clone": {"targetName": "incomplete-alias"}}})
-        self.approve_lifecycle("hankooperation", "incomplete", namespace)
-        wait("installed Clone propagates a real denied inventory read", lambda: self.get("hankooperation", "incomplete", namespace).get("status", {}).get("phase") == "Failed", 180)
-        failed = self.get("hankooperation", "incomplete", namespace)["status"]
-        child = self.get("hankoimport", "op-incomplete-import", namespace)
-        if (child.get("status", {}).get("phase") != "Failed" or child["status"].get("coverage", {}).get("complete", False)
-                or not any(step["name"] == "ImportConfig" and step["status"] == "Failed" for step in failed["steps"])
-                or not any(c.get("type") == "Completed" and c.get("status") == "False" for c in failed.get("conditions", []))):
-            raise ValueError("Installed Clone reported success after incomplete provider discovery")
+        self.lifecycle_foreign(namespace, source)
+        self.lifecycle_incomplete(namespace, realm)
         if self.api("GET", ADMIN_REALMS + realm) != provider_before or self.client(realm, "lifecycle-spa") != client_before:
             raise ValueError("Configuration alias Clone changed the provider")
 
