@@ -57,15 +57,15 @@ func readResourceServerAdoption(ctx context.Context, kube client.Client, reader 
 }
 
 func resourceServerCandidate(obj *api.HankoResourceServer, provider adoption.ProviderIdentity, state *resourceServerAdoptionState) *api.AdoptionCandidateStatus {
-	target := adoption.TargetIdentity{Kind: "HankoResourceServer", Namespace: obj.Namespace, Name: obj.Name, UID: string(obj.UID), Generation: obj.Generation, ImportRef: obj.Labels[importedByLabel], TenantRef: obj.Labels["hanko.sh/tenant"]}
+	target := adoption.TargetIdentity{Kind: "HankoResourceServer", Namespace: obj.Namespace, Name: obj.Name, UID: string(obj.UID), Generation: obj.Generation, ImportRef: obj.Labels[importedByLabel], TenantRef: obj.Labels[tenantScopeLabelKey]}
 	observation := adoption.Observation{Complete: true}
 	clientID := state.snapshot.Client.Application.ID
 	add := func(domain, id, name, field string, value adoption.Value) {
 		observation.Facts = append(observation.Facts, inventoryFact(domain, id, name, field, value))
 		provider.ObjectIDs = append(provider.ObjectIDs, id)
 	}
-	add("resource-server", clientID, obj.Spec.Audience, "owner", textValue("unmarked"))
-	add("resource-server", clientID, obj.Spec.Audience, "runtimeBindings", setValue([]string{state.references, "applicationUID/" + state.snapshot.ApplicationUID}))
+	add(rsDomainResourceServer, clientID, obj.Spec.Audience, "owner", textValue("unmarked"))
+	add(rsDomainResourceServer, clientID, obj.Spec.Audience, "runtimeBindings", setValue([]string{state.references, "applicationUID/" + state.snapshot.ApplicationUID}))
 	scopeNames, resourceNames, policyNames := map[string]string{}, map[string]string{}, map[string]string{}
 	for _, scope := range state.snapshot.Graph.Scopes {
 		scopeNames[scope.ID] = scope.Name
@@ -84,10 +84,10 @@ func resourceServerCandidate(obj *api.HankoResourceServer, provider adoption.Pro
 		for _, scope := range resource.Scopes {
 			ids = append(ids, scope.ID)
 		}
-		add("authorization-resource", resource.ID, resource.Name, "name", textValue(resource.DisplayName))
-		add("authorization-resource", resource.ID, resource.Name, "scopes", setValue(namedAuthorizationRefs(ids, scopeNames)))
-		add("authorization-resource", resource.ID, resource.Name, "uris", setValue(resource.URIs))
-		add("authorization-resource", resource.ID, resource.Name, "type", textValue(resource.Type))
+		add(rsDomainResource, resource.ID, resource.Name, "name", textValue(resource.DisplayName))
+		add(rsDomainResource, resource.ID, resource.Name, "scopes", setValue(namedAuthorizationRefs(ids, scopeNames)))
+		add(rsDomainResource, resource.ID, resource.Name, "uris", setValue(resource.URIs))
+		add(rsDomainResource, resource.ID, resource.Name, "type", textValue(resource.Type))
 	}
 	for _, policy := range state.snapshot.Graph.Policies {
 		principals := []string{}
@@ -98,21 +98,21 @@ func resourceServerCandidate(obj *api.HankoResourceServer, provider adoption.Pro
 			principals = append(principals, "client/"+id)
 		}
 		for _, group := range policy.Groups {
-			principals = append(principals, "group/"+group.ID+"/descendants="+boolText(group.ExtendChildren))
+			principals = append(principals, rsGroupPrefix+group.ID+rsDescendantsInfix+boolText(group.ExtendChildren))
 		}
-		add("authorization-policy", policy.ID, policy.Name, "principals", setValue(principals))
-		add("authorization-policy", policy.ID, policy.Name, "policies", setValue(policy.AssociatedPolicies))
-		add("authorization-policy", policy.ID, policy.Name, "logic", textValue(policy.Logic))
-		add("authorization-policy", policy.ID, policy.Name, "decisionStrategy", textValue(policy.DecisionStrategy))
-		add("authorization-policy", policy.ID, policy.Name, "type", textValue(policy.Type))
+		add(rsDomainPolicy, policy.ID, policy.Name, "principals", setValue(principals))
+		add(rsDomainPolicy, policy.ID, policy.Name, "policies", setValue(policy.AssociatedPolicies))
+		add(rsDomainPolicy, policy.ID, policy.Name, "logic", textValue(policy.Logic))
+		add(rsDomainPolicy, policy.ID, policy.Name, "decisionStrategy", textValue(policy.DecisionStrategy))
+		add(rsDomainPolicy, policy.ID, policy.Name, "type", textValue(policy.Type))
 	}
 	for _, permission := range state.snapshot.Graph.Permissions {
-		add("authorization-permission", permission.ID, permission.Name, "type", textValue(permission.Type))
-		add("authorization-permission", permission.ID, permission.Name, "logic", textValue(permission.Logic))
-		add("authorization-permission", permission.ID, permission.Name, "decisionStrategy", textValue(permission.DecisionStrategy))
-		add("authorization-permission", permission.ID, permission.Name, "scopes", setValue(namedAuthorizationRefs(permission.Scopes, scopeNames)))
-		add("authorization-permission", permission.ID, permission.Name, "resources", setValue(namedAuthorizationRefs(permission.Resources, resourceNames)))
-		add("authorization-permission", permission.ID, permission.Name, "policies", setValue(namedAuthorizationRefs(permission.Policies, policyNames)))
+		add(rsDomainPermission, permission.ID, permission.Name, "type", textValue(permission.Type))
+		add(rsDomainPermission, permission.ID, permission.Name, "logic", textValue(permission.Logic))
+		add(rsDomainPermission, permission.ID, permission.Name, "decisionStrategy", textValue(permission.DecisionStrategy))
+		add(rsDomainPermission, permission.ID, permission.Name, "scopes", setValue(namedAuthorizationRefs(permission.Scopes, scopeNames)))
+		add(rsDomainPermission, permission.ID, permission.Name, "resources", setValue(namedAuthorizationRefs(permission.Resources, resourceNames)))
+		add(rsDomainPermission, permission.ID, permission.Name, "policies", setValue(namedAuthorizationRefs(permission.Policies, policyNames)))
 	}
 	desired := resourceServerDesiredFacts(obj, state)
 	return candidateStatus(adoption.Build(target, provider, observation, desired))
@@ -130,62 +130,79 @@ func namedAuthorizationRefs(ids []string, names map[string]string) []string {
 	return values
 }
 
+// resourceServerFactSet accumulates the desired facts of one resource server.
+type resourceServerFactSet struct {
+	id    string
+	facts []adoption.Fact
+}
+
+func (s *resourceServerFactSet) add(domain, name, identity, field string, value adoption.Value) {
+	if identity == "" {
+		identity = s.id
+	}
+	s.facts = append(s.facts, inventoryFact(domain, identity, name, field, value))
+}
+
+func (s *resourceServerFactSet) addResource(resource keycloak.AuthorizationResource, resourceID string) {
+	s.add(rsDomainResource, resource.Name, resourceID, "name", textValue(resource.DisplayName))
+	s.add(rsDomainResource, resource.Name, resourceID, "scopes", setValue(resource.Scopes))
+	s.add(rsDomainResource, resource.Name, resourceID, "uris", setValue(resource.URIs))
+	s.add(rsDomainResource, resource.Name, resourceID, "type", textValue(resource.Type))
+}
+
+func (s *resourceServerFactSet) addPermission(permission keycloak.AuthorizationPermission, permissionID string) {
+	s.add(rsDomainPermission, permission.Name, permissionID, "type", textValue("scope"))
+	s.add(rsDomainPermission, permission.Name, permissionID, "logic", textValue("POSITIVE"))
+	s.add(rsDomainPermission, permission.Name, permissionID, "decisionStrategy", textValue("AFFIRMATIVE"))
+	s.add(rsDomainPermission, permission.Name, permissionID, "scopes", setValue(permission.Scopes))
+	s.add(rsDomainPermission, permission.Name, permissionID, "resources", setValue(permission.Resources))
+	principals := []string{}
+	for _, p := range permission.Principals {
+		principals = append(principals, p.Kind+"/"+p.Ref)
+		for _, g := range p.Groups {
+			principals = append(principals, rsGroupPrefix+g.ID+rsDescendantsInfix+boolText(g.ExtendChildren))
+		}
+	}
+	s.add(rsDomainPermission, permission.Name, permissionID, "principals", setValue(principals))
+}
+
+func (s *resourceServerFactSet) addDesiredPolicy(policy keycloak.InventoryAuthorizationPolicy) {
+	principals := []string{}
+	for _, role := range policy.Roles {
+		principals = append(principals, "role/"+role.ID+"/required="+boolText(role.Required))
+	}
+	for _, id := range policy.Clients {
+		principals = append(principals, "client/"+id)
+	}
+	for _, group := range policy.Groups {
+		principals = append(principals, rsGroupPrefix+group.ID+rsDescendantsInfix+boolText(group.ExtendChildren))
+	}
+	s.add(rsDomainDesiredPolicy, policy.Name, s.id, "principals", setValue(principals))
+	s.add(rsDomainDesiredPolicy, policy.Name, s.id, "type", textValue(policy.Type))
+	s.add(rsDomainDesiredPolicy, policy.Name, s.id, "logic", textValue(policy.Logic))
+	s.add(rsDomainDesiredPolicy, policy.Name, s.id, "decisionStrategy", textValue(policy.DecisionStrategy))
+}
+
 func resourceServerDesiredFacts(obj *api.HankoResourceServer, state *resourceServerAdoptionState) []adoption.Fact {
 	id := state.snapshot.Client.Application.ID
-	facts := []adoption.Fact{}
-	add := func(domain, name, identity, field string, value adoption.Value) {
-		if identity == "" {
-			identity = id
-		}
-		facts = append(facts, inventoryFact(domain, identity, name, field, value))
-	}
-	add("resource-server", obj.Spec.Audience, id, "mode", textValue(obj.Spec.Mode))
-	add("resource-server", obj.Spec.Audience, id, "importLatch", flagValue(isImported(obj.Labels)))
-	add("resource-server", obj.Spec.Audience, id, "realmRef", textValue(obj.Spec.RealmRef))
-	add("resource-server", obj.Spec.Audience, id, "name", textValue(obj.Spec.DisplayName))
+	set := &resourceServerFactSet{id: id, facts: []adoption.Fact{}}
+	set.add(rsDomainResourceServer, obj.Spec.Audience, id, "mode", textValue(obj.Spec.Mode))
+	set.add(rsDomainResourceServer, obj.Spec.Audience, id, "importLatch", flagValue(isImported(obj.Labels)))
+	set.add(rsDomainResourceServer, obj.Spec.Audience, id, "realmRef", textValue(obj.Spec.RealmRef))
+	set.add(rsDomainResourceServer, obj.Spec.Audience, id, "name", textValue(obj.Spec.DisplayName))
 	for _, scope := range state.model.Scopes {
-		add("authorization-scope", scope.Name, authorizationRefID(state.snapshot.Selected.Scopes, scope.Name), "description", textValue(scope.Description))
+		set.add("authorization-scope", scope.Name, authorizationRefID(state.snapshot.Selected.Scopes, scope.Name), "description", textValue(scope.Description))
 	}
 	for _, resource := range state.model.Resources {
-		resourceID := authorizationRefID(state.snapshot.Selected.Resources, resource.Name)
-		add("authorization-resource", resource.Name, resourceID, "name", textValue(resource.DisplayName))
-		add("authorization-resource", resource.Name, resourceID, "scopes", setValue(resource.Scopes))
-		add("authorization-resource", resource.Name, resourceID, "uris", setValue(resource.URIs))
-		add("authorization-resource", resource.Name, resourceID, "type", textValue(resource.Type))
+		set.addResource(resource, authorizationRefID(state.snapshot.Selected.Resources, resource.Name))
 	}
 	for _, permission := range state.model.Permissions {
-		permissionID := authorizationRefID(state.snapshot.Selected.Permissions, permission.Name)
-		add("authorization-permission", permission.Name, permissionID, "type", textValue("scope"))
-		add("authorization-permission", permission.Name, permissionID, "logic", textValue("POSITIVE"))
-		add("authorization-permission", permission.Name, permissionID, "decisionStrategy", textValue("AFFIRMATIVE"))
-		add("authorization-permission", permission.Name, permissionID, "scopes", setValue(permission.Scopes))
-		add("authorization-permission", permission.Name, permissionID, "resources", setValue(permission.Resources))
-		principals := []string{}
-		for _, p := range permission.Principals {
-			principals = append(principals, p.Kind+"/"+p.Ref)
-			for _, g := range p.Groups {
-				principals = append(principals, "group/"+g.ID+"/descendants="+boolText(g.ExtendChildren))
-			}
-		}
-		add("authorization-permission", permission.Name, permissionID, "principals", setValue(principals))
+		set.addPermission(permission, authorizationRefID(state.snapshot.Selected.Permissions, permission.Name))
 	}
 	for _, policy := range state.snapshot.DesiredPolicies {
-		principals := []string{}
-		for _, role := range policy.Roles {
-			principals = append(principals, "role/"+role.ID+"/required="+boolText(role.Required))
-		}
-		for _, id := range policy.Clients {
-			principals = append(principals, "client/"+id)
-		}
-		for _, group := range policy.Groups {
-			principals = append(principals, "group/"+group.ID+"/descendants="+boolText(group.ExtendChildren))
-		}
-		add("authorization-desired-policy", policy.Name, id, "principals", setValue(principals))
-		add("authorization-desired-policy", policy.Name, id, "type", textValue(policy.Type))
-		add("authorization-desired-policy", policy.Name, id, "logic", textValue(policy.Logic))
-		add("authorization-desired-policy", policy.Name, id, "decisionStrategy", textValue(policy.DecisionStrategy))
+		set.addDesiredPolicy(policy)
 	}
-	return facts
+	return set.facts
 }
 
 func authorizationRefID(refs []keycloak.AuthorizationManagedReference, name string) string {
@@ -195,6 +212,38 @@ func authorizationRefID(refs []keycloak.AuthorizationManagedReference, name stri
 		}
 	}
 	return ""
+}
+
+// acquisitionOutcome carries the terminal return values of an acquisition phase.
+type acquisitionOutcome struct {
+	handled bool
+	result  ctrl.Result
+	err     error
+}
+
+func (o *acquisitionOutcome) values() (bool, ctrl.Result, error) {
+	return o.handled, o.result, o.err
+}
+
+// resourceServerAcquisition holds the state of one adoption run.
+type resourceServerAcquisition struct {
+	r        *HankoResourceServerReconciler
+	reader   client.Reader
+	current  *api.HankoResourceServer
+	approval adoption.Approval
+	writer   *keycloak.Client
+	observer *keycloak.Client
+	before   *resourceServerAdoptionState
+	proof    adoption.Receipt
+}
+
+func (a *resourceServerAcquisition) outcome(ctx context.Context, candidate *api.AdoptionCandidateStatus, state, reason string) *acquisitionOutcome {
+	handled, result, err := adoptionResult(ctx, a.r.Client, a.current, candidate, a.approval, state, reason)
+	return &acquisitionOutcome{handled: handled, result: result, err: err}
+}
+
+func (a *resourceServerAcquisition) result(ctx context.Context, candidate *api.AdoptionCandidateStatus, state, reason string) (bool, ctrl.Result, error) {
+	return a.outcome(ctx, candidate, state, reason).values()
 }
 
 func (r *HankoResourceServerReconciler) reconcileResourceServerAcquisition(ctx context.Context, cached *api.HankoResourceServer, writer *keycloak.Client) (bool, ctrl.Result, error) {
@@ -215,14 +264,9 @@ func (r *HankoResourceServerReconciler) reconcileResourceServerAcquisition(ctx c
 	if err != nil {
 		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionApprovalRequired")
 	}
-	if writer != nil && (targetAdoptionMode(current) == ModeManage || approval.Requested) {
-		var app api.HankoApplication
-		if err := reader.Get(ctx, client.ObjectKey{Namespace: current.Namespace, Name: current.Spec.ApplicationRef}, &app); err != nil {
-			return true, ctrl.Result{}, err
-		}
-		if r.protectedBackingApplication(current, &app, writer) {
-			return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "ProtectedClient")
-		}
+	run := &resourceServerAcquisition{r: r, reader: reader, current: current, approval: approval, writer: writer}
+	if out := run.checkProtectedApplication(ctx); out != nil {
+		return out.values()
 	}
 	if targetAdoptionMode(current) == ModeManage {
 		return r.resourceServerManageGate(ctx, current, writer, approval)
@@ -230,60 +274,111 @@ func (r *HankoResourceServerReconciler) reconcileResourceServerAcquisition(ctx c
 	if !approval.Requested {
 		return false, ctrl.Result{}, nil
 	}
-	source, err := resolveAdoptionSource(ctx, reader, current)
-	if err != nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionIdentityChanged")
+	return run.acquire(ctx)
+}
+
+// checkProtectedApplication refuses to adopt through a protected backing client.
+func (a *resourceServerAcquisition) checkProtectedApplication(ctx context.Context) *acquisitionOutcome {
+	if a.writer == nil || (targetAdoptionMode(a.current) != ModeManage && !a.approval.Requested) {
+		return nil
 	}
-	observer, err := buildKCClientForInstance(ctx, reader, source, false)
-	if err != nil || writer == nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionIncomplete")
+	var app api.HankoApplication
+	if err := a.reader.Get(ctx, client.ObjectKey{Namespace: a.current.Namespace, Name: a.current.Spec.ApplicationRef}, &app); err != nil {
+		return &acquisitionOutcome{handled: true, err: err}
 	}
-	observer.RestrictToInventory()
-	before, err := readResourceServerAdoption(ctx, r.Client, reader, observer, current)
-	if err != nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionUnsupported")
+	if a.r.protectedBackingApplication(a.current, &app, a.writer) {
+		return a.outcome(ctx, nil, "Conflict", "ProtectedClient")
 	}
-	proof := adoption.Receipt{ContractVersion: adoption.Version, TargetKind: "HankoResourceServer", TargetUID: string(current.UID), CandidateHash: approval.CandidateHash}
-	existing, objects, err := observer.AuthorizationAdoptionReceipt(ctx, current.Spec.RealmRef, before.snapshot.Client.Application.ID, string(current.UID))
-	if err != nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionOwnershipConflict")
+	return nil
+}
+
+// acquire observes the provider, checks ownership and marks the adoption.
+func (a *resourceServerAcquisition) acquire(ctx context.Context) (bool, ctrl.Result, error) {
+	if out := a.observe(ctx); out != nil {
+		return out.values()
 	}
-	if existing == nil && objects.ResourceServerID != "" {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Verified", "AlreadyOwned")
-	}
-	if existing != nil && !reflect.DeepEqual(*existing, proof) {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionOwnershipConflict")
-	}
-	candidate := readTargetCandidate(ctx, r.Client, reader, current, true)
-	if reason := adoptionCandidateFailure(candidate, approval); reason != "" {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Conflict", reason)
+	existing, candidate, out := a.checkReceipt(ctx)
+	if out != nil {
+		return out.values()
 	}
 	if existing != nil {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Verified", "AdoptionVerified")
+		return a.result(ctx, candidate, "Verified", "AdoptionVerified")
 	}
-	fresh, err := readResourceServerAdoption(ctx, r.Client, reader, writer, current)
-	origin, originErr := adoptionEndpointOrigin(writer.BaseURL())
-	if err != nil || originErr != nil || origin != candidate.ProviderIdentity.Origin || !before.snapshot.SameSemantics(fresh.snapshot) || before.references != fresh.references || !acquisitionTargetUnchanged(ctx, reader, current) {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Conflict", "AdoptionIdentityChanged")
+	return a.markAndVerify(ctx, candidate)
+}
+
+// observe resolves the source and reads the provider state before any write.
+func (a *resourceServerAcquisition) observe(ctx context.Context) *acquisitionOutcome {
+	source, err := resolveAdoptionSource(ctx, a.reader, a.current)
+	if err != nil {
+		return a.outcome(ctx, nil, "Conflict", "AdoptionIdentityChanged")
 	}
-	candidate = readTargetCandidate(ctx, r.Client, reader, current, true)
-	if reason := adoptionCandidateFailure(candidate, approval); reason != "" {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Conflict", reason)
+	observer, err := buildKCClientForInstance(ctx, a.reader, source, false)
+	if err != nil || a.writer == nil {
+		return a.outcome(ctx, nil, "Conflict", "AdoptionIncomplete")
 	}
-	_ = writer.MarkAuthorizationAdoption(ctx, fresh.model, fresh.snapshot, proof)
-	after, err := readResourceServerAdoption(ctx, r.Client, reader, observer, current)
-	if err != nil || !before.snapshot.SameSemantics(after.snapshot) || before.references != after.references || !acquisitionTargetUnchanged(ctx, reader, current) {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Partial", "AdoptionPartial")
+	a.observer = observer
+	observer.RestrictToInventory()
+	a.before, err = readResourceServerAdoption(ctx, a.r.Client, a.reader, observer, a.current)
+	if err != nil {
+		return a.outcome(ctx, nil, "Conflict", "AdoptionUnsupported")
 	}
-	existing, objects, err = observer.AuthorizationAdoptionReceipt(ctx, current.Spec.RealmRef, after.snapshot.Client.Application.ID, string(current.UID))
-	if err != nil || existing == nil || !reflect.DeepEqual(*existing, proof) || !sameSelectedAuthorization(objects, after.snapshot.Selected) {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Partial", "AdoptionPartial")
+	a.proof = adoption.Receipt{ContractVersion: adoption.Version, TargetKind: "HankoResourceServer", TargetUID: string(a.current.UID), CandidateHash: a.approval.CandidateHash}
+	return nil
+}
+
+// checkReceipt compares the provider receipt with the proof and validates the
+// approved candidate.
+func (a *resourceServerAcquisition) checkReceipt(ctx context.Context) (*adoption.Receipt, *api.AdoptionCandidateStatus, *acquisitionOutcome) {
+	existing, objects, err := a.observer.AuthorizationAdoptionReceipt(ctx, a.current.Spec.RealmRef, a.before.snapshot.Client.Application.ID, string(a.current.UID))
+	if err != nil {
+		return nil, nil, a.outcome(ctx, nil, "Conflict", "AdoptionOwnershipConflict")
 	}
-	verified := readTargetCandidate(ctx, r.Client, reader, current, true)
-	if reason := adoptionCandidateFailure(verified, approval); reason != "" {
-		return adoptionResult(ctx, r.Client, current, verified, approval, "Partial", "AdoptionPartial")
+	if existing == nil && objects.ResourceServerID != "" {
+		return nil, nil, a.outcome(ctx, nil, "Verified", "AlreadyOwned")
 	}
-	return adoptionResult(ctx, r.Client, current, verified, approval, "Verified", "AdoptionVerified")
+	if existing != nil && !reflect.DeepEqual(*existing, a.proof) {
+		return nil, nil, a.outcome(ctx, nil, "Conflict", "AdoptionOwnershipConflict")
+	}
+	candidate := readTargetCandidate(ctx, a.r.Client, a.reader, a.current, true)
+	if reason := adoptionCandidateFailure(candidate, a.approval); reason != "" {
+		return nil, nil, a.outcome(ctx, candidate, "Conflict", reason)
+	}
+	return existing, candidate, nil
+}
+
+// markAndVerify re-reads the provider through the writer, writes the adoption
+// mark and verifies the result through the observer.
+func (a *resourceServerAcquisition) markAndVerify(ctx context.Context, candidate *api.AdoptionCandidateStatus) (bool, ctrl.Result, error) {
+	fresh, err := readResourceServerAdoption(ctx, a.r.Client, a.reader, a.writer, a.current)
+	origin, originErr := adoptionEndpointOrigin(a.writer.BaseURL())
+	if err != nil || originErr != nil || origin != candidate.ProviderIdentity.Origin || !a.before.snapshot.SameSemantics(fresh.snapshot) || a.before.references != fresh.references || !acquisitionTargetUnchanged(ctx, a.reader, a.current) {
+		return a.result(ctx, candidate, "Conflict", "AdoptionIdentityChanged")
+	}
+	candidate = readTargetCandidate(ctx, a.r.Client, a.reader, a.current, true)
+	if reason := adoptionCandidateFailure(candidate, a.approval); reason != "" {
+		return a.result(ctx, candidate, "Conflict", reason)
+	}
+	_ = a.writer.MarkAuthorizationAdoption(ctx, fresh.model, fresh.snapshot, a.proof)
+	return a.verifyMarked(ctx, candidate)
+}
+
+// verifyMarked confirms the provider carries the receipt and an unchanged
+// authorization model.
+func (a *resourceServerAcquisition) verifyMarked(ctx context.Context, candidate *api.AdoptionCandidateStatus) (bool, ctrl.Result, error) {
+	after, err := readResourceServerAdoption(ctx, a.r.Client, a.reader, a.observer, a.current)
+	if err != nil || !a.before.snapshot.SameSemantics(after.snapshot) || a.before.references != after.references || !acquisitionTargetUnchanged(ctx, a.reader, a.current) {
+		return a.result(ctx, candidate, "Partial", "AdoptionPartial")
+	}
+	existing, objects, err := a.observer.AuthorizationAdoptionReceipt(ctx, a.current.Spec.RealmRef, after.snapshot.Client.Application.ID, string(a.current.UID))
+	if err != nil || existing == nil || !reflect.DeepEqual(*existing, a.proof) || !sameSelectedAuthorization(objects, after.snapshot.Selected) {
+		return a.result(ctx, candidate, "Partial", "AdoptionPartial")
+	}
+	verified := readTargetCandidate(ctx, a.r.Client, a.reader, a.current, true)
+	if reason := adoptionCandidateFailure(verified, a.approval); reason != "" {
+		return a.result(ctx, verified, "Partial", "AdoptionPartial")
+	}
+	return a.result(ctx, verified, "Verified", "AdoptionVerified")
 }
 
 func sameSelectedAuthorization(a, b keycloak.AuthorizationManagedObjects) bool {

@@ -36,7 +36,7 @@ func snapshotHash(data []byte) string {
 }
 
 func snapshotIntentHash(snapshot *api.HankoSnapshot) string {
-	tenant, present := snapshot.Labels["hanko.sh/tenant"]
+	tenant, present := snapshot.Labels[tenantScopeLabelKey]
 	data, _ := json.Marshal(struct {
 		Spec             api.HankoSnapshotSpec
 		Tenant           string
@@ -51,7 +51,7 @@ func validateSnapshotCheckpoint(snapshot *api.HankoSnapshot, instance *api.Hanko
 	}
 	s := snapshot.Status
 	if s.IntentHash == "" {
-		if (s.Phase != "" && s.Phase != "Pending") || s.ConfigMapRef != "" || s.ConfigMapUID != "" || s.ConfigHash != "" || s.DBJobRef != "" || s.DBJobUID != "" || s.InstanceUID != "" || s.StartedGeneration != 0 {
+		if snapshotCheckpointStarted(s) {
 			return "snapshot checkpoint is incomplete or predates identity binding"
 		}
 		return ""
@@ -59,6 +59,18 @@ func validateSnapshotCheckpoint(snapshot *api.HankoSnapshot, instance *api.Hanko
 	if s.Phase != "Running" || s.IntentHash != snapshotIntentHash(snapshot) || s.StartedGeneration != snapshot.Generation || s.InstanceUID != string(instance.UID) {
 		return "snapshot intent or source identity changed after execution began"
 	}
+	return validateSnapshotChildCheckpoint(snapshot, s)
+}
+
+// snapshotCheckpointStarted reports whether a status without intent hash
+// already carries execution state.
+func snapshotCheckpointStarted(s api.HankoSnapshotStatus) bool {
+	return (s.Phase != "" && s.Phase != "Pending") || s.ConfigMapRef != "" || s.ConfigMapUID != "" || s.ConfigHash != "" || s.DBJobRef != "" || s.DBJobUID != "" || s.InstanceUID != "" || s.StartedGeneration != 0
+}
+
+// validateSnapshotChildCheckpoint checks the recorded child identities against
+// the intent of the snapshot.
+func validateSnapshotChildCheckpoint(snapshot *api.HankoSnapshot, s api.HankoSnapshotStatus) string {
 	if (s.ConfigMapUID == "") != (s.ConfigHash == "") || (s.ConfigMapUID == "") != (s.ConfigMapRef == "") || (s.DBJobUID == "") != (s.DBJobRef == "") {
 		return "snapshot child checkpoint is incomplete"
 	}
@@ -74,7 +86,7 @@ func snapshotChildMatches(snapshot *api.HankoSnapshot, child client.Object) bool
 		owner.UID == snapshot.UID && owner.Name == snapshot.Name && owner.Kind == "HankoSnapshot" && owner.APIVersion == api.GroupVersion.String() &&
 		child.GetDeletionTimestamp().IsZero() && child.GetNamespace() == snapshot.Namespace &&
 		snapshot.Status.IntentHash != "" && child.GetAnnotations()[snapshotIntentAnnotation] == snapshot.Status.IntentHash &&
-		child.GetLabels()["hanko.sh/tenant"] == snapshot.Labels["hanko.sh/tenant"]
+		child.GetLabels()[tenantScopeLabelKey] == snapshot.Labels[tenantScopeLabelKey]
 }
 
 // Recover the stored capture before enumerating live configuration: a retry must
@@ -86,31 +98,13 @@ func (r *HankoSnapshotReconciler) ensureSnapshotConfig(ctx context.Context, snap
 		return true, err
 	}
 	if errors.IsNotFound(err) {
-		if snapshot.Status.ConfigMapUID != "" {
-			return true, r.failSnapshot(ctx, snapshot, patch, snapshotFailure{"ConfigMapContractMismatch", "checkpointed configuration disappeared; inspect it before creating a new snapshot", "configuration missing"})
-		}
-		raw, err := r.snapshotPayload(ctx, snapshot)
-		if err != nil {
-			return true, err
-		}
-		cm.Immutable = boolPtr(true)
-		cm.Data = map[string]string{"snapshot.json": string(raw)}
-		cm.Annotations = map[string]string{snapshotIntentAnnotation: snapshot.Status.IntentHash, snapshotHashAnnotation: snapshotHash(raw)}
-		cm.Labels = map[string]string{"hanko.sh/tenant": snapshot.Labels["hanko.sh/tenant"]}
-		if err := controllerutil.SetControllerReference(snapshot, cm, r.Scheme); err != nil {
-			return true, r.failSnapshot(ctx, snapshot, patch, snapshotFailure{"OwnerRefError", err.Error(), "configuration owner reference"})
-		}
-		if err := checkLifecycleAuthority(ctx); err != nil {
-			return true, err
-		}
-		if err := r.Create(ctx, cm); err != nil {
+		if stop, err := r.createSnapshotConfig(ctx, snapshot, patch, cm); stop {
 			return true, err
 		}
 	}
 	raw := []byte(cm.Data["snapshot.json"])
 	digest := snapshotHash(raw)
-	if !snapshotChildMatches(snapshot, cm) || cm.Immutable == nil || !*cm.Immutable || len(cm.Data) != 1 || len(cm.BinaryData) != 0 || !snapshotPayloadInScope(snapshot, raw) || cm.Annotations[snapshotHashAnnotation] != digest ||
-		(snapshot.Status.ConfigMapUID != "" && (snapshot.Status.ConfigMapUID != string(cm.UID) || snapshot.Status.ConfigHash != digest)) {
+	if snapshotConfigMismatch(snapshot, cm, raw, digest) {
 		return true, r.failSnapshot(ctx, snapshot, patch, snapshotFailure{"ConfigMapContractMismatch", "existing configuration differs from this snapshot's ownership, identity or immutable content; inspect it manually", "configuration contract mismatch"})
 	}
 	if snapshot.Status.ConfigMapUID == "" {
@@ -121,6 +115,39 @@ func (r *HankoSnapshotReconciler) ensureSnapshotConfig(ctx context.Context, snap
 		}
 	}
 	return false, nil
+}
+
+// createSnapshotConfig captures the live configuration into the immutable
+// ConfigMap. A true stop reports that the reconcile must end with err.
+func (r *HankoSnapshotReconciler) createSnapshotConfig(ctx context.Context, snapshot *api.HankoSnapshot, patch client.Patch, cm *corev1.ConfigMap) (bool, error) {
+	if snapshot.Status.ConfigMapUID != "" {
+		return true, r.failSnapshot(ctx, snapshot, patch, snapshotFailure{"ConfigMapContractMismatch", "checkpointed configuration disappeared; inspect it before creating a new snapshot", "configuration missing"})
+	}
+	raw, err := r.snapshotPayload(ctx, snapshot)
+	if err != nil {
+		return true, err
+	}
+	cm.Immutable = boolPtr(true)
+	cm.Data = map[string]string{"snapshot.json": string(raw)}
+	cm.Annotations = map[string]string{snapshotIntentAnnotation: snapshot.Status.IntentHash, snapshotHashAnnotation: snapshotHash(raw)}
+	cm.Labels = map[string]string{tenantScopeLabelKey: snapshot.Labels[tenantScopeLabelKey]}
+	if err := controllerutil.SetControllerReference(snapshot, cm, r.Scheme); err != nil {
+		return true, r.failSnapshot(ctx, snapshot, patch, snapshotFailure{"OwnerRefError", err.Error(), "configuration owner reference"})
+	}
+	if err := checkLifecycleAuthority(ctx); err != nil {
+		return true, err
+	}
+	if err := r.Create(ctx, cm); err != nil {
+		return true, err
+	}
+	return false, nil
+}
+
+// snapshotConfigMismatch reports whether the stored configuration differs from
+// the ownership, identity or immutable content of the snapshot.
+func snapshotConfigMismatch(snapshot *api.HankoSnapshot, cm *corev1.ConfigMap, raw []byte, digest string) bool {
+	return !snapshotChildMatches(snapshot, cm) || cm.Immutable == nil || !*cm.Immutable || len(cm.Data) != 1 || len(cm.BinaryData) != 0 || !snapshotPayloadInScope(snapshot, raw) || cm.Annotations[snapshotHashAnnotation] != digest ||
+		(snapshot.Status.ConfigMapUID != "" && (snapshot.Status.ConfigMapUID != string(cm.UID) || snapshot.Status.ConfigHash != digest))
 }
 
 func snapshotObjectInScope(snapshot *api.HankoSnapshot, object client.Object) bool {

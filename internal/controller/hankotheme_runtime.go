@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -27,25 +28,43 @@ func (r *HankoThemeReconciler) validateThemeRuntime(ctx context.Context, namespa
 		if container.Name != "keycloak" {
 			continue
 		}
-		arguments := append(append([]string(nil), container.Command...), container.Args...)
-		for _, argument := range arguments {
-			for _, field := range strings.Fields(argument) {
-				flag := strings.Trim(field, "\"'();")
-				if flag == "--optimized" || flag == "--optimized=true" {
-					return fmt.Errorf("keycloak starts with --optimized: install the theme JAR in the Keycloak image before kc.sh build; live provider-PVC installation is unavailable")
-				}
-			}
+		if keycloakStartsOptimized(container) {
+			return fmt.Errorf("keycloak starts with --optimized: install the theme JAR in the Keycloak image before kc.sh build; live provider-PVC installation is unavailable")
 		}
-		for _, mount := range container.VolumeMounts {
-			// Jobs write the PVC root. A subPath mount would expose different
-			// bytes even if it names the same claim and provider directory.
-			if providerVolumes[mount.Name] && strings.TrimRight(mount.MountPath, "/") == strings.TrimRight(keycloakProvidersPath, "/") && mount.SubPath == "" && mount.SubPathExpr == "" {
-				providersMounted = true
-			}
+		if keycloakMountsProviders(container, providerVolumes) {
+			providersMounted = true
 		}
 	}
 	if !providersMounted {
 		return fmt.Errorf("the keycloak container must mount the root of theme PVC %q at %s without subPath; the built theme would otherwise be unavailable", pvcName, keycloakProvidersPath)
 	}
 	return nil
+}
+
+// keycloakStartsOptimized reports whether the container command line asks for
+// an optimized startup.
+func keycloakStartsOptimized(container corev1.Container) bool {
+	arguments := append(append([]string(nil), container.Command...), container.Args...)
+	for _, argument := range arguments {
+		for _, field := range strings.Fields(argument) {
+			flag := strings.Trim(field, "\"'();")
+			if flag == "--optimized" || flag == "--optimized=true" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// keycloakMountsProviders reports whether the container mounts the root of a
+// provider volume at the providers directory.
+func keycloakMountsProviders(container corev1.Container, providerVolumes map[string]bool) bool {
+	for _, mount := range container.VolumeMounts {
+		// Jobs write the PVC root. A subPath mount would expose different
+		// bytes even if it names the same claim and provider directory.
+		if providerVolumes[mount.Name] && strings.TrimRight(mount.MountPath, "/") == strings.TrimRight(keycloakProvidersPath, "/") && mount.SubPath == "" && mount.SubPathExpr == "" {
+			return true
+		}
+	}
+	return false
 }

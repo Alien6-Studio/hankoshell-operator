@@ -928,11 +928,7 @@ func (r *HankoTenantReconciler) registerTenantKeycloak(ctx context.Context, tena
 	}()
 	switch tenant.Spec.IsolationMode {
 	case "", "realm":
-		if r.fleetEnabled(tenant) {
-			r.Pool.Register(tenantKey, r.guardedFleetClient(tenant, r.Pool.Get("")))
-		} else {
-			r.Pool.RegisterShared(tenantKey)
-		}
+		r.registerRealmIsolation(tenant, tenantKey)
 		return "", nil
 	case "keycloak", "cluster":
 	default:
@@ -941,23 +937,9 @@ func (r *HankoTenantReconciler) registerTenantKeycloak(ctx context.Context, tena
 	if r.Pool == nil {
 		return "TenantClientUnavailable", fmt.Errorf("keycloak client registry is unavailable")
 	}
-	if tenant.Spec.KeycloakSecretRef == nil || tenant.Spec.KeycloakSecretRef.Name == "" {
-		return "KeycloakSecretRefMissing", fmt.Errorf("isolationMode %q requires keycloakSecretRef", tenant.Spec.IsolationMode)
-	}
-	var secret corev1.Secret
-	if err := r.tenantReader().Get(ctx, types.NamespacedName{Namespace: tenant.Namespace, Name: tenant.Spec.KeycloakSecretRef.Name}, &secret); err != nil {
-		return "KeycloakSecretReadFailed", fmt.Errorf("cannot read dedicated Keycloak credential Secret")
-	}
-	values := make([]string, 3)
-	for index, key := range []string{"HANKO_KEYCLOAK_URL", "HANKO_KC_CLIENT_ID", "HANKO_KC_CLIENT_SECRET"} {
-		if len(secret.Data[key]) == 0 {
-			return "KeycloakSecretReadFailed", fmt.Errorf("dedicated Keycloak credential Secret requires nonempty %s", key)
-		}
-		values[index] = string(secret.Data[key])
-	}
-	caPEM, customCA := secret.Data["ca.crt"]
-	if customCA && len(caPEM) == 0 {
-		return "KeycloakTransportInvalid", errors.New("dedicated Keycloak CA must be nonempty")
+	values, caPEM, reason, err := r.dedicatedKeycloakCredentials(ctx, tenant)
+	if err != nil {
+		return reason, err
 	}
 	kc, err := keycloak.NewForOperator(values[0], values[1], values[2], caPEM)
 	if err != nil {
@@ -974,6 +956,52 @@ func (r *HankoTenantReconciler) registerTenantKeycloak(ctx context.Context, tena
 	r.Pool.Register(tenantKey, kc)
 	log.FromContext(ctx).Info("registered dedicated Keycloak client", "tenantKey", tenantKey)
 	return "", nil
+}
+
+// registerRealmIsolation registers the shared client, behind the fleet guard
+// when the fleet is enabled.
+func (r *HankoTenantReconciler) registerRealmIsolation(tenant *hankoshv1alpha1.HankoTenant, tenantKey string) {
+	if r.fleetEnabled(tenant) {
+		r.Pool.Register(tenantKey, r.guardedFleetClient(tenant, r.Pool.Get("")))
+		return
+	}
+	r.Pool.RegisterShared(tenantKey)
+}
+
+// dedicatedKeycloakCredentials reads the URL, client identifier and secret of
+// the dedicated Keycloak, with the optional custom CA. A failure carries the
+// condition reason.
+func (r *HankoTenantReconciler) dedicatedKeycloakCredentials(ctx context.Context, tenant *hankoshv1alpha1.HankoTenant) ([]string, []byte, string, error) {
+	if tenant.Spec.KeycloakSecretRef == nil || tenant.Spec.KeycloakSecretRef.Name == "" {
+		return nil, nil, "KeycloakSecretRefMissing", fmt.Errorf("isolationMode %q requires keycloakSecretRef", tenant.Spec.IsolationMode)
+	}
+	var secret corev1.Secret
+	if err := r.tenantReader().Get(ctx, types.NamespacedName{Namespace: tenant.Namespace, Name: tenant.Spec.KeycloakSecretRef.Name}, &secret); err != nil {
+		return nil, nil, "KeycloakSecretReadFailed", fmt.Errorf("cannot read dedicated Keycloak credential Secret")
+	}
+	values := make([]string, 3)
+	for index, key := range []string{"HANKO_KEYCLOAK_URL", "HANKO_KC_CLIENT_ID", "HANKO_KC_CLIENT_SECRET"} {
+		if len(secret.Data[key]) == 0 {
+			return nil, nil, "KeycloakSecretReadFailed", fmt.Errorf("dedicated Keycloak credential Secret requires nonempty %s", key)
+		}
+		values[index] = string(secret.Data[key])
+	}
+	caPEM, customCA := secret.Data["ca.crt"]
+	if customCA && len(caPEM) == 0 {
+		return nil, nil, "KeycloakTransportInvalid", errors.New("dedicated Keycloak CA must be nonempty")
+	}
+	return values, caPEM, "", nil
+}
+
+// tenantRefusalRecorded reports whether the Synced condition already carries
+// this refusal for the current generation.
+func tenantRefusalRecorded(tenant *hankoshv1alpha1.HankoTenant, reason string) bool {
+	for _, c := range tenant.Status.Conditions {
+		if c.Type == "Synced" && c.Status == metav1.ConditionFalse && c.Reason == reason && c.ObservedGeneration == tenant.Generation {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *HankoTenantReconciler) setError(
@@ -994,12 +1022,7 @@ func (r *HankoTenantReconciler) setError(
 	r.quarantineMeshPolicyProjection(ctx, tenant)
 	tenant.Status.Phase = "Error"
 	tenant.Status.ObservedGeneration = tenant.Generation
-	changed := true
-	for _, c := range tenant.Status.Conditions {
-		if c.Type == "Synced" && c.Status == metav1.ConditionFalse && c.Reason == reason && c.ObservedGeneration == tenant.Generation {
-			changed = false
-		}
-	}
+	changed := !tenantRefusalRecorded(tenant, reason)
 	setTenantSyncedCondition(tenant, metav1.ConditionFalse, reason, err.Error())
 	if patchErr := r.Status().Patch(ctx, tenant, patch); patchErr != nil {
 		log.FromContext(ctx).Error(patchErr, "patch tenant status after error")

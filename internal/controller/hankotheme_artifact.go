@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/Alien6-Studio/hankoshell-operator/api/v1alpha1"
@@ -55,17 +56,31 @@ func (r *HankoTenantReconciler) themeArtifactSupport(ctx context.Context, namesp
 	if r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &deployment) != nil {
 		return fleetplan.Support{}
 	}
+	if providersMountClaims(&deployment, theme.Spec.KeycloakPVC) {
+		return fleetplan.Support{Capabilities: map[string]bool{"theme.install": true}, Permissions: map[string]bool{"theme.install": true}}
+	}
+	return fleetplan.Support{}
+}
+
+// providersMountClaims reports whether a container mounts the providers
+// directory from a volume backed by the claim.
+func providersMountClaims(deployment *appsv1.Deployment, claim string) bool {
 	for _, container := range deployment.Spec.Template.Spec.Containers {
 		for _, mount := range container.VolumeMounts {
-			if mount.MountPath != "/opt/keycloak/providers" {
-				continue
-			}
-			for _, volume := range deployment.Spec.Template.Spec.Volumes {
-				if volume.Name == mount.Name && volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == theme.Spec.KeycloakPVC {
-					return fleetplan.Support{Capabilities: map[string]bool{"theme.install": true}, Permissions: map[string]bool{"theme.install": true}}
-				}
+			if mount.MountPath == "/opt/keycloak/providers" && volumeUsesClaim(deployment.Spec.Template.Spec.Volumes, mount.Name, claim) {
+				return true
 			}
 		}
 	}
-	return fleetplan.Support{}
+	return false
+}
+
+// volumeUsesClaim reports whether the named volume is backed by the claim.
+func volumeUsesClaim(volumes []corev1.Volume, name, claim string) bool {
+	for _, volume := range volumes {
+		if volume.Name == name && volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == claim {
+			return true
+		}
+	}
+	return false
 }

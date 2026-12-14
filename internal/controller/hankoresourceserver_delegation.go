@@ -81,25 +81,32 @@ func validateDelegationReferences(ctx context.Context, reader client.Reader, obj
 		return err
 	}
 	for _, permission := range obj.Spec.Permissions {
-		for _, principal := range permission.Principals {
-			if err := validateDelegationGrantReference(ctx, reader, obj, &realm, principal); err != nil {
-				return err
-			}
-		}
-		if permission.Delegation == nil {
-			continue
-		}
-		actor, err := readDelegationIdentity(ctx, reader, obj, permission.Delegation.Actor)
-		if err != nil {
+		if err := validateDelegationPermissionReferences(ctx, reader, obj, &realm, permission); err != nil {
 			return err
 		}
-		subject, err := readDelegationIdentity(ctx, reader, obj, permission.Delegation.Subject)
-		if err != nil {
+	}
+	return nil
+}
+
+func validateDelegationPermissionReferences(ctx context.Context, reader client.Reader, obj *api.HankoResourceServer, realm *api.HankoRealm, permission api.AuthorizationPermission) error {
+	for _, principal := range permission.Principals {
+		if err := validateDelegationGrantReference(ctx, reader, obj, realm, principal); err != nil {
 			return err
 		}
-		if actor == subject {
-			return errors.New("delegation references resolve to the same provider identity")
-		}
+	}
+	if permission.Delegation == nil {
+		return nil
+	}
+	actor, err := readDelegationIdentity(ctx, reader, obj, permission.Delegation.Actor)
+	if err != nil {
+		return err
+	}
+	subject, err := readDelegationIdentity(ctx, reader, obj, permission.Delegation.Subject)
+	if err != nil {
+		return err
+	}
+	if actor == subject {
+		return errors.New("delegation references resolve to the same provider identity")
 	}
 	return nil
 }
@@ -137,7 +144,7 @@ func validateDelegationGrantReference(ctx context.Context, reader client.Reader,
 }
 
 func delegationReferenceCurrent(owner *api.HankoResourceServer, ref client.Object) bool {
-	return ref.GetUID() != "" && ref.GetNamespace() == owner.Namespace && ref.GetDeletionTimestamp().IsZero() && ref.GetLabels()["hanko.sh/tenant"] == owner.Labels["hanko.sh/tenant"]
+	return ref.GetUID() != "" && ref.GetNamespace() == owner.Namespace && ref.GetDeletionTimestamp().IsZero() && ref.GetLabels()[tenantScopeLabelKey] == owner.Labels[tenantScopeLabelKey]
 }
 
 func readDelegationIdentity(ctx context.Context, reader client.Reader, obj *api.HankoResourceServer, ref api.AuthorizationDelegationIdentity) (string, error) {

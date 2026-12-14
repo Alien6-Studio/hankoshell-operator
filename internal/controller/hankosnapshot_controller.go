@@ -113,9 +113,9 @@ func (r *HankoSnapshotReconciler) snapshotInstance(ctx context.Context, snapshot
 func (r *HankoSnapshotReconciler) snapshotPayload(ctx context.Context, snapshot *hankoshv1alpha1.HankoSnapshot) ([]byte, error) {
 	// An unlabelled snapshot belongs to the standalone scope, not every tenant
 	// in its namespace. Presence of an empty tenant label is also a distinct scope.
-	scope := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "hanko.sh/tenant", Operator: metav1.LabelSelectorOpDoesNotExist}}}
-	if tenant, present := snapshot.Labels["hanko.sh/tenant"]; present {
-		scope = &metav1.LabelSelector{MatchLabels: map[string]string{"hanko.sh/tenant": tenant}}
+	scope := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: tenantScopeLabelKey, Operator: metav1.LabelSelectorOpDoesNotExist}}}
+	if tenant, present := snapshot.Labels[tenantScopeLabelKey]; present {
+		scope = &metav1.LabelSelector{MatchLabels: map[string]string{tenantScopeLabelKey: tenant}}
 	}
 	selector, err := metav1.LabelSelectorAsSelector(scope)
 	if err != nil {
@@ -205,7 +205,7 @@ func (r *HankoSnapshotReconciler) createSnapshotJob(ctx context.Context, snapsho
 	}
 	job := r.buildPGDumpJob(jobName, snapshot)
 	job.Annotations = map[string]string{snapshotIntentAnnotation: snapshot.Status.IntentHash}
-	job.Labels = map[string]string{"hanko.sh/tenant": snapshot.Labels["hanko.sh/tenant"]}
+	job.Labels = map[string]string{tenantScopeLabelKey: snapshot.Labels[tenantScopeLabelKey]}
 	if err := controllerutil.SetControllerReference(snapshot, job, r.Scheme); err != nil {
 		return ctrl.Result{}, r.failSnapshot(ctx, snapshot, patch, snapshotFailure{"JobOwnerRefError", err.Error(), "job owner ref error"})
 	}

@@ -27,23 +27,33 @@ func organizationAdoptionPath(ctx context.Context, reader client.Reader, kc *key
 	return organizationLifecyclePath(ctx, reader, kc, org, false)
 }
 
-func organizationLifecyclePath(ctx context.Context, reader client.Reader, kc *keycloak.Client, org *api.HankoOrganization, deleting bool) (string, string, []string, error) {
+// organizationAncestry walks the parent chain of an organization and returns
+// the group names, leaf first, with the parent runtime bindings.
+func organizationAncestry(ctx context.Context, reader client.Reader, org *api.HankoOrganization, deleting bool) ([]string, []string, error) {
 	names := []string{org.Spec.Name}
 	bindings := []string{}
 	seen := map[string]bool{org.Name: true}
 	parentRef := org.Spec.ParentRef
 	for parentRef != "" {
 		if seen[parentRef] || len(names) > adoption.MaxDepth {
-			return "", "", nil, errAdoptionIdentity
+			return nil, nil, errAdoptionIdentity
 		}
 		seen[parentRef] = true
 		var parent api.HankoOrganization
 		if reader.Get(ctx, client.ObjectKey{Namespace: org.Namespace, Name: parentRef}, &parent) != nil || parent.UID == "" || !deleting && !parent.DeletionTimestamp.IsZero() || parent.Spec.RealmRef != org.Spec.RealmRef {
-			return "", "", nil, errAdoptionIdentity
+			return nil, nil, errAdoptionIdentity
 		}
 		bindings = append(bindings, string(parent.UID)+"/"+parent.Name)
 		names = append(names, parent.Spec.Name)
 		parentRef = parent.Spec.ParentRef
+	}
+	return names, bindings, nil
+}
+
+func organizationLifecyclePath(ctx context.Context, reader client.Reader, kc *keycloak.Client, org *api.HankoOrganization, deleting bool) (string, string, []string, error) {
+	names, bindings, err := organizationAncestry(ctx, reader, org, deleting)
+	if err != nil {
+		return "", "", nil, err
 	}
 	path := ""
 	for i := len(names) - 1; i >= 0; i-- {
@@ -63,21 +73,9 @@ func organizationLifecyclePath(ctx context.Context, reader client.Reader, kc *ke
 	return path, parentID, bindings, nil
 }
 
-func (r *HankoOrganizationReconciler) reconcileOrganizationObserve(ctx context.Context, org *api.HankoOrganization) (ctrl.Result, error) {
-	if controllerutil.ContainsFinalizer(org, orgFinalizerName) {
-		controllerutil.RemoveFinalizer(org, orgFinalizerName)
-		if err := r.Update(ctx, org); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: requeueImmediately}, nil
-	}
-	if !org.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
-	}
-	patch := client.MergeFrom(org.DeepCopy())
-	org.Status.AdoptionCandidate = refreshTargetCandidate(ctx, r.Client, r.organizationReader(), org)
-	org.Status.ObservedGeneration = org.Generation
-	setCondition(&org.Status.Conditions, "Projection", metav1.ConditionUnknown, "ObserveOnly", "Observe does not call the platform projection")
+// observeOrganizationProvider reads the group and native organization into the
+// status and returns the Synced condition reason and status.
+func (r *HankoOrganizationReconciler) observeOrganizationProvider(ctx context.Context, org *api.HankoOrganization) (string, metav1.ConditionStatus) {
 	kc := kcForObject(r.Pool, org.Namespace, org.Labels)
 	path, _, _, err := organizationAdoptionPath(ctx, r.organizationReader(), kc, org)
 	if err == nil {
@@ -102,6 +100,25 @@ func (r *HankoOrganizationReconciler) reconcileOrganizationObserve(ctx context.C
 			reason, condition, org.Status.Phase = "ObserveFailed", metav1.ConditionFalse, "Error"
 		}
 	}
+	return reason, condition
+}
+
+func (r *HankoOrganizationReconciler) reconcileOrganizationObserve(ctx context.Context, org *api.HankoOrganization) (ctrl.Result, error) {
+	if controllerutil.ContainsFinalizer(org, orgFinalizerName) {
+		controllerutil.RemoveFinalizer(org, orgFinalizerName)
+		if err := r.Update(ctx, org); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: requeueImmediately}, nil
+	}
+	if !org.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	patch := client.MergeFrom(org.DeepCopy())
+	org.Status.AdoptionCandidate = refreshTargetCandidate(ctx, r.Client, r.organizationReader(), org)
+	org.Status.ObservedGeneration = org.Generation
+	setCondition(&org.Status.Conditions, "Projection", metav1.ConditionUnknown, "ObserveOnly", "Observe does not call the platform projection")
+	reason, condition := r.observeOrganizationProvider(ctx, org)
 	now := metav1.Now()
 	org.Status.LastReconciled = &now
 	iamCondition(&org.Status.Conditions, org.Generation, "Synced", condition, reason, "Observe reads provider configuration without semantic writes, credentials or membership inventory")
@@ -112,7 +129,7 @@ func (r *HankoOrganizationReconciler) reconcileOrganizationObserve(ctx context.C
 }
 
 func readOrganizationCandidate(ctx context.Context, reader client.Reader, kc *keycloak.Client, org *api.HankoOrganization, provider adoption.ProviderIdentity, normalize bool) *api.AdoptionCandidateStatus {
-	target := adoption.TargetIdentity{Kind: "HankoOrganization", Namespace: org.Namespace, Name: org.Name, UID: string(org.UID), Generation: org.Generation, ImportRef: org.Labels[importedByLabel], TenantRef: org.Labels["hanko.sh/tenant"]}
+	target := adoption.TargetIdentity{Kind: "HankoOrganization", Namespace: org.Namespace, Name: org.Name, UID: string(org.UID), Generation: org.Generation, ImportRef: org.Labels[importedByLabel], TenantRef: org.Labels[tenantScopeLabelKey]}
 	path, parentID, bindings, err := organizationAdoptionPath(ctx, reader, kc, org)
 	if err != nil {
 		return incompleteTargetCandidate(org)
@@ -147,30 +164,41 @@ func readOrganizationCandidate(ctx context.Context, reader client.Reader, kc *ke
 		item.observation.Facts = append(item.observation.Facts, inventoryFact("group-role", role.ID, role.Name, "container", textValue(role.ContainerID)))
 	}
 	desired := []adoption.Fact{inventoryFact("group", s.Group.ID, s.Group.Name, "name", textValue(org.Spec.Name)), inventoryFact("group", s.Group.ID, s.Group.Name, "path", textValue(path)), inventoryFact("group", s.Group.ID, s.Group.Name, "parent", textValue(parentID)), inventoryFact("group", s.Group.ID, s.Group.Name, "realmRoles", setValue(org.Spec.Roles)), inventoryFact("group", s.Group.ID, s.Group.Name, "mode", textValue(org.Spec.Mode)), inventoryFact("group", s.Group.ID, s.Group.Name, "importLatch", flagValue(isImported(org.Labels)))}
-	clientRoles := []string{}
-	for _, mapping := range org.Spec.ClientRoles {
-		for _, role := range mapping.Roles {
-			clientRoles = append(clientRoles, mapping.Client+"/"+role)
-		}
-	}
-	desired = append(desired, inventoryFact("group", s.Group.ID, s.Group.Name, "clientRoles", setValue(clientRoles)), inventoryFact("group", s.Group.ID, s.Group.Name, "brokerEndpoints", setValue([]string{org.Spec.IdentityProvider})))
+	desired = append(desired, inventoryFact("group", s.Group.ID, s.Group.Name, "clientRoles", setValue(organizationClientRoleSet(org))), inventoryFact("group", s.Group.ID, s.Group.Name, "brokerEndpoints", setValue([]string{org.Spec.IdentityProvider})))
 	if s.Organization != nil {
-		native := s.Organization
-		item.ids = append(item.ids, native.ID)
-		organizationCandidateOwner(item, "organization", native.ID, native.Name, native.Attributes, org, normalize)
-		item.observation.Facts = append(item.observation.Facts, inventoryFact("organization", native.ID, native.Name, "name", textValue(native.Name)), inventoryFact("organization", native.ID, native.Name, "alias", textValue(native.Alias)), inventoryFact("organization", native.ID, native.Name, "enabled", flagValue(native.Enabled)), inventoryFact("organization", native.ID, native.Name, "brokerEndpoints", setValue(s.Links)))
-		domains := []string{}
-		for _, domain := range native.Domains {
-			domains = append(domains, domain.Name+"/verified="+boolText(domain.Verified))
-		}
-		item.observation.Facts = append(item.observation.Facts, inventoryFact("organization", native.ID, native.Name, "domains", setValue(domains)))
-		desired = append(desired, inventoryFact("organization", native.ID, native.Name, "alias", textValue(alias)), inventoryFact("organization", native.ID, native.Name, "name", textValue(org.Spec.Name)), inventoryFact("organization", native.ID, native.Name, "domains", setValue(org.Spec.Domains)))
+		desired = appendNativeOrganizationFacts(item, s, org, alias, normalize, desired)
 	}
 	provider.ObjectIDs = item.ids
 	if parentID != "" {
 		provider.ObjectIDs = append(provider.ObjectIDs, parentID)
 	}
 	return candidateStatus(adoption.Build(target, provider, item.observation, desired))
+}
+
+// organizationClientRoleSet lists the declared client roles as client/role.
+func organizationClientRoleSet(org *api.HankoOrganization) []string {
+	clientRoles := []string{}
+	for _, mapping := range org.Spec.ClientRoles {
+		for _, role := range mapping.Roles {
+			clientRoles = append(clientRoles, mapping.Client+"/"+role)
+		}
+	}
+	return clientRoles
+}
+
+// appendNativeOrganizationFacts records the observed native organization on the
+// inventory item and returns the desired facts extended with its declaration.
+func appendNativeOrganizationFacts(item *adoptionInventoryItem, s *keycloak.OrganizationOwnershipSnapshot, org *api.HankoOrganization, alias string, normalize bool, desired []adoption.Fact) []adoption.Fact {
+	native := s.Organization
+	item.ids = append(item.ids, native.ID)
+	organizationCandidateOwner(item, "organization", native.ID, native.Name, native.Attributes, org, normalize)
+	item.observation.Facts = append(item.observation.Facts, inventoryFact("organization", native.ID, native.Name, "name", textValue(native.Name)), inventoryFact("organization", native.ID, native.Name, "alias", textValue(native.Alias)), inventoryFact("organization", native.ID, native.Name, "enabled", flagValue(native.Enabled)), inventoryFact("organization", native.ID, native.Name, "brokerEndpoints", setValue(s.Links)))
+	domains := []string{}
+	for _, domain := range native.Domains {
+		domains = append(domains, domain.Name+"/verified="+boolText(domain.Verified))
+	}
+	item.observation.Facts = append(item.observation.Facts, inventoryFact("organization", native.ID, native.Name, "domains", setValue(domains)))
+	return append(desired, inventoryFact("organization", native.ID, native.Name, "alias", textValue(alias)), inventoryFact("organization", native.ID, native.Name, "name", textValue(org.Spec.Name)), inventoryFact("organization", native.ID, native.Name, "domains", setValue(org.Spec.Domains)))
 }
 
 func organizationCandidateOwner(item *adoptionInventoryItem, domain, id, name string, attrs map[string][]string, org *api.HankoOrganization, normalize bool) {

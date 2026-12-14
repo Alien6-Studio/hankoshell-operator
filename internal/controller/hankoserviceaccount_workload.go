@@ -54,49 +54,94 @@ func (r *HankoWorkloadTrustReconciler) serviceAccountWorkloadSnapshot(ctx contex
 		return s, err
 	}
 	k := workloadBindingConfiguration(sa)
+	if err := r.snapshotServiceAccountTrust(ctx, s, k, containment); err != nil {
+		return s, err
+	}
 	var err error
-	s.trust, err = r.workloadSnapshot(ctx, client.ObjectKey{Namespace: sa.Namespace, Name: k.TrustRef}, false, "")
-	if err != nil || s.trust.trust.Spec.RealmRef != sa.Spec.RealmRef || !s.trust.trust.DeletionTimestamp.IsZero() || !workloadOwnershipMatches(s.trust) || !workloadConfigurationMatches(s.trust) {
-		return s, workloadbinding.Failure("WorkloadTrustNotReady")
-	}
-	t := &s.trust.trust
-	j, err := workloadtrust.ParseJournal(s.trust.provider.Config.Journal)
-	if err != nil || j.Generation != t.Generation || j.InputHash != string(s.trust.plan.Identity().Intent) {
-		return s, workloadbinding.Failure("WorkloadTrustNotReady")
-	}
-	if !containment && (t.Status.ObservedGeneration != t.Generation || !meta.IsStatusConditionTrue(t.Status.Conditions, "Ready")) {
-		return s, workloadbinding.Failure("WorkloadTrustNotReady")
-	}
 	s.source, err = r.workloadConnection(ctx, sa.Namespace, k.SourceRef)
 	if err != nil || !sameWorkloadConnection(s.source, s.trust.source) {
 		return s, workloadbinding.Failure("SourceUnavailable")
 	}
 	defer s.source.client.CloseIdleConnections()
+	flow, err := r.snapshotServiceAccountNative(ctx, s, containment)
+	if err != nil {
+		return s, err
+	}
+	if err := r.snapshotServiceAccountWorkload(ctx, s, k.Workload); err != nil {
+		return s, err
+	}
+	sealServiceAccountContainment(s, flow)
+	if containment {
+		return s, r.verifyServiceAccountWorkloadReferences(ctx, s)
+	}
+	if s.workloadInvalid {
+		return s, workloadbinding.Failure("WorkloadUIDMismatch")
+	}
+	if !sa.DeletionTimestamp.IsZero() {
+		return s, workloadbinding.Failure("StaleSource")
+	}
+	return s, r.compileServiceAccountBinding(ctx, s, flow)
+}
+
+// snapshotServiceAccountTrust resolves the referenced trust and checks that it
+// is ready, unless only containment authority is being verified.
+func (r *HankoWorkloadTrustReconciler) snapshotServiceAccountTrust(ctx context.Context, s *serviceAccountWorkloadSnapshot, k *api.KubernetesServiceAccountAuthentication, containment bool) error {
+	sa := &s.account
+	var err error
+	s.trust, err = r.workloadSnapshot(ctx, client.ObjectKey{Namespace: sa.Namespace, Name: k.TrustRef}, false, "")
+	if err != nil || s.trust.trust.Spec.RealmRef != sa.Spec.RealmRef || !s.trust.trust.DeletionTimestamp.IsZero() || !workloadOwnershipMatches(s.trust) || !workloadConfigurationMatches(s.trust) {
+		return workloadbinding.Failure("WorkloadTrustNotReady")
+	}
+	t := &s.trust.trust
+	j, err := workloadtrust.ParseJournal(s.trust.provider.Config.Journal)
+	if err != nil || j.Generation != t.Generation || j.InputHash != string(s.trust.plan.Identity().Intent) {
+		return workloadbinding.Failure("WorkloadTrustNotReady")
+	}
+	if !containment && (t.Status.ObservedGeneration != t.Generation || !meta.IsStatusConditionTrue(t.Status.Conditions, "Ready")) {
+		return workloadbinding.Failure("WorkloadTrustNotReady")
+	}
+	return nil
+}
+
+// snapshotServiceAccountNative validates the federated client flow and reads
+// the native client with its ownership state.
+func (r *HankoWorkloadTrustReconciler) snapshotServiceAccountNative(ctx context.Context, s *serviceAccountWorkloadSnapshot, containment bool) (keycloak.WorkloadClientFlow, error) {
+	sa := &s.account
 	flow, err := s.source.client.ValidateEffectiveFederatedClientFlow(ctx, sa.Spec.RealmRef)
 	if err != nil || flow.RealmID != s.trust.plan.References().RealmID {
-		return s, workloadbinding.Failure("FlowPrerequisiteMissing")
+		return flow, workloadbinding.Failure("FlowPrerequisiteMissing")
 	}
 	if isStaticallyProtectedServiceAccountClient(sa.Spec.ClientID) || sa.Spec.ClientID == s.source.client.CredentialClientID() || sa.Spec.ClientID == s.trust.source.client.CredentialClientID() {
-		return s, workloadbinding.Failure("OwnershipConflict")
+		return flow, workloadbinding.Failure("OwnershipConflict")
 	}
 	s.native, err = s.source.client.GetApplication(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
 	if err != nil {
-		return s, workloadbinding.Failure("ProviderUnavailable")
+		return flow, workloadbinding.Failure("ProviderUnavailable")
 	}
 	if s.native != nil && effectiveServiceAccountMode(sa) != ModeObserve && !keycloak.ServiceAccountOwned(s.native, string(sa.UID)) {
-		return s, workloadbinding.Failure("OwnershipConflict")
+		return flow, workloadbinding.Failure("OwnershipConflict")
 	}
-	if !containment && effectiveServiceAccountMode(sa) != ModeObserve && s.native != nil && s.native.ClientAuthenticatorType == "federated-jwt" && !keycloak.FederatedWorkloadOwned(s.native, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa)) {
-		return s, workloadbinding.Failure("NativeBindingMismatch")
+	if !containment && effectiveServiceAccountMode(sa) != ModeObserve && s.native != nil && s.native.ClientAuthenticatorType == saAuthenticatorFederatedJWT && !keycloak.FederatedWorkloadOwned(s.native, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa)) {
+		return flow, workloadbinding.Failure("NativeBindingMismatch")
 	}
-	w := k.Workload
+	return flow, nil
+}
+
+// snapshotServiceAccountWorkload reads the live workload identity and records
+// whether it is missing, terminating or replaced.
+func (r *HankoWorkloadTrustReconciler) snapshotServiceAccountWorkload(ctx context.Context, s *serviceAccountWorkloadSnapshot, w api.KubernetesWorkloadBinding) error {
 	var account corev1.ServiceAccount
-	err = r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: w.ServiceAccountRef}, &account)
+	err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: w.ServiceAccountRef}, &account)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return s, workloadbinding.Failure("WorkloadUnavailable")
+		return workloadbinding.Failure("WorkloadUnavailable")
 	}
 	s.workloadUID = string(account.UID)
 	s.workloadInvalid = apierrors.IsNotFound(err) || !account.DeletionTimestamp.IsZero() || s.workloadUID != w.ExpectedUID
+	return nil
+}
+
+func sealServiceAccountContainment(s *serviceAccountWorkloadSnapshot, flow keycloak.WorkloadClientFlow) {
+	sa := &s.account
 	s.authoritySeal = workloadbinding.Digest("containment-authority", struct {
 		UID                          string
 		Generation                   int64
@@ -108,30 +153,21 @@ func (r *HankoWorkloadTrustReconciler) serviceAccountWorkloadSnapshot(ctx contex
 		Flow                         any
 	}{string(sa.UID), sa.Generation, sa.Spec.Authentication, sa.Spec.RealmRef, sa.Spec.ClientID, s.workloadUID, sa.Labels, s.trust.plan.Identity(), workloadConnectionEvidence(s.source), flow})
 	s.seal = workloadbinding.Digest("containment", struct{ Authority, NativeID string }{s.authoritySeal, nativeWorkloadClientID(s.native)})
-	if containment {
-		return s, r.verifyServiceAccountWorkloadReferences(ctx, s)
-	}
-	if s.workloadInvalid {
-		return s, workloadbinding.Failure("WorkloadUIDMismatch")
-	}
-	if !sa.DeletionTimestamp.IsZero() {
-		return s, workloadbinding.Failure("StaleSource")
-	}
+}
+
+// compileServiceAccountBinding builds the binding plan from current references
+// and verifies them once more against live state.
+func (r *HankoWorkloadTrustReconciler) compileServiceAccountBinding(ctx context.Context, s *serviceAccountWorkloadSnapshot, flow keycloak.WorkloadClientFlow) error {
+	sa := &s.account
+	t := &s.trust.trust
+	w := workloadBindingConfiguration(sa).Workload
 	public, err := workloadRealmMetadata(ctx, s.source.client, sa.Spec.RealmRef)
 	if err != nil {
-		return s, err
+		return err
 	}
 	refs := workloadbinding.References{TrustUID: string(t.UID), TrustGeneration: t.Generation, ProviderID: s.trust.provider.InternalID, RealmID: flow.RealmID, ClusterUID: t.Spec.Kubernetes.ClusterAnchor.KubeSystemNamespaceUID, CAHash: t.Spec.Kubernetes.ClusterAnchor.APIServerCAHash, SourceHash: workloadbinding.Digest("source", workloadConnectionEvidence(s.source)), TrustHash: workloadbinding.Digest("trust", s.trust.plan.Identity()), FlowHash: workloadbinding.Digest("flow", flow), WorkloadUID: w.ExpectedUID, AssertionAudience: public.Issuer, TokenEndpoint: public.TokenEndpoint, TrustMaxAge: workloadIntent(t).MaxAge, NativeClientID: nativeWorkloadClientID(s.native)}
-	if target := sa.Spec.RuntimeMetadata; target != nil {
-		var cm corev1.ConfigMap
-		if r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: target.ConfigMapRef}, &cm) != nil {
-			return s, workloadbinding.Failure("TargetUnavailable")
-		}
-		if err := workloadbinding.Authorize(&cm, sa, w, target.ExpectedUID); err != nil {
-			return s, err
-		}
-		refs.TargetUID = string(cm.UID)
-		refs.ConsentHash = workloadbinding.Digest("consent", workloadbinding.Authorization(sa, w))
+	if err := r.authorizeWorkloadRuntimeTarget(ctx, sa, w, &refs); err != nil {
+		return err
 	}
 	if s.native == nil {
 		if j, e := workloadauth.ParseJournal(sa.Annotations[workloadauth.JournalKey]); e == nil && j != nil && j.OwnerUID == string(sa.UID) && j.Generation == sa.Generation {
@@ -139,7 +175,7 @@ func (r *HankoWorkloadTrustReconciler) serviceAccountWorkloadSnapshot(ctx contex
 		}
 	}
 	if err := r.uniqueFederatedWorkloadMapping(ctx, s); err != nil {
-		return s, err
+		return err
 	}
 	if s.dependentReader != nil {
 		refs.SourceHash = workloadbinding.Digest("source", struct{ Client, DependentReader any }{workloadConnectionEvidence(s.source), workloadConnectionEvidence(*s.dependentReader)})
@@ -148,7 +184,26 @@ func (r *HankoWorkloadTrustReconciler) serviceAccountWorkloadSnapshot(ctx contex
 	if err == nil {
 		err = r.verifyServiceAccountWorkloadReferences(ctx, s)
 	}
-	return s, err
+	return err
+}
+
+// authorizeWorkloadRuntimeTarget records the consenting runtime metadata target
+// in the references when one is configured.
+func (r *HankoWorkloadTrustReconciler) authorizeWorkloadRuntimeTarget(ctx context.Context, sa *api.HankoServiceAccount, w api.KubernetesWorkloadBinding, refs *workloadbinding.References) error {
+	target := sa.Spec.RuntimeMetadata
+	if target == nil {
+		return nil
+	}
+	var cm corev1.ConfigMap
+	if r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: target.ConfigMapRef}, &cm) != nil {
+		return workloadbinding.Failure("TargetUnavailable")
+	}
+	if err := workloadbinding.Authorize(&cm, sa, w, target.ExpectedUID); err != nil {
+		return err
+	}
+	refs.TargetUID = string(cm.UID)
+	refs.ConsentHash = workloadbinding.Digest("consent", workloadbinding.Authorization(sa, w))
+	return nil
 }
 
 // Native resolution uses issuer/subject. A concurrent mapping is ambiguous even
@@ -168,7 +223,7 @@ func (r *HankoWorkloadTrustReconciler) uniqueFederatedWorkloadMapping(ctx contex
 		return workloadbinding.Failure("IncompleteProviderRead")
 	}
 	for _, dependent := range dependents {
-		if dependent.Authenticator == "federated-jwt" && dependent.Issuer == s.trust.trust.Spec.KeycloakAlias && dependent.Subject == workloadSubject(&s.account) && dependent.ID != nativeWorkloadClientID(s.native) {
+		if dependent.Authenticator == saAuthenticatorFederatedJWT && dependent.Issuer == s.trust.trust.Spec.KeycloakAlias && dependent.Subject == workloadSubject(&s.account) && dependent.ID != nativeWorkloadClientID(s.native) {
 			return workloadbinding.Failure("AmbiguousFederatedWorkloadMapping")
 		}
 	}
@@ -205,28 +260,49 @@ func (r *HankoWorkloadTrustReconciler) verifyServiceAccountWorkloadReferences(ct
 	if !reflect.DeepEqual(workloadConnectionEvidence(source), workloadConnectionEvidence(s.source)) {
 		return workloadbinding.Failure("StaleSource")
 	}
-	if s.dependentReader != nil {
-		reader, err := r.workloadConnection(ctx, current.Namespace, s.trust.trust.Spec.DependentReaderRef)
-		if err != nil || !reflect.DeepEqual(workloadConnectionEvidence(reader), workloadConnectionEvidence(*s.dependentReader)) {
-			return workloadbinding.Failure("StaleSource")
-		}
-		reader.client.CloseIdleConnections()
+	if err := r.verifyDependentReaderEvidence(ctx, &current, s); err != nil {
+		return err
 	}
-	if refs := s.plan.References(); refs.AssertionAudience != "" {
-		public, err := workloadRealmMetadata(ctx, source.client, current.Spec.RealmRef)
-		if err != nil || public.Issuer != refs.AssertionAudience || public.TokenEndpoint != refs.TokenEndpoint {
-			return workloadbinding.Failure("StaleSource")
-		}
+	if err := verifyRealmMetadataEvidence(ctx, source.client, &current, s); err != nil {
+		return err
 	}
+	return r.verifyLiveWorkloadServiceAccount(ctx, &current, s)
+}
+
+func (r *HankoWorkloadTrustReconciler) verifyDependentReaderEvidence(ctx context.Context, current *api.HankoServiceAccount, s *serviceAccountWorkloadSnapshot) error {
+	if s.dependentReader == nil {
+		return nil
+	}
+	reader, err := r.workloadConnection(ctx, current.Namespace, s.trust.trust.Spec.DependentReaderRef)
+	if err != nil || !reflect.DeepEqual(workloadConnectionEvidence(reader), workloadConnectionEvidence(*s.dependentReader)) {
+		return workloadbinding.Failure("StaleSource")
+	}
+	reader.client.CloseIdleConnections()
+	return nil
+}
+
+func verifyRealmMetadataEvidence(ctx context.Context, source *keycloak.Client, current *api.HankoServiceAccount, s *serviceAccountWorkloadSnapshot) error {
+	refs := s.plan.References()
+	if refs.AssertionAudience == "" {
+		return nil
+	}
+	public, err := workloadRealmMetadata(ctx, source, current.Spec.RealmRef)
+	if err != nil || public.Issuer != refs.AssertionAudience || public.TokenEndpoint != refs.TokenEndpoint {
+		return workloadbinding.Failure("StaleSource")
+	}
+	return nil
+}
+
+func (r *HankoWorkloadTrustReconciler) verifyLiveWorkloadServiceAccount(ctx context.Context, current *api.HankoServiceAccount, s *serviceAccountWorkloadSnapshot) error {
 	var live corev1.ServiceAccount
-	w := workloadBindingConfiguration(&current).Workload
-	err = r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: w.ServiceAccountRef}, &live)
+	w := workloadBindingConfiguration(current).Workload
+	err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: w.ServiceAccountRef}, &live)
 	if err != nil && !apierrors.IsNotFound(err) || string(live.UID) != s.workloadUID || (apierrors.IsNotFound(err) || !live.DeletionTimestamp.IsZero() || string(live.UID) != w.ExpectedUID) != s.workloadInvalid {
 		return workloadbinding.Failure("StaleSource")
 	}
 	if target := current.Spec.RuntimeMetadata; !s.workloadInvalid && target != nil {
 		var cm corev1.ConfigMap
-		if r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: target.ConfigMapRef}, &cm) != nil || workloadbinding.Authorize(&cm, &current, w, target.ExpectedUID) != nil {
+		if r.APIReader.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: target.ConfigMapRef}, &cm) != nil || workloadbinding.Authorize(&cm, current, w, target.ExpectedUID) != nil {
 			return workloadbinding.Failure("StaleSource")
 		}
 	}
@@ -308,79 +384,17 @@ func (r *HankoServiceAccountReconciler) containInvalidWorkload(ctx context.Conte
 }
 
 func (r *HankoServiceAccountReconciler) reconcileWorkloadServiceAccount(ctx context.Context, sa *api.HankoServiceAccount) (ctrl.Result, error) {
-	observe := effectiveServiceAccountMode(sa) == ModeObserve
-	if observe {
-		if r.WorkloadTrust != nil && workloadBindingConfiguration(sa) != nil {
-			source, err := r.WorkloadTrust.workloadConnection(ctx, sa.Namespace, workloadBindingConfiguration(sa).SourceRef)
-			if err == nil {
-				defer source.client.CloseIdleConnections()
-				if handled, result, err := reconcileOwnershipAcquisition(ctx, r.Client, r.APIReader, sa, source.client, r.serviceAccountAcquisitionGuard); handled {
-					return result, err
-				}
-			}
-		}
-		sa.Status.AdoptionCandidate = refreshTargetCandidate(ctx, r.Client, r.APIReader, sa)
-		return r.workloadAccountStatus(ctx, sa, nil, nil, "ObserveOnly")
+	if effectiveServiceAccountMode(sa) == ModeObserve {
+		return r.reconcileWorkloadObserve(ctx, sa)
 	}
-	// Containment precedes output cleanup. A missing/replaced workload can hold
-	// cleanup consent, including during deletion, but must not leave its strictly
-	// owned native client enabled while waiting for administrator resolution.
-	if workloadbinding.Validate(sa) == nil && r.confirmedInvalidWorkload(ctx, sa) {
-		return r.recordInvalidWorkload(ctx, sa)
+	if handled, result, err := r.releaseWorkloadAccount(ctx, sa); handled {
+		return result, err
 	}
-	if sa.Spec.Scopes != nil && sa.DeletionTimestamp.IsZero() {
-		return r.workloadAccountStatus(ctx, sa, nil, nil, "OAuthScopesAuthenticationUnsupported")
+	s, handled, result, err := r.gateWorkloadAccount(ctx, sa)
+	if handled {
+		return result, err
 	}
-	if !sa.DeletionTimestamp.IsZero() || sa.Spec.RuntimeMetadata == nil {
-		if err := r.workloadDelivery(nil).Cleanup(ctx, sa); err != nil {
-			return r.workloadAccountStatus(ctx, sa, nil, nil, workloadbinding.Reason(err))
-		}
-		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sa), sa); err != nil {
-			return ctrl.Result{RequeueAfter: workloadBindingPoll}, iamcontract.SafeError(client.IgnoreNotFound(err))
-		}
-		if controllerutil.ContainsFinalizer(sa, workloadbinding.RuntimeFinalizer) {
-			controllerutil.RemoveFinalizer(sa, workloadbinding.RuntimeFinalizer)
-			if err := r.Update(ctx, sa); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		if !sa.DeletionTimestamp.IsZero() {
-			return r.deleteFederatedServiceAccount(ctx, sa)
-		}
-	}
-	s, err := r.WorkloadTrust.serviceAccountWorkloadSnapshot(ctx, sa, false)
-	if err != nil {
-		reason := workloadbinding.Reason(err)
-		// Confirmed absence/replacement is the sole UID containment trigger.
-		if workloadbinding.Validate(sa) == nil && r.confirmedInvalidWorkload(ctx, sa) {
-			return r.recordInvalidWorkload(ctx, sa)
-		}
-		return r.workloadAccountStatus(ctx, sa, nil, nil, reason)
-	}
-	if conflict, err := r.serviceAccountOwnershipConflict(ctx, sa, s.source.client); err != nil || conflict != "" {
-		return r.workloadAccountStatus(ctx, sa, nil, nil, "OwnershipConflict")
-	}
-	if !controllerutil.ContainsFinalizer(sa, saFinalizerName) {
-		controllerutil.AddFinalizer(sa, saFinalizerName)
-		if err := r.Update(ctx, sa); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if sa.Spec.RuntimeMetadata != nil && !controllerutil.ContainsFinalizer(sa, workloadbinding.RuntimeFinalizer) {
-		controllerutil.AddFinalizer(sa, workloadbinding.RuntimeFinalizer)
-		if err := r.Update(ctx, sa); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if _, err := preflightTokenClaims(sa.Namespace, sa.Name, sa.Generation, sa.Spec.TokenClaims, sa.Status.ManagedTokenClaims); err != nil {
-		return r.workloadAccountStatus(ctx, sa, nil, nil, "InvalidTokenClaims")
-	}
-	for key, value := range sa.Spec.Attributes {
-		if !keycloak.QualifiedClientAttribute(key, value) {
-			return r.workloadAccountStatus(ctx, sa, nil, nil, "NativeAuthenticationUnqualified")
-		}
-	}
-	if s.native != nil && (!currentWorkloadCondition(sa, "WorkloadBindingReady") || sa.Status.WorkloadBinding == nil || sa.Status.WorkloadBinding.BindingRevision != s.plan.Revision()) {
+	if s.native != nil && workloadBindingStale(sa, s) {
 		metadata, err := r.workloadDelivery(r.authenticationVerifier(sa, s)).Deliver(ctx, sa, s.plan)
 		if err != nil {
 			return r.workloadAccountStatus(ctx, sa, nil, nil, workloadbinding.Reason(err))
@@ -393,7 +407,7 @@ func (r *HankoServiceAccountReconciler) reconcileWorkloadServiceAccount(ctx cont
 	}
 	// Persist current binding evidence before activation, then rebuild it on the
 	// next reconcile. Neither this status nor the journal replaces fresh reads.
-	if !currentWorkloadCondition(sa, "WorkloadBindingReady") || sa.Status.WorkloadBinding == nil || sa.Status.WorkloadBinding.BindingRevision != s.plan.Revision() {
+	if workloadBindingStale(sa, s) {
 		metadata, err := r.workloadDelivery(r.authenticationVerifier(sa, s)).Deliver(ctx, sa, s.plan)
 		if err != nil {
 			return r.workloadAccountStatus(ctx, sa, nil, nil, workloadbinding.Reason(err))
@@ -404,7 +418,131 @@ func (r *HankoServiceAccountReconciler) reconcileWorkloadServiceAccount(ctx cont
 	if err := r.applyAuthenticationTransaction(ctx, sa, s, j); err != nil {
 		return r.authenticationTransitionResult(ctx, sa, s, j, workloadbinding.Reason(err))
 	}
-	s, err = r.WorkloadTrust.serviceAccountWorkloadSnapshot(ctx, sa, false)
+	return r.activateFederatedWorkload(ctx, sa, j)
+}
+
+// workloadBindingStale reports that the status does not yet carry evidence for
+// the current binding plan.
+func workloadBindingStale(sa *api.HankoServiceAccount, s *serviceAccountWorkloadSnapshot) bool {
+	return !currentWorkloadCondition(sa, "WorkloadBindingReady") || sa.Status.WorkloadBinding == nil || sa.Status.WorkloadBinding.BindingRevision != s.plan.Revision()
+}
+
+// reconcileWorkloadObserve keeps an observed account as inventory only.
+func (r *HankoServiceAccountReconciler) reconcileWorkloadObserve(ctx context.Context, sa *api.HankoServiceAccount) (ctrl.Result, error) {
+	if r.WorkloadTrust != nil && workloadBindingConfiguration(sa) != nil {
+		source, err := r.WorkloadTrust.workloadConnection(ctx, sa.Namespace, workloadBindingConfiguration(sa).SourceRef)
+		if err == nil {
+			defer source.client.CloseIdleConnections()
+			if handled, result, err := reconcileOwnershipAcquisition(ctx, r.Client, r.APIReader, sa, source.client, r.serviceAccountAcquisitionGuard); handled {
+				return result, err
+			}
+		}
+	}
+	sa.Status.AdoptionCandidate = refreshTargetCandidate(ctx, r.Client, r.APIReader, sa)
+	return r.workloadAccountStatus(ctx, sa, nil, nil, "ObserveOnly")
+}
+
+// releaseWorkloadAccount applies containment and output cleanup, which precede
+// any other work. A missing/replaced workload can hold cleanup consent,
+// including during deletion, but must not leave its strictly owned native
+// client enabled while waiting for administrator resolution.
+func (r *HankoServiceAccountReconciler) releaseWorkloadAccount(ctx context.Context, sa *api.HankoServiceAccount) (bool, ctrl.Result, error) {
+	if workloadbinding.Validate(sa) == nil && r.confirmedInvalidWorkload(ctx, sa) {
+		result, err := r.recordInvalidWorkload(ctx, sa)
+		return true, result, err
+	}
+	if sa.Spec.Scopes != nil && sa.DeletionTimestamp.IsZero() {
+		result, err := r.workloadAccountStatus(ctx, sa, nil, nil, "OAuthScopesAuthenticationUnsupported")
+		return true, result, err
+	}
+	if !sa.DeletionTimestamp.IsZero() || sa.Spec.RuntimeMetadata == nil {
+		return r.cleanupWorkloadOutputs(ctx, sa)
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (r *HankoServiceAccountReconciler) cleanupWorkloadOutputs(ctx context.Context, sa *api.HankoServiceAccount) (bool, ctrl.Result, error) {
+	if err := r.workloadDelivery(nil).Cleanup(ctx, sa); err != nil {
+		result, statusErr := r.workloadAccountStatus(ctx, sa, nil, nil, workloadbinding.Reason(err))
+		return true, result, statusErr
+	}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sa), sa); err != nil {
+		return true, ctrl.Result{RequeueAfter: workloadBindingPoll}, iamcontract.SafeError(client.IgnoreNotFound(err))
+	}
+	if controllerutil.ContainsFinalizer(sa, workloadbinding.RuntimeFinalizer) {
+		controllerutil.RemoveFinalizer(sa, workloadbinding.RuntimeFinalizer)
+		if err := r.Update(ctx, sa); err != nil {
+			return true, ctrl.Result{}, err
+		}
+	}
+	if !sa.DeletionTimestamp.IsZero() {
+		result, err := r.deleteFederatedServiceAccount(ctx, sa)
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// gateWorkloadAccount resolves the live snapshot and applies the ownership,
+// finalizer and input gates before any native change.
+func (r *HankoServiceAccountReconciler) gateWorkloadAccount(ctx context.Context, sa *api.HankoServiceAccount) (*serviceAccountWorkloadSnapshot, bool, ctrl.Result, error) {
+	s, err := r.WorkloadTrust.serviceAccountWorkloadSnapshot(ctx, sa, false)
+	if err != nil {
+		reason := workloadbinding.Reason(err)
+		// Confirmed absence/replacement is the sole UID containment trigger.
+		if workloadbinding.Validate(sa) == nil && r.confirmedInvalidWorkload(ctx, sa) {
+			result, err := r.recordInvalidWorkload(ctx, sa)
+			return nil, true, result, err
+		}
+		result, err := r.workloadAccountStatus(ctx, sa, nil, nil, reason)
+		return nil, true, result, err
+	}
+	if conflict, err := r.serviceAccountOwnershipConflict(ctx, sa, s.source.client); err != nil || conflict != "" {
+		result, err := r.workloadAccountStatus(ctx, sa, nil, nil, "OwnershipConflict")
+		return nil, true, result, err
+	}
+	if err := r.ensureWorkloadFinalizers(ctx, sa); err != nil {
+		return nil, true, ctrl.Result{}, err
+	}
+	if reason := workloadAccountInputReason(sa); reason != "" {
+		result, err := r.workloadAccountStatus(ctx, sa, nil, nil, reason)
+		return nil, true, result, err
+	}
+	return s, false, ctrl.Result{}, nil
+}
+
+func (r *HankoServiceAccountReconciler) ensureWorkloadFinalizers(ctx context.Context, sa *api.HankoServiceAccount) error {
+	if !controllerutil.ContainsFinalizer(sa, saFinalizerName) {
+		controllerutil.AddFinalizer(sa, saFinalizerName)
+		if err := r.Update(ctx, sa); err != nil {
+			return err
+		}
+	}
+	if sa.Spec.RuntimeMetadata != nil && !controllerutil.ContainsFinalizer(sa, workloadbinding.RuntimeFinalizer) {
+		controllerutil.AddFinalizer(sa, workloadbinding.RuntimeFinalizer)
+		if err := r.Update(ctx, sa); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// workloadAccountInputReason names the first rejected input, or is empty.
+func workloadAccountInputReason(sa *api.HankoServiceAccount) string {
+	if _, err := preflightTokenClaims(sa.Namespace, sa.Name, sa.Generation, sa.Spec.TokenClaims, sa.Status.ManagedTokenClaims); err != nil {
+		return "InvalidTokenClaims"
+	}
+	for key, value := range sa.Spec.Attributes {
+		if !keycloak.QualifiedClientAttribute(key, value) {
+			return "NativeAuthenticationUnqualified"
+		}
+	}
+	return ""
+}
+
+// activateFederatedWorkload confirms the applied native authenticator, syncs
+// its attributes and token claims, then publishes the activated binding.
+func (r *HankoServiceAccountReconciler) activateFederatedWorkload(ctx context.Context, sa *api.HankoServiceAccount, j *workloadauth.Journal) (ctrl.Result, error) {
+	s, err := r.WorkloadTrust.serviceAccountWorkloadSnapshot(ctx, sa, false)
 	if err != nil || s.native == nil || !s.native.Enabled || !keycloak.FederatedWorkloadOwned(s.native, string(sa.UID), s.trust.trust.Spec.KeycloakAlias, workloadSubject(sa)) {
 		return r.workloadAccountStatus(ctx, sa, nil, nil, "NativeAuthenticationUnconfirmed")
 	}
@@ -417,16 +555,7 @@ func (r *HankoServiceAccountReconciler) reconcileWorkloadServiceAccount(ctx cont
 		return r.workloadAccountStatus(ctx, sa, nil, nil, "TokenClaimsUnconfirmed")
 	}
 	sa.Status.ManagedTokenClaims = claims
-	verify := func(ctx context.Context) error {
-		fresh, err := r.WorkloadTrust.serviceAccountWorkloadSnapshot(ctx, sa, false)
-		if err != nil {
-			return err
-		}
-		if conflict, err := r.serviceAccountOwnershipConflict(ctx, &fresh.account, fresh.source.client); err != nil || conflict != "" {
-			return workloadbinding.Failure("OwnershipConflict")
-		}
-		return s.plan.Validate(fresh.plan)
-	}
+	verify := r.workloadActivationVerifier(sa, s)
 	sa.Status.AuthenticationTransition = transitionStatus(j)
 	metadata, err := r.workloadDelivery(verify).Deliver(ctx, sa, s.plan.WithActivation(true))
 	if err != nil {
@@ -436,6 +565,19 @@ func (r *HankoServiceAccountReconciler) reconcileWorkloadServiceAccount(ctx cont
 		return r.workloadAccountStatus(ctx, sa, nil, nil, "StaleSource")
 	}
 	return r.workloadAccountStatus(ctx, sa, s, metadata, "FederatedConfigurationApplied")
+}
+
+func (r *HankoServiceAccountReconciler) workloadActivationVerifier(sa *api.HankoServiceAccount, s *serviceAccountWorkloadSnapshot) func(context.Context) error {
+	return func(ctx context.Context) error {
+		fresh, err := r.WorkloadTrust.serviceAccountWorkloadSnapshot(ctx, sa, false)
+		if err != nil {
+			return err
+		}
+		if conflict, err := r.serviceAccountOwnershipConflict(ctx, &fresh.account, fresh.source.client); err != nil || conflict != "" {
+			return workloadbinding.Failure("OwnershipConflict")
+		}
+		return s.plan.Validate(fresh.plan)
+	}
 }
 
 func (r *HankoServiceAccountReconciler) recordInvalidWorkload(ctx context.Context, sa *api.HankoServiceAccount) (ctrl.Result, error) {

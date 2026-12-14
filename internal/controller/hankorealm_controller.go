@@ -66,40 +66,8 @@ func (r *HankoRealmReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	observe := isImported(realm.Labels)
 	if !observe {
-		if err := validateRealmAuthorityRoles(&realm, r.ProtectedRealm); err != nil {
-			if !realm.DeletionTimestamp.IsZero() {
-				return r.releaseInvalidRealm(ctx, &realm, err.Error())
-			}
-			patch := client.MergeFrom(realm.DeepCopy())
-			realm.Status.Phase = "Error"
-			realm.Status.ObservedGeneration = realm.Generation
-			setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", err.Error())
-			if patchErr := r.Status().Patch(ctx, &realm, patch); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
-		}
-	}
-	if !observe && !realm.DeletionTimestamp.IsZero() && strings.TrimSpace(r.ProtectedRealm) != "" && realm.Name == strings.TrimSpace(r.ProtectedRealm) {
-		return r.releaseProtectedAuthorityRealm(ctx, &realm)
-	}
-	if !observe {
-		if err := validateRealmEffectiveAuthorityRoles(ctx, &realm, r.ProtectedRealm, kc); err != nil {
-			patch := client.MergeFrom(realm.DeepCopy())
-			realm.Status.Phase = "Error"
-			realm.Status.ObservedGeneration = realm.Generation
-			reason := "AuthorityRoleLookupFailed"
-			if isReservedAuthorityRoleViolation(err) {
-				reason = "ReservedAuthorityRole"
-			}
-			setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, reason, err.Error())
-			if patchErr := r.Status().Patch(ctx, &realm, patch); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			if isReservedAuthorityRoleViolation(err) {
-				return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify realm authority roles: %w", err)
+		if handled, result, err := r.gateRealmAuthorityRoles(ctx, &realm, kc); handled {
+			return result, err
 		}
 	}
 
@@ -115,15 +83,74 @@ func (r *HankoRealmReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.prepareRealmObserve(ctx, &realm, kc)
 	}
 
-	if !controllerutil.ContainsFinalizer(&realm, realmFinalizerName) {
-		controllerutil.AddFinalizer(&realm, realmFinalizerName)
-		if err := r.Update(ctx, &realm); err != nil {
-			return ctrl.Result{}, fmt.Errorf("add realm finalizer: %w", err)
-		}
+	if err := r.ensureRealmFinalizer(ctx, &realm); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	patch := client.MergeFrom(realm.DeepCopy())
 	return r.reconcileManagedRealm(ctx, &realm, kc, patch)
+}
+
+func (r *HankoRealmReconciler) ensureRealmFinalizer(ctx context.Context, realm *hankoshv1alpha1.HankoRealm) error {
+	if controllerutil.ContainsFinalizer(realm, realmFinalizerName) {
+		return nil
+	}
+	controllerutil.AddFinalizer(realm, realmFinalizerName)
+	if err := r.Update(ctx, realm); err != nil {
+		return fmt.Errorf("add realm finalizer: %w", err)
+	}
+	return nil
+}
+
+// gateRealmAuthorityRoles rejects realms that declare or would effectively
+// carry reserved authority roles. It reports handled when Reconcile must
+// return the given result.
+func (r *HankoRealmReconciler) gateRealmAuthorityRoles(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, kc *keycloak.Client) (bool, ctrl.Result, error) {
+	if err := validateRealmAuthorityRoles(realm, r.ProtectedRealm); err != nil {
+		result, err := r.rejectReservedAuthorityRealm(ctx, realm, err)
+		return true, result, err
+	}
+	if !realm.DeletionTimestamp.IsZero() && strings.TrimSpace(r.ProtectedRealm) != "" && realm.Name == strings.TrimSpace(r.ProtectedRealm) {
+		result, err := r.releaseProtectedAuthorityRealm(ctx, realm)
+		return true, result, err
+	}
+	if err := validateRealmEffectiveAuthorityRoles(ctx, realm, r.ProtectedRealm, kc); err != nil {
+		result, err := r.rejectEffectiveAuthorityRealm(ctx, realm, err)
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (r *HankoRealmReconciler) rejectReservedAuthorityRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, cause error) (ctrl.Result, error) {
+	if !realm.DeletionTimestamp.IsZero() {
+		return r.releaseInvalidRealm(ctx, realm, cause.Error())
+	}
+	patch := client.MergeFrom(realm.DeepCopy())
+	realm.Status.Phase = "Error"
+	realm.Status.ObservedGeneration = realm.Generation
+	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", cause.Error())
+	if patchErr := r.Status().Patch(ctx, realm, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+}
+
+func (r *HankoRealmReconciler) rejectEffectiveAuthorityRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, cause error) (ctrl.Result, error) {
+	patch := client.MergeFrom(realm.DeepCopy())
+	realm.Status.Phase = "Error"
+	realm.Status.ObservedGeneration = realm.Generation
+	reason := "AuthorityRoleLookupFailed"
+	if isReservedAuthorityRoleViolation(cause) {
+		reason = "ReservedAuthorityRole"
+	}
+	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, reason, cause.Error())
+	if patchErr := r.Status().Patch(ctx, realm, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	if isReservedAuthorityRoleViolation(cause) {
+		return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+	}
+	return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify realm authority roles: %w", cause)
 }
 
 func (r *HankoRealmReconciler) releaseProtectedAuthorityRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm) (ctrl.Result, error) {

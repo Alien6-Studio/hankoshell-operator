@@ -55,125 +55,189 @@ func (r *HankoOrganizationReconciler) reconcileOrganizationAcquisition(ctx conte
 	if !approval.Requested {
 		return false, ctrl.Result{}, nil
 	}
-	source, err := resolveAdoptionSource(ctx, reader, current)
-	if err != nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionIdentityChanged")
+	return r.acquireOrganization(ctx, reader, current, writer, approval)
+}
+
+// organizationAcquisition carries the fixed inputs of one acquisition run.
+type organizationAcquisition struct {
+	r        *HankoOrganizationReconciler
+	reader   client.Reader
+	current  *api.HankoOrganization
+	writer   *keycloak.Client
+	observer *keycloak.Client
+	approval adoption.Approval
+	receipt  string
+}
+
+// result records the adoption outcome of the run.
+func (a *organizationAcquisition) result(ctx context.Context, candidate *api.AdoptionCandidateStatus, state, reason string) (bool, ctrl.Result, error) {
+	return adoptionResult(ctx, a.r.Client, a.current, candidate, a.approval, state, reason)
+}
+
+// acquireOrganization marks the group and native organization with the
+// adoption receipt after the approval and every fresh observation agree.
+func (r *HankoOrganizationReconciler) acquireOrganization(ctx context.Context, reader client.Reader, current *api.HankoOrganization, writer *keycloak.Client, approval adoption.Approval) (bool, ctrl.Result, error) {
+	run := &organizationAcquisition{r: r, reader: reader, current: current, writer: writer, approval: approval}
+	before, reason := run.prepare(ctx)
+	if reason != "" {
+		return run.result(ctx, nil, "Conflict", reason)
 	}
-	observer, err := buildKCClientForInstance(ctx, reader, source, false)
-	if err != nil || writer == nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionIncomplete")
-	}
-	observer.RestrictToInventory()
-	before, err := readOrganizationAcquisition(ctx, reader, observer, current)
-	if err != nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionIncomplete")
-	}
-	receipt, err := (adoption.Receipt{ContractVersion: adoption.Version, TargetKind: "HankoOrganization", TargetUID: string(current.UID), CandidateHash: approval.CandidateHash}).Canonical()
-	if err != nil {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionApprovalRequired")
-	}
-	groupAcquired, safe := organizationCheckpoint(before.Group.Attributes, current, receipt)
-	nativeAcquired := before.Organization == nil
-	if safe && before.Organization != nil {
-		nativeAcquired, safe = organizationCheckpoint(before.Organization.Attributes, current, receipt)
-	}
+	groupAcquired, nativeAcquired, safe := organizationAcquisitionState(before, current, run.receipt)
 	if !safe {
-		return adoptionResult(ctx, r.Client, current, nil, approval, "Conflict", "AdoptionOwnershipConflict")
+		return run.result(ctx, nil, "Conflict", "AdoptionOwnershipConflict")
 	}
 	candidate := readTargetCandidate(ctx, r.Client, reader, current, true)
 	if reason := adoptionCandidateFailure(candidate, approval); reason != "" {
-		state := "Conflict"
-		if groupAcquired || before.Organization != nil && nativeAcquired {
-			state, reason = "Partial", "AdoptionPartial"
-		}
-		return adoptionResult(ctx, r.Client, current, candidate, approval, state, reason)
+		state, reason := organizationRejectionOutcome(groupAcquired || before.Organization != nil && nativeAcquired, reason)
+		return run.result(ctx, candidate, state, reason)
 	}
 	if groupAcquired && nativeAcquired {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Verified", "AdoptionVerified")
+		return run.result(ctx, candidate, "Verified", "AdoptionVerified")
 	}
-	origin, err := adoptionEndpointOrigin(writer.BaseURL())
-	realm, realmErr := writer.GetRealm(ctx, current.Spec.RealmRef)
-	if err != nil || realmErr != nil || origin != candidate.ProviderIdentity.Origin || realm.ID != candidate.ProviderIdentity.RealmID {
-		return adoptionResult(ctx, r.Client, current, candidate, approval, "Conflict", "AdoptionIdentityChanged")
+	if !organizationWriterMatches(ctx, writer, current, candidate) {
+		return run.result(ctx, candidate, "Conflict", "AdoptionIdentityChanged")
 	}
+	return run.acquireRemaining(ctx, before, groupAcquired, nativeAcquired)
+}
+
+// acquireRemaining marks every part that does not carry the receipt yet and
+// verifies the final candidate.
+func (a *organizationAcquisition) acquireRemaining(ctx context.Context, before *keycloak.OrganizationOwnershipSnapshot, groupAcquired, nativeAcquired bool) (bool, ctrl.Result, error) {
 	for _, native := range []bool{false, true} {
 		if !native && groupAcquired || native && nativeAcquired {
 			continue
 		}
-		// Every remaining checkpoint has independent fresh writer/read-only
-		// observations, target checks and canonical candidate recomputation.
-		candidate = readTargetCandidate(ctx, r.Client, reader, current, true)
-		fresh, err := readOrganizationAcquisition(ctx, reader, writer, current)
-		if err != nil || !before.SameSemantics(fresh) || adoptionCandidateFailure(candidate, approval) != "" || !acquisitionTargetUnchanged(ctx, reader, current) {
-			return adoptionResult(ctx, r.Client, current, candidate, approval, "Partial", "AdoptionPartial")
-		}
-		if validateOrganizationAuthorityRoles(current, r.ProtectedRealm) != nil || validateOrganizationEffectiveAuthorityRoles(ctx, current, r.ProtectedRealm, writer) != nil || validateExistingOrganizationGroupAuthority(ctx, current, r.ProtectedRealm, writer, &fresh.Group) != nil {
-			return adoptionResult(ctx, r.Client, current, candidate, approval, "Conflict", "AdoptionOwnershipConflict")
-		}
-		attrs := fresh.Group.Attributes
-		if native {
-			attrs = fresh.Organization.Attributes
-		}
-		acquired, safe := organizationCheckpoint(attrs, current, receipt)
-		if !safe {
-			return adoptionResult(ctx, r.Client, current, candidate, approval, "Conflict", "AdoptionOwnershipConflict")
-		}
-		if !acquired {
-			_ = writer.MarkOrganizationMemberAdoption(ctx, current.Spec.RealmRef, fresh, native, current.Name, current.Namespace, string(current.UID), receipt)
-		}
-		after, err := readOrganizationAcquisition(ctx, reader, observer, current)
-		if err != nil || !before.SameSemantics(after) || !acquisitionTargetUnchanged(ctx, reader, current) {
-			return adoptionResult(ctx, r.Client, current, candidate, approval, "Partial", "AdoptionPartial")
-		}
-		attrs = after.Group.Attributes
-		if native {
-			attrs = after.Organization.Attributes
-		}
-		acquired, safe = organizationCheckpoint(attrs, current, receipt)
-		if !acquired || !safe {
-			return adoptionResult(ctx, r.Client, current, candidate, approval, "Partial", "AdoptionPartial")
+		after, loopCandidate, state, reason := a.acquireCheckpoint(ctx, before, native)
+		if reason != "" {
+			return a.result(ctx, loopCandidate, state, reason)
 		}
 		before = after
 	}
-	verified := readTargetCandidate(ctx, r.Client, reader, current, true)
-	if adoptionCandidateFailure(verified, approval) != "" {
-		return adoptionResult(ctx, r.Client, current, verified, approval, "Partial", "AdoptionPartial")
+	verified := readTargetCandidate(ctx, a.r.Client, a.reader, a.current, true)
+	if adoptionCandidateFailure(verified, a.approval) != "" {
+		return a.result(ctx, verified, "Partial", "AdoptionPartial")
 	}
-	return adoptionResult(ctx, r.Client, current, verified, approval, "Verified", "AdoptionVerified")
+	return a.result(ctx, verified, "Verified", "AdoptionVerified")
+}
+
+// prepare resolves the source, the observer and the receipt of the run and
+// reads the first ownership snapshot. A non-empty reason reports a failure.
+func (a *organizationAcquisition) prepare(ctx context.Context) (*keycloak.OrganizationOwnershipSnapshot, string) {
+	source, err := resolveAdoptionSource(ctx, a.reader, a.current)
+	if err != nil {
+		return nil, "AdoptionIdentityChanged"
+	}
+	a.observer, err = buildKCClientForInstance(ctx, a.reader, source, false)
+	if err != nil || a.writer == nil {
+		return nil, "AdoptionIncomplete"
+	}
+	a.observer.RestrictToInventory()
+	before, err := readOrganizationAcquisition(ctx, a.reader, a.observer, a.current)
+	if err != nil {
+		return nil, "AdoptionIncomplete"
+	}
+	a.receipt, err = (adoption.Receipt{ContractVersion: adoption.Version, TargetKind: "HankoOrganization", TargetUID: string(a.current.UID), CandidateHash: a.approval.CandidateHash}).Canonical()
+	if err != nil {
+		return nil, "AdoptionApprovalRequired"
+	}
+	return before, ""
+}
+
+// organizationRejectionOutcome maps a rejected candidate to a partial outcome
+// when some part is already acquired, and to a conflict otherwise.
+func organizationRejectionOutcome(partial bool, reason string) (string, string) {
+	if partial {
+		return "Partial", "AdoptionPartial"
+	}
+	return "Conflict", reason
+}
+
+// organizationAcquisitionState reports which parts already carry the receipt
+// and whether the observed ownership is safe to continue from.
+func organizationAcquisitionState(before *keycloak.OrganizationOwnershipSnapshot, current *api.HankoOrganization, receipt string) (groupAcquired, nativeAcquired, safe bool) {
+	groupAcquired, safe = organizationCheckpoint(before.Group.Attributes, current, receipt)
+	nativeAcquired = before.Organization == nil
+	if safe && before.Organization != nil {
+		nativeAcquired, safe = organizationCheckpoint(before.Organization.Attributes, current, receipt)
+	}
+	return groupAcquired, nativeAcquired, safe
+}
+
+// organizationWriterMatches checks that the writer reaches the origin and realm
+// recorded in the approved candidate.
+func organizationWriterMatches(ctx context.Context, writer *keycloak.Client, current *api.HankoOrganization, candidate *api.AdoptionCandidateStatus) bool {
+	origin, err := adoptionEndpointOrigin(writer.BaseURL())
+	realm, realmErr := writer.GetRealm(ctx, current.Spec.RealmRef)
+	return err == nil && realmErr == nil && origin == candidate.ProviderIdentity.Origin && realm.ID == candidate.ProviderIdentity.RealmID
+}
+
+// organizationCheckpointAttributes selects the attributes of the group or of
+// the native organization.
+func organizationCheckpointAttributes(snapshot *keycloak.OrganizationOwnershipSnapshot, native bool) map[string][]string {
+	if native {
+		return snapshot.Organization.Attributes
+	}
+	return snapshot.Group.Attributes
+}
+
+// acquireCheckpoint marks one part and verifies the marking by an independent
+// read. Every remaining checkpoint has independent fresh writer/read-only
+// observations, target checks and canonical candidate recomputation. A
+// non-empty reason reports a failure with its state and candidate.
+func (a *organizationAcquisition) acquireCheckpoint(ctx context.Context, before *keycloak.OrganizationOwnershipSnapshot, native bool) (*keycloak.OrganizationOwnershipSnapshot, *api.AdoptionCandidateStatus, string, string) {
+	current := a.current
+	candidate := readTargetCandidate(ctx, a.r.Client, a.reader, current, true)
+	fresh, err := readOrganizationAcquisition(ctx, a.reader, a.writer, current)
+	if err != nil || !before.SameSemantics(fresh) || adoptionCandidateFailure(candidate, a.approval) != "" || !acquisitionTargetUnchanged(ctx, a.reader, current) {
+		return nil, candidate, "Partial", "AdoptionPartial"
+	}
+	if validateOrganizationAuthorityRoles(current, a.r.ProtectedRealm) != nil || validateOrganizationEffectiveAuthorityRoles(ctx, current, a.r.ProtectedRealm, a.writer) != nil || validateExistingOrganizationGroupAuthority(ctx, current, a.r.ProtectedRealm, a.writer, &fresh.Group) != nil {
+		return nil, candidate, "Conflict", "AdoptionOwnershipConflict"
+	}
+	acquired, safe := organizationCheckpoint(organizationCheckpointAttributes(fresh, native), current, a.receipt)
+	if !safe {
+		return nil, candidate, "Conflict", "AdoptionOwnershipConflict"
+	}
+	if !acquired {
+		_ = a.writer.MarkOrganizationMemberAdoption(ctx, current.Spec.RealmRef, fresh, native, current.Name, current.Namespace, string(current.UID), a.receipt)
+	}
+	after, err := readOrganizationAcquisition(ctx, a.reader, a.observer, current)
+	if err != nil || !before.SameSemantics(after) || !acquisitionTargetUnchanged(ctx, a.reader, current) {
+		return nil, candidate, "Partial", "AdoptionPartial"
+	}
+	acquired, safe = organizationCheckpoint(organizationCheckpointAttributes(after, native), current, a.receipt)
+	if !acquired || !safe {
+		return nil, candidate, "Partial", "AdoptionPartial"
+	}
+	return after, candidate, "", ""
+}
+
+// organizationGateOutcome is a final result of the manage gate.
+type organizationGateOutcome struct {
+	handled bool
+	result  ctrl.Result
+	err     error
+}
+
+func organizationGateOf(handled bool, result ctrl.Result, err error) *organizationGateOutcome {
+	return &organizationGateOutcome{handled, result, err}
 }
 
 // The native root is checked before group lookup, preserving the existing
 // collision boundary in the protected realm. Read failures hold reconciliation.
 func (r *HankoOrganizationReconciler) organizationManageGate(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, approval adoption.Approval) (bool, ctrl.Result, error) {
-	fail := func(err error) (bool, ctrl.Result, error) {
-		result, failure := r.recordOrganizationProviderSecurityError(ctx, org, client.MergeFrom(org.DeepCopy()), err)
-		return true, result, failure
-	}
 	if org.Spec.ParentRef == "" {
-		native, err := kc.GetOrganizationByAlias(ctx, org.Spec.RealmRef, orgSlug(org))
-		if err != nil {
-			// Ordinary Hanko-created realms may initialize the optional feature.
-			// External realms and receipt-backed groups still fail before writes.
-			var realm api.HankoRealm
-			realmErr := r.organizationReader().Get(ctx, client.ObjectKey{Namespace: org.Namespace, Name: org.Spec.RealmRef}, &realm)
-			if !keycloak.IsNotFound(err) || realmErr != nil && client.IgnoreNotFound(realmErr) != nil || realmErr == nil && isImported(realm.Labels) {
-				return fail(err)
-			}
-		}
-		if native != nil && len(native.Attributes[adoption.ReceiptKey]) != 0 {
-			return r.authorizeAdoptedOrganizationManage(ctx, org, kc, approval)
-		}
-		if native != nil && !keycloak.OrganizationOwned(native.Attributes, org.Name, org.Namespace, string(org.UID)) {
-			return fail(errRootOrganizationOwnership)
+		if gate := r.organizationRootGate(ctx, org, kc, approval); gate != nil {
+			return gate.handled, gate.result, gate.err
 		}
 	}
 	path, _, _, err := organizationAdoptionPath(ctx, r.organizationReader(), kc, org)
 	if err != nil {
-		return fail(err)
+		return r.organizationGateFail(ctx, org, err)
 	}
 	group, err := kc.GetGroupByPath(ctx, org.Spec.RealmRef, path)
 	if err != nil && !keycloak.IsNotFound(err) {
-		return fail(err)
+		return r.organizationGateFail(ctx, org, err)
 	}
 	if group != nil && len(group.Attributes[adoption.ReceiptKey]) != 0 {
 		return r.authorizeAdoptedOrganizationManage(ctx, org, kc, approval)
@@ -182,6 +246,37 @@ func (r *HankoOrganizationReconciler) organizationManageGate(ctx context.Context
 		return adoptionResult(ctx, r.Client, org, nil, approval, "Conflict", "AdoptionUnsupported")
 	}
 	return false, ctrl.Result{}, nil
+}
+
+// organizationGateFail records a provider read failure of the manage gate.
+func (r *HankoOrganizationReconciler) organizationGateFail(ctx context.Context, org *api.HankoOrganization, err error) (bool, ctrl.Result, error) {
+	result, failure := r.recordOrganizationProviderSecurityError(ctx, org, client.MergeFrom(org.DeepCopy()), err)
+	return true, result, failure
+}
+
+// organizationRootGate checks the native root organization; a nil outcome
+// means the gate continues with the group lookup.
+func (r *HankoOrganizationReconciler) organizationRootGate(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, approval adoption.Approval) *organizationGateOutcome {
+	native, err := kc.GetOrganizationByAlias(ctx, org.Spec.RealmRef, orgSlug(org))
+	if err != nil && !r.organizationRootReadTolerated(ctx, org, err) {
+		return organizationGateOf(r.organizationGateFail(ctx, org, err))
+	}
+	if native != nil && len(native.Attributes[adoption.ReceiptKey]) != 0 {
+		return organizationGateOf(r.authorizeAdoptedOrganizationManage(ctx, org, kc, approval))
+	}
+	if native != nil && !keycloak.OrganizationOwned(native.Attributes, org.Name, org.Namespace, string(org.UID)) {
+		return organizationGateOf(r.organizationGateFail(ctx, org, errRootOrganizationOwnership))
+	}
+	return nil
+}
+
+// organizationRootReadTolerated reports whether a failed root read may be
+// ignored. Ordinary Hanko-created realms may initialize the optional feature.
+// External realms and receipt-backed groups still fail before writes.
+func (r *HankoOrganizationReconciler) organizationRootReadTolerated(ctx context.Context, org *api.HankoOrganization, err error) bool {
+	var realm api.HankoRealm
+	realmErr := r.organizationReader().Get(ctx, client.ObjectKey{Namespace: org.Namespace, Name: org.Spec.RealmRef}, &realm)
+	return !(!keycloak.IsNotFound(err) || realmErr != nil && client.IgnoreNotFound(realmErr) != nil || realmErr == nil && isImported(realm.Labels)) //nolint:staticcheck // QF1001: the negated guard mirrors the refusal condition.
 }
 
 func (r *HankoOrganizationReconciler) authorizeAdoptedOrganizationManage(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, approval adoption.Approval) (bool, ctrl.Result, error) {

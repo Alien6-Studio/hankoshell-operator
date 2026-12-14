@@ -12,15 +12,15 @@ import (
 )
 
 func tenantScopeLabels(object client.Object) map[string]string {
-	if tenant, present := object.GetLabels()["hanko.sh/tenant"]; present {
-		return map[string]string{"hanko.sh/tenant": tenant}
+	if tenant, present := object.GetLabels()[tenantScopeLabelKey]; present {
+		return map[string]string{tenantScopeLabelKey: tenant}
 	}
 	return nil
 }
 
 func sameTenantScope(first, second client.Object) bool {
-	tenant, present := first.GetLabels()["hanko.sh/tenant"]
-	other, otherPresent := second.GetLabels()["hanko.sh/tenant"]
+	tenant, present := first.GetLabels()[tenantScopeLabelKey]
+	other, otherPresent := second.GetLabels()[tenantScopeLabelKey]
 	return present == otherPresent && tenant == other
 }
 
@@ -32,7 +32,7 @@ func reconcileTenantClient(ctx context.Context, kube client.Client, obj client.O
 		result, err := rejectExperimentalResource(ctx, kube, obj)
 		return true, result, err
 	}
-	if _, labelled := obj.GetLabels()["hanko.sh/tenant"]; !labelled || kc != nil {
+	if _, labelled := obj.GetLabels()[tenantScopeLabelKey]; !labelled || kc != nil {
 		return false, ctrl.Result{}, nil
 	}
 	before, ok := obj.DeepCopyObject().(client.Object)
