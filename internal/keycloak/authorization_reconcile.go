@@ -44,20 +44,27 @@ func (c *Client) establishAuthorizationReconcileOwnership(ctx context.Context, m
 		}
 		if found {
 			owned = journal
-		} else {
-			if target.enabled {
-				return owned, ErrAuthorizationOwnershipConflict
-			}
-			owned.ResourceServerID = target.clientID
-			if err := authorizationOwnershipBudget(model, owned); err != nil {
-				return owned, err
-			}
-			if err := c.saveAuthorizationOwnership(ctx, model, owned); err != nil {
-				return owned, err
-			}
+		} else if owned, err = c.claimAuthorizationResourceServer(ctx, model, owned, target); err != nil {
+			return owned, err
 		}
 	}
 	if err := authorizationOwnershipBudget(model, owned); err != nil {
+		return owned, err
+	}
+	return owned, nil
+}
+
+// claimAuthorizationResourceServer journals a disabled resource server as
+// owned before any mutation. An enabled one without a journal is foreign.
+func (c *Client) claimAuthorizationResourceServer(ctx context.Context, model AuthorizationModel, owned AuthorizationManagedObjects, target authorizationReconcileTarget) (AuthorizationManagedObjects, error) {
+	if target.enabled {
+		return owned, ErrAuthorizationOwnershipConflict
+	}
+	owned.ResourceServerID = target.clientID
+	if err := authorizationOwnershipBudget(model, owned); err != nil {
+		return owned, err
+	}
+	if err := c.saveAuthorizationOwnership(ctx, model, owned); err != nil {
 		return owned, err
 	}
 	return owned, nil

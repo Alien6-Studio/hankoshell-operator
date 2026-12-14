@@ -79,13 +79,13 @@ func (r *HankoTenantReconciler) applyFleetPlan(ctx context.Context, tenant *api.
 	selected := rollout.Content()
 	bundle = &hub.Bundle{Version: bundle.Version, TenantID: tenantID, IAMProfiles: selected.IAMProfiles, Realms: selected.Realms, Apps: selected.Apps, Themes: selected.Themes, ServiceAccounts: selected.ServiceAccounts}
 	delivered := fleetDelivered(tenant, run.checkpoint, verified, decision)
+	delivery := fleetDelivery{verified: verified, checkpoint: run.checkpoint, cacheRef: cacheRef, rollbackRef: run.rollbackRef, decision: decision, rollout: rollout, bundle: bundle, guard: guard, original: &original}
 	if !delivered || tenant.Status.FleetPlan.Cache == nil {
-		delivery := fleetDelivery{verified: verified, checkpoint: run.checkpoint, cacheRef: cacheRef, rollbackRef: run.rollbackRef, decision: decision, rollout: rollout, bundle: bundle, guard: guard, original: &original}
 		if err := r.deliverFleetBundle(ctx, tenant, delivery); err != nil {
 			return "", nil, "", err
 		}
 	}
-	reason, err := r.finalizeFleetPlan(ctx, tenant, verified, decision, rollout, delivered, run.disconnected, guard)
+	reason, err := r.finalizeFleetPlan(ctx, tenant, delivery, delivered, run.disconnected)
 	if err != nil {
 		return "", nil, "", err
 	}
@@ -271,8 +271,9 @@ func (r *HankoTenantReconciler) fleetBundleFailure(ctx context.Context, tenant *
 
 // finalizeFleetPlan persists the final rollout decision and returns the
 // reason to report.
-func (r *HankoTenantReconciler) finalizeFleetPlan(ctx context.Context, tenant *api.HankoTenant, verified fleetplan.Verified, decision *api.FleetRolloutStatus, rollout fleetplan.Rollout, delivered, disconnected bool, guard func() error) (string, error) {
-	if err := guard(); err != nil {
+func (r *HankoTenantReconciler) finalizeFleetPlan(ctx context.Context, tenant *api.HankoTenant, delivery fleetDelivery, delivered, disconnected bool) (string, error) {
+	verified, decision, rollout := delivery.verified, delivery.decision, delivery.rollout
+	if err := delivery.guard(); err != nil {
 		return "", err
 	}
 	patch := fleetStatusPatch(tenant)

@@ -39,7 +39,7 @@ def test_inventory(tagged, extension=False):
 
 
 def partition(tagged, ordinary, manifest):
-    if set(manifest) != set(SHARDS) or not ordinary or not tagged >= ordinary:
+    if set(manifest) != set(SHARDS) or not ordinary or ordinary - tagged:
         raise ValueError("Invalid shard groups or compiled test inventories")
     assigned = []
     for names in manifest.values():
