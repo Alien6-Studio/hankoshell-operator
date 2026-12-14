@@ -88,7 +88,10 @@ func (c *Client) observeAuthorizationGraph(ctx context.Context, model Authorizat
 	if err != nil {
 		return err
 	}
-	observeAuthorizationPermissions(model, state, owned, permissions, semanticScopes, semanticResources, semanticPolicies, wantScopeIDs, wantResourceIDs, wantPolicyIDs)
+	observeAuthorizationPermissions(model, state, owned, permissions, permissionObservationIndex{
+		semanticScopes: semanticScopes, semanticResources: semanticResources, semanticPolicies: semanticPolicies,
+		wantScopeIDs: wantScopeIDs, wantResourceIDs: wantResourceIDs, wantPolicyIDs: wantPolicyIDs,
+	})
 	// Summaries reveal kind only, never arbitrary provider-native names/data.
 	if len(scopes) > len(model.Scopes) {
 		state.NativeObjects = append(state.NativeObjects, AuthorizationNativeObject{Kind: "scope"})
@@ -255,7 +258,17 @@ func (c *Client) observeAuthorizationPolicies(ctx context.Context, model Authori
 	return semanticPolicies, wantPolicyIDs, nil
 }
 
-func observeAuthorizationPermissions(model AuthorizationModel, state *AuthorizationState, owned AuthorizationManagedObjects, permissions map[string]authorizationPermissionRepresentation, semanticScopes, semanticResources, semanticPolicies, wantScopeIDs, wantResourceIDs map[string]string, wantPolicyIDs map[string][]string) {
+// permissionObservationIndex carries the semantic names and desired IDs
+// resolved from scopes, resources and policies for permission observation.
+type permissionObservationIndex struct {
+	semanticScopes, semanticResources, semanticPolicies map[string]string
+	wantScopeIDs, wantResourceIDs                       map[string]string
+	wantPolicyIDs                                       map[string][]string
+}
+
+func observeAuthorizationPermissions(model AuthorizationModel, state *AuthorizationState, owned AuthorizationManagedObjects, permissions map[string]authorizationPermissionRepresentation, index permissionObservationIndex) {
+	semanticScopes, semanticResources, semanticPolicies := index.semanticScopes, index.semanticResources, index.semanticPolicies
+	wantScopeIDs, wantResourceIDs, wantPolicyIDs := index.wantScopeIDs, index.wantResourceIDs, index.wantPolicyIDs
 	o := &state.Observation
 	for _, want := range model.Permissions {
 		got, exists := permissions[want.Name]

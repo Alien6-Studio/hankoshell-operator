@@ -70,19 +70,27 @@ func (c *Client) InventoryClients(ctx context.Context, realm string) ([]Inventor
 		}
 		seenIDs[item.ID] = true
 		seenNames[item.ClientID] = true
-		var full InventoryClient
-		if item.ID == "" {
-			return nil, ErrApplicationPrecondition
-		}
-		if err := c.get(ctx, applicationPath(realm, item.ID), &full); err != nil {
+		full, err := c.inventoryExactClient(ctx, realm, item)
+		if err != nil {
 			return nil, err
-		}
-		if full.ID != item.ID || full.ClientID != item.ClientID {
-			return nil, ErrApplicationPrecondition
 		}
 		listed[i] = full
 	}
 	return listed, nil
+}
+
+func (c *Client) inventoryExactClient(ctx context.Context, realm string, item InventoryClient) (InventoryClient, error) {
+	var full InventoryClient
+	if item.ID == "" {
+		return full, ErrApplicationPrecondition
+	}
+	if err := c.get(ctx, applicationPath(realm, item.ID), &full); err != nil {
+		return full, err
+	}
+	if full.ID != item.ID || full.ClientID != item.ClientID {
+		return full, ErrApplicationPrecondition
+	}
+	return full, nil
 }
 
 func (c *Client) InventoryRealmRoles(ctx context.Context, realm string) ([]RealmRole, error) {
@@ -182,22 +190,11 @@ func (c *Client) inventoryAuthorization(ctx context.Context, realm, id string, l
 		return g, ErrAuthorizationReadLimit
 	}
 	for _, p := range policies.byID {
-		var associated []struct {
-			ID string `json:"id"`
-		}
-		if err := c.get(ctx, base+authorizationPolicyPath+"/"+url.PathEscape(p.ID)+"/associatedPolicies", &associated); err != nil {
+		withChildren, err := c.inventoryPolicyWithChildren(ctx, base, p)
+		if err != nil {
 			return g, err
 		}
-		if len(associated) > 1024 {
-			return g, ErrAuthorizationReadLimit
-		}
-		for _, child := range associated {
-			if child.ID == "" {
-				return g, ErrAuthorizationReadLimit
-			}
-			p.AssociatedPolicies = append(p.AssociatedPolicies, child.ID)
-		}
-		g.Policies = append(g.Policies, p)
+		g.Policies = append(g.Policies, withChildren)
 	}
 	_, permissions, err := c.loadAuthorizationPermissions(ctx, base)
 	if err != nil {
@@ -210,6 +207,25 @@ func (c *Client) inventoryAuthorization(ctx context.Context, realm, id string, l
 		g.Permissions = append(g.Permissions, p)
 	}
 	return g, nil
+}
+
+func (c *Client) inventoryPolicyWithChildren(ctx context.Context, base string, p InventoryAuthorizationPolicy) (InventoryAuthorizationPolicy, error) {
+	var associated []struct {
+		ID string `json:"id"`
+	}
+	if err := c.get(ctx, base+authorizationPolicyPath+"/"+url.PathEscape(p.ID)+"/associatedPolicies", &associated); err != nil {
+		return p, err
+	}
+	if len(associated) > 1024 {
+		return p, ErrAuthorizationReadLimit
+	}
+	for _, child := range associated {
+		if child.ID == "" {
+			return p, ErrAuthorizationReadLimit
+		}
+		p.AssociatedPolicies = append(p.AssociatedPolicies, child.ID)
+	}
+	return p, nil
 }
 
 // InventoryOrganizationsEnabled avoids a misleading 404 when the optional

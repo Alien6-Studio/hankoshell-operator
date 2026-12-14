@@ -80,17 +80,26 @@ func journalValue(representation map[string]any) string {
 	value, _ := attrs[authorizationOwnerAttribute].(string)
 	return value
 }
+func wellFormedJournalAttributes(representation map[string]any) bool {
+	raw, exists := representation["attributes"]
+	if !exists || raw == nil {
+		return true
+	}
+	attrs, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	if value, exists := attrs[authorizationOwnerAttribute]; exists && value != nil {
+		if _, ok := value.(string); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func parseAuthorizationJournal(representation map[string]any, owner, clientID string) (AuthorizationManagedObjects, bool, error) {
-	if raw, exists := representation["attributes"]; exists && raw != nil {
-		attrs, ok := raw.(map[string]any)
-		if !ok {
-			return AuthorizationManagedObjects{}, false, ErrAuthorizationOwnershipConflict
-		}
-		if value, exists := attrs[authorizationOwnerAttribute]; exists && value != nil {
-			if _, ok := value.(string); !ok {
-				return AuthorizationManagedObjects{}, false, ErrAuthorizationOwnershipConflict
-			}
-		}
+	if !wellFormedJournalAttributes(representation) {
+		return AuthorizationManagedObjects{}, false, ErrAuthorizationOwnershipConflict
 	}
 	value := journalValue(representation)
 	if value == "" {
@@ -288,17 +297,7 @@ func authorizationOwnershipBudget(model AuthorizationModel, owned AuthorizationM
 	}
 	for _, permission := range model.Permissions {
 		owned.Permissions = budgetReference(owned.Permissions, permission.Name)
-		roles, clients, organizations := false, false, false
-		for _, principal := range permission.Principals {
-			switch principal.Kind {
-			case "realm_role":
-				roles = true
-			case "organization":
-				organizations = true
-			default:
-				clients = true
-			}
-		}
+		roles, clients, organizations := principalKinds(permission.Principals)
 		if roles {
 			owned.Policies = budgetReference(owned.Policies, permission.Name+"#realm_roles")
 		}
@@ -314,6 +313,20 @@ func authorizationOwnershipBudget(model AuthorizationModel, owned AuthorizationM
 	}
 	return nil
 }
+func principalKinds(principals []AuthorizationPrincipal) (roles, clients, organizations bool) {
+	for _, principal := range principals {
+		switch principal.Kind {
+		case "realm_role":
+			roles = true
+		case "organization":
+			organizations = true
+		default:
+			clients = true
+		}
+	}
+	return roles, clients, organizations
+}
+
 func budgetReference(refs []AuthorizationManagedReference, name string) []AuthorizationManagedReference {
 	if _, exists := refsByName(refs)[name]; !exists {
 		return append(slices.Clone(refs), AuthorizationManagedReference{Name: name})

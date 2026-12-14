@@ -148,7 +148,7 @@ func (c *Client) ownedScopeClient(ctx context.Context, realm, clientID, uid, exp
 	if err != nil {
 		return nil, err
 	}
-	if !ServiceAccountOwned(app, uid) || !m2mAuthenticationEnvelope(app) || app.ClientAuthenticatorType != "client-secret" || (expectedID != "" && app.ID != expectedID) {
+	if !ServiceAccountOwned(app, uid) || !m2mAuthenticationEnvelope(app) || app.ClientAuthenticatorType != clientSecretMethod || (expectedID != "" && app.ID != expectedID) {
 		return nil, ErrApplicationPrecondition
 	}
 	if _, adopted := app.Attributes[adoption.ReceiptKey]; adopted {

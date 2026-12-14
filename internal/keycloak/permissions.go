@@ -21,81 +21,103 @@ type AdminOperation struct {
 	Permission string
 }
 
+const (
+	methodsGetPost          = "GET,POST"
+	methodsGetPut           = "GET,PUT"
+	methodsPutDelete        = "PUT,DELETE"
+	methodsGetPutDelete     = "GET,PUT,DELETE"
+	pathAdminRealms         = "/admin/realms"
+	pathAdminRealm          = "/admin/realms/{realm}"
+	permViewManageRealm     = "view-realm / manage-realm"
+	permViewManageClients   = "view-clients / manage-clients"
+	permViewOrManageClients = "view-clients or manage-clients"
+	permManageClients       = "manage-clients"
+	permViewManageUsers     = "view-users / manage-users"
+	opRealmRoles            = "realm-roles"
+	opClientRoles           = "client-roles"
+	opOAuthClientScopes     = "oauth-client-scopes"
+	opIdentityProviders     = "identity-providers"
+	opGroupRoles            = "group-roles"
+	opBoundedDelegation     = "bounded-delegation"
+	permViewManageAuthz     = "view-authorization / manage-authorization or manage-clients"
+	permViewOrManageAuthz   = "view-authorization or manage-authorization or manage-clients"
+)
+
 var adminOperations = []AdminOperation{
 	{"discovery", "GET", "/admin/serverinfo", "any administrative role; version visibility is version-dependent"},
-	{"realms", "GET", "/admin/realms", "view-realm (each target; filtered representations)"},
-	{"realm-creation", "POST", "/admin/realms", "master realm role create-realm; native creator grants"},
-	{"realms", "GET", "/admin/realms/{realm}", "view-realm or manage-realm"},
-	{"realms", "PUT,DELETE", "/admin/realms/{realm}", "manage-realm"},
+	{"realms", "GET", pathAdminRealms, "view-realm (each target; filtered representations)"},
+	{"realm-creation", "POST", pathAdminRealms, "master realm role create-realm; native creator grants"},
+	{"realms", "GET", pathAdminRealm, "view-realm or manage-realm"},
+	{"realms", methodsPutDelete, pathAdminRealm, "manage-realm"},
 	{"sessions", "POST", "/admin/realms/{realm}/logout-all", "manage-users"},
-	{"realm-policy", "GET,PUT", "/admin/realms/{realm}/authentication/required-actions/CONFIGURE_TOTP", "view-realm / manage-realm"},
+	{"realm-policy", methodsGetPut, "/admin/realms/{realm}/authentication/required-actions/CONFIGURE_TOTP", permViewManageRealm},
 	{"events", "PUT", "/admin/realms/{realm}/events/config", "manage-events"},
-	{"realm-roles", "GET,POST", "/admin/realms/{realm}/roles", "view-realm / manage-realm"},
-	{"realm-roles", "GET,PUT,DELETE", "/admin/realms/{realm}/roles/{role}", "view-realm / manage-realm"},
-	{"realm-roles", "GET,POST", "/admin/realms/{realm}/roles/{role}/composites", "view-realm / manage-realm"},
-	{"realm-roles", "GET", "/admin/realms/{realm}/roles/{role}/composites/realm", "view-realm or manage-realm"},
-	{"clients", "GET,POST", "/admin/realms/{realm}/clients", "view-clients / manage-clients"},
-	{"clients", "GET,PUT,DELETE", "/admin/realms/{realm}/clients/{client}", "view-clients / manage-clients"},
+	{opRealmRoles, methodsGetPost, "/admin/realms/{realm}/roles", permViewManageRealm},
+	{opRealmRoles, methodsGetPutDelete, "/admin/realms/{realm}/roles/{role}", permViewManageRealm},
+	{opRealmRoles, methodsGetPost, "/admin/realms/{realm}/roles/{role}/composites", permViewManageRealm},
+	{opRealmRoles, "GET", "/admin/realms/{realm}/roles/{role}/composites/realm", "view-realm or manage-realm"},
+	{"clients", methodsGetPost, "/admin/realms/{realm}/clients", permViewManageClients},
+	{"clients", methodsGetPutDelete, "/admin/realms/{realm}/clients/{client}", permViewManageClients},
 	{"credentials", "GET", "/admin/realms/{realm}/clients/{client}/client-secret", "26.8.2: manage-clients; 26.7.5: view-clients also exposes secrets"},
-	{"credentials", "POST", "/admin/realms/{realm}/clients/{client}/client-secret", "manage-clients"},
-	{"client-roles", "GET,POST", "/admin/realms/{realm}/clients/{client}/roles", "view-clients / manage-clients"},
-	{"client-roles", "GET,PUT,DELETE", "/admin/realms/{realm}/clients/{client}/roles/{role}", "view-clients / manage-clients"},
-	{"client-roles", "GET", "/admin/realms/{realm}/clients/{client}/roles/{role}/composites", "view-clients"},
+	{"credentials", "POST", "/admin/realms/{realm}/clients/{client}/client-secret", permManageClients},
+	{opClientRoles, methodsGetPost, "/admin/realms/{realm}/clients/{client}/roles", permViewManageClients},
+	{opClientRoles, methodsGetPutDelete, "/admin/realms/{realm}/clients/{client}/roles/{role}", permViewManageClients},
+	{opClientRoles, "GET", "/admin/realms/{realm}/clients/{client}/roles/{role}/composites", "view-clients"},
 	{"client-scopes", "GET,POST,DELETE", "/admin/realms/{realm}/clients/{client}/scope-mappings/realm", "view-clients / manage-clients and permission to map the realm role"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/default-default-client-scopes", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/default-optional-client-scopes", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "POST", "/admin/realms/{realm}/client-scopes", "manage-clients"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/client-scopes/{scope}/protocol-mappers/models", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/client-scopes/{scope}/scope-mappings", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/client-scopes", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/client-scopes/{scope}", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/clients/{client}/default-client-scopes", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "GET", "/admin/realms/{realm}/clients/{client}/optional-client-scopes", "view-clients or manage-clients"},
-	{"oauth-client-scopes", "PUT,DELETE", "/admin/realms/{realm}/clients/{client}/default-client-scopes/{scope}", "manage-clients"},
-	{"oauth-client-scopes", "PUT,DELETE", "/admin/realms/{realm}/clients/{client}/optional-client-scopes/{scope}", "manage-clients"},
-	{"protocol-mappers", "GET,POST", "/admin/realms/{realm}/clients/{client}/protocol-mappers/models", "view-clients / manage-clients; 26.8.2 writes: also manage-realm or a realm-delegated mapper type"},
-	{"protocol-mappers", "PUT,DELETE", "/admin/realms/{realm}/clients/{client}/protocol-mappers/models/{mapper}", "manage-clients; 26.8.2: also manage-realm or a realm-delegated mapper type"},
-	{"identity-providers", "GET,POST", "/admin/realms/{realm}/identity-provider/instances", "view-identity-providers / manage-identity-providers"},
-	{"identity-providers", "GET", "/admin/realms/{realm}/identity-provider/instances/{alias}", "view-identity-providers or manage-identity-providers"},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/default-default-client-scopes", permViewOrManageClients},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/default-optional-client-scopes", permViewOrManageClients},
+	{opOAuthClientScopes, "POST", "/admin/realms/{realm}/client-scopes", permManageClients},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/client-scopes/{scope}/protocol-mappers/models", permViewOrManageClients},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/client-scopes/{scope}/scope-mappings", permViewOrManageClients},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/client-scopes", permViewOrManageClients},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/client-scopes/{scope}", permViewOrManageClients},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/clients/{client}/default-client-scopes", permViewOrManageClients},
+	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/clients/{client}/optional-client-scopes", permViewOrManageClients},
+	{opOAuthClientScopes, methodsPutDelete, "/admin/realms/{realm}/clients/{client}/default-client-scopes/{scope}", permManageClients},
+	{opOAuthClientScopes, methodsPutDelete, "/admin/realms/{realm}/clients/{client}/optional-client-scopes/{scope}", permManageClients},
+	{"protocol-mappers", methodsGetPost, "/admin/realms/{realm}/clients/{client}/protocol-mappers/models", "view-clients / manage-clients; 26.8.2 writes: also manage-realm or a realm-delegated mapper type"},
+	{"protocol-mappers", methodsPutDelete, "/admin/realms/{realm}/clients/{client}/protocol-mappers/models/{mapper}", "manage-clients; 26.8.2: also manage-realm or a realm-delegated mapper type"},
+	{opIdentityProviders, methodsGetPost, "/admin/realms/{realm}/identity-provider/instances", "view-identity-providers / manage-identity-providers"},
+	{opIdentityProviders, "GET", "/admin/realms/{realm}/identity-provider/instances/{alias}", "view-identity-providers or manage-identity-providers"},
 	{"workload-trust-flow", "GET", "/admin/realms/{realm}/authentication/flows", "view-realm"},
 	{"workload-trust-flow", "GET", "/admin/realms/{realm}/authentication/flows/{alias}/executions", "view-realm"},
-	{"identity-providers", "PUT,DELETE", "/admin/realms/{realm}/identity-provider/instances/{alias}", "manage-identity-providers"},
-	{"identity-provider-mappers", "GET,POST", "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers", "view-identity-providers / manage-identity-providers"},
-	{"identity-provider-mappers", "PUT,DELETE", "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mapper}", "manage-identity-providers"},
+	{opIdentityProviders, methodsPutDelete, "/admin/realms/{realm}/identity-provider/instances/{alias}", "manage-identity-providers"},
+	{"identity-provider-mappers", methodsGetPost, "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers", "view-identity-providers / manage-identity-providers"},
+	{"identity-provider-mappers", methodsPutDelete, "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mapper}", "manage-identity-providers"},
 	{"groups", "GET", "/admin/realms/{realm}/group-by-path/{path...}", "view-users or manage-users"},
-	{"groups", "GET,POST", "/admin/realms/{realm}/groups", "view-users / manage-users"},
-	{"groups", "GET,PUT,DELETE", "/admin/realms/{realm}/groups/{group}", "view-users / manage-users"},
+	{"groups", methodsGetPost, "/admin/realms/{realm}/groups", permViewManageUsers},
+	{"groups", methodsGetPutDelete, "/admin/realms/{realm}/groups/{group}", permViewManageUsers},
 	{"group-cleanup-members", "GET", "/admin/realms/{realm}/groups/{group}/members", "view-users or manage-users; cleanup existence only, max=1"},
-	{"groups", "GET,POST", "/admin/realms/{realm}/groups/{group}/children", "view-users / manage-users"},
-	{"group-roles", "GET", "/admin/realms/{realm}/groups/{group}/role-mappings", "view-users"},
-	{"group-roles", "GET,POST", "/admin/realms/{realm}/groups/{group}/role-mappings/realm", "view-users / manage-users and permission to map the realm role"},
-	{"group-roles", "GET,POST", "/admin/realms/{realm}/groups/{group}/role-mappings/clients/{client}", "view-users / manage-users and permission to map the client role"},
-	{"organizations", "GET,POST", "/admin/realms/{realm}/organizations", "view-organizations / manage-organizations or manage-realm"},
-	{"organizations", "GET,PUT,DELETE", "/admin/realms/{realm}/organizations/{organization}", "view-organizations / manage-organizations or manage-realm"},
+	{"groups", methodsGetPost, "/admin/realms/{realm}/groups/{group}/children", permViewManageUsers},
+	{opGroupRoles, "GET", "/admin/realms/{realm}/groups/{group}/role-mappings", "view-users"},
+	{opGroupRoles, methodsGetPost, "/admin/realms/{realm}/groups/{group}/role-mappings/realm", "view-users / manage-users and permission to map the realm role"},
+	{opGroupRoles, methodsGetPost, "/admin/realms/{realm}/groups/{group}/role-mappings/clients/{client}", "view-users / manage-users and permission to map the client role"},
+	{"organizations", methodsGetPost, "/admin/realms/{realm}/organizations", "view-organizations / manage-organizations or manage-realm"},
+	{"organizations", methodsGetPutDelete, "/admin/realms/{realm}/organizations/{organization}", "view-organizations / manage-organizations or manage-realm"},
 	{"organization-cleanup-members", "GET", "/admin/realms/{realm}/organizations/{organization}/members", "view-organizations or manage-organizations; cleanup existence only, max=1"},
-	{"organization-idps", "GET,POST", "/admin/realms/{realm}/organizations/{organization}/identity-providers", "view-organizations / manage-organizations (or manage-realm) and manage-identity-providers"},
+	{"organization-idps", methodsGetPost, "/admin/realms/{realm}/organizations/{organization}/identity-providers", "view-organizations / manage-organizations (or manage-realm) and manage-identity-providers"},
 	{"organization-idps", "DELETE", "/admin/realms/{realm}/organizations/{organization}/identity-providers/{alias}", "manage-organizations (or manage-realm) and manage-identity-providers"},
-	{"authorization", "GET,POST", "/admin/realms/{realm}/clients/{client}/authz/resource-server/scope", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET,PUT,DELETE", "/admin/realms/{realm}/clients/{client}/authz/resource-server/scope/{object}", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET,POST", "/admin/realms/{realm}/clients/{client}/authz/resource-server/resource", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET,PUT,DELETE", "/admin/realms/{realm}/clients/{client}/authz/resource-server/resource/{object}", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/{object}/associatedPolicies", "view-authorization or manage-authorization or manage-clients"},
-	{"authorization", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy", "view-authorization or manage-authorization or manage-clients"},
-	{"authorization", "GET,POST", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/role", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET,POST", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/client", "view-authorization / manage-authorization or manage-clients"},
-	{"organization-authorization", "GET,POST", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/group", "view-authorization / manage-authorization or manage-clients; strict group resolution additionally requires view-users"},
-	{"organization-authorization", "GET,PUT", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/group/{object}", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET,PUT", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/role/{object}", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET,PUT", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/client/{object}", "view-authorization / manage-authorization or manage-clients"},
+	{"authorization", methodsGetPost, "/admin/realms/{realm}/clients/{client}/authz/resource-server/scope", permViewManageAuthz},
+	{"authorization", methodsGetPutDelete, "/admin/realms/{realm}/clients/{client}/authz/resource-server/scope/{object}", permViewManageAuthz},
+	{"authorization", methodsGetPost, "/admin/realms/{realm}/clients/{client}/authz/resource-server/resource", permViewManageAuthz},
+	{"authorization", methodsGetPutDelete, "/admin/realms/{realm}/clients/{client}/authz/resource-server/resource/{object}", permViewManageAuthz},
+	{"authorization", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/{object}/associatedPolicies", permViewOrManageAuthz},
+	{"authorization", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy", permViewOrManageAuthz},
+	{"authorization", methodsGetPost, "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/role", permViewManageAuthz},
+	{"authorization", methodsGetPost, "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/client", permViewManageAuthz},
+	{"organization-authorization", methodsGetPost, "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/group", "view-authorization / manage-authorization or manage-clients; strict group resolution additionally requires view-users"},
+	{"organization-authorization", methodsGetPut, "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/group/{object}", permViewManageAuthz},
+	{"authorization", methodsGetPut, "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/role/{object}", permViewManageAuthz},
+	{"authorization", methodsGetPut, "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/client/{object}", permViewManageAuthz},
 	{"authorization", "DELETE", "/admin/realms/{realm}/clients/{client}/authz/resource-server/policy/{object}", "manage-authorization or manage-clients"},
-	{"authorization", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission", "view-authorization or manage-authorization or manage-clients"},
-	{"authorization", "GET,POST", "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission/scope", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization", "GET,PUT", "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission/scope/{object}", "view-authorization / manage-authorization or manage-clients"},
-	{"authorization-native-dependencies", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission/resource", "view-authorization or manage-authorization or manage-clients"},
+	{"authorization", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission", permViewOrManageAuthz},
+	{"authorization", methodsGetPost, "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission/scope", permViewManageAuthz},
+	{"authorization", methodsGetPut, "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission/scope/{object}", permViewManageAuthz},
+	{"authorization-native-dependencies", "GET", "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission/resource", permViewOrManageAuthz},
 	{"authorization", "DELETE", "/admin/realms/{realm}/clients/{client}/authz/resource-server/permission/{object}", "manage-authorization or manage-clients"},
-	{"bounded-delegation", "GET", "/admin/realms/{realm}/clients/{client}/service-account-user", "view-clients and view-users; UID-verified software client only"},
-	{"bounded-delegation", "GET", "/admin/realms/{realm}/users/{user}/role-mappings/realm/composite", "view-users; verified software service-account ID only"},
-	{"bounded-delegation", "GET", "/admin/realms/{realm}/users/{user}/groups", "view-users; verified software service-account ID only, max=129"},
+	{opBoundedDelegation, "GET", "/admin/realms/{realm}/clients/{client}/service-account-user", "view-clients and view-users; UID-verified software client only"},
+	{opBoundedDelegation, "GET", "/admin/realms/{realm}/users/{user}/role-mappings/realm/composite", "view-users; verified software service-account ID only"},
+	{opBoundedDelegation, "GET", "/admin/realms/{realm}/users/{user}/groups", "view-users; verified software service-account ID only, max=129"},
 	{"service-account-roles", "GET,POST,DELETE", "/admin/realms/{realm}/users/{user}/role-mappings/realm", "view-users / manage-users and permission to map the realm role; service account of the owned m2m client only"},
 }
 
@@ -118,21 +140,20 @@ func matchAdminPath(pattern, path string) bool {
 			return false
 		}
 		if segment == "{path...}" {
-			for _, part := range actual[i:] {
-				if part == "" {
-					return false
-				}
-			}
-			return true
+			return !slices.Contains(actual[i:], "")
 		}
-		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
-			continue
-		}
-		if actual[i] != segment {
+		if !matchAdminSegment(segment, actual[i]) {
 			return false
 		}
 	}
 	return len(want) == len(actual)
+}
+
+func matchAdminSegment(segment, actual string) bool {
+	if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+		return true
+	}
+	return actual == segment
 }
 
 func (c *Client) do(req *http.Request) (*http.Response, error) {

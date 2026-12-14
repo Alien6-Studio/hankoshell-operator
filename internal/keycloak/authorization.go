@@ -285,7 +285,7 @@ func (c *Client) ReconcileAuthorization(ctx context.Context, model Authorization
 	if err != nil {
 		return AuthorizationState{ResourceServerID: clientID, ManagedObjects: progress}, err
 	}
-	permissionRefs, err := c.reconcileAuthorizationPermissions(ctx, base, model.Permissions, scopeIDs, resourceIDs, policiesByPermission, owned.Permissions, checkpoint)
+	permissionRefs, err := c.reconcileAuthorizationPermissions(ctx, base, model.Permissions, authorizationPermissionBindings{scopeIDs: scopeIDs, resourceIDs: resourceIDs, policyIDs: policiesByPermission}, owned.Permissions, checkpoint)
 	if err != nil {
 		return AuthorizationState{ResourceServerID: clientID, ManagedObjects: progress}, err
 	}
@@ -702,7 +702,14 @@ func (c *Client) ensureAuthorizationPolicy(ctx context.Context, base string, des
 	return AuthorizationManagedReference{Name: desired.logical, ID: owned.ID}, nil
 }
 
-func (c *Client) reconcileAuthorizationPermissions(ctx context.Context, base string, desired []AuthorizationPermission, scopeIDs, resourceIDs map[string]string, policyIDs map[string][]string, owned []AuthorizationManagedReference, checkpoint authorizationCheckpoint) ([]AuthorizationManagedReference, error) {
+// authorizationPermissionBindings holds the provider IDs a desired permission
+// binds to, by logical name.
+type authorizationPermissionBindings struct {
+	scopeIDs, resourceIDs map[string]string
+	policyIDs             map[string][]string
+}
+
+func (c *Client) reconcileAuthorizationPermissions(ctx context.Context, base string, desired []AuthorizationPermission, bindings authorizationPermissionBindings, owned []AuthorizationManagedReference, checkpoint authorizationCheckpoint) ([]AuthorizationManagedReference, error) {
 	byID, byName, err := c.loadAuthorizationPermissions(ctx, base)
 	if err != nil {
 		return nil, err
@@ -710,7 +717,7 @@ func (c *Client) reconcileAuthorizationPermissions(ctx context.Context, base str
 	ownedByName := refsByName(owned)
 	refs := make([]AuthorizationManagedReference, 0, len(desired))
 	for _, permission := range desired {
-		want := buildAuthorizationPermission(permission, scopeIDs, resourceIDs, policyIDs)
+		want := buildAuthorizationPermission(permission, bindings.scopeIDs, bindings.resourceIDs, bindings.policyIDs)
 		ref, err := c.ensureAuthorizationPermission(ctx, base, want, ownedByName[permission.Name], byID, byName)
 		if err != nil {
 			return nil, err
@@ -738,16 +745,10 @@ func (c *Client) loadAuthorizationPermissions(ctx context.Context, base string) 
 		return nil, nil, err
 	}
 	for _, item := range current {
-		generic, found := byName[item.Name]
-		if !found || generic.ID != item.ID || generic.Type != "scope" || (item.Type != "" && item.Type != "scope") {
-			return nil, nil, ErrAuthorizationReadLimit
-		}
-		item.Type = "scope"
-		policies, err := c.authorizationPermissionPolicies(ctx, base, item.ID)
+		item, err := c.loadScopePermission(ctx, base, item, byName)
 		if err != nil {
 			return nil, nil, err
 		}
-		item.Policies = policies
 		byID[item.ID], byName[item.Name] = item, item
 	}
 	for _, item := range allPermissions {
@@ -758,6 +759,22 @@ func (c *Client) loadAuthorizationPermissions(ctx context.Context, base string) 
 		}
 	}
 	return byID, byName, nil
+}
+
+// loadScopePermission checks a scope permission against the generic listing
+// and attaches its associated policies.
+func (c *Client) loadScopePermission(ctx context.Context, base string, item authorizationPermissionRepresentation, byName map[string]authorizationPermissionRepresentation) (authorizationPermissionRepresentation, error) {
+	generic, found := byName[item.Name]
+	if !found || generic.ID != item.ID || generic.Type != "scope" || (item.Type != "" && item.Type != "scope") {
+		return item, ErrAuthorizationReadLimit
+	}
+	item.Type = "scope"
+	policies, err := c.authorizationPermissionPolicies(ctx, base, item.ID)
+	if err != nil {
+		return item, err
+	}
+	item.Policies = policies
+	return item, nil
 }
 
 func (c *Client) authorizationPermissionPolicies(ctx context.Context, base, permissionID string) ([]string, error) {

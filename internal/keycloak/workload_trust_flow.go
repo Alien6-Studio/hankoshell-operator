@@ -101,7 +101,7 @@ func qualifiedFederatedExecutions(executions []WorkloadFlowExecution) bool {
 			return false
 		}
 		seen[e.ID] = true
-		if e.ProviderID == "federated-jwt" {
+		if e.ProviderID == federatedJWTMethod {
 			fed++
 		}
 	}
@@ -113,7 +113,7 @@ func qualifiedWorkloadExecution(e WorkloadFlowExecution) bool {
 		return false
 	}
 	switch e.ProviderID {
-	case "client-secret", "client-jwt", "client-secret-jwt", "client-x509", "federated-jwt":
+	case clientSecretMethod, "client-jwt", "client-secret-jwt", "client-x509", federatedJWTMethod:
 		return true
 	default:
 		return false

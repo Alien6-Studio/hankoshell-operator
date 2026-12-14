@@ -210,21 +210,25 @@ func (a applicationConsent) grant(ctx context.Context, app *Application, want []
 		}
 	}
 	for _, s := range want {
-		d, err := a.ensureDefinition(ctx, s, inv)
-		if err != nil {
-			return err
-		}
-		if hasConsentAttachment(attached, d.ID, d.Name) {
-			continue
-		}
-		if err = a.guard(ctx); err != nil {
-			return err
-		}
-		if err = a.c.putJSON(ctx, a.clientPath+"/optional-client-scopes/"+url.PathEscape(d.ID), nil); err != nil {
+		if err = a.attachScope(ctx, s, inv, attached); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (a applicationConsent) attachScope(ctx context.Context, s ConsentScope, inv map[string]oauthClientScope, attached []oauthClientScope) error {
+	d, err := a.ensureDefinition(ctx, s, inv)
+	if err != nil {
+		return err
+	}
+	if hasConsentAttachment(attached, d.ID, d.Name) {
+		return nil
+	}
+	if err = a.guard(ctx); err != nil {
+		return err
+	}
+	return a.c.putJSON(ctx, a.clientPath+"/optional-client-scopes/"+url.PathEscape(d.ID), nil)
 }
 
 func (a applicationConsent) confirm(ctx context.Context, desired map[string]string) error {
@@ -281,12 +285,9 @@ func (c *Client) ReconcileApplicationConsent(ctx context.Context, realm, realmUI
 	if realmUID == "" || appUID == "" || verify == nil || len(want) > 16 {
 		return ErrApplicationPrecondition
 	}
-	desired := map[string]string{}
-	for _, s := range want {
-		if !ValidConsentScope(s) || desired[s.Name] != "" {
-			return ErrApplicationPrecondition
-		}
-		desired[s.Name] = s.Text
+	desired, ok := desiredConsentScopes(want)
+	if !ok {
+		return ErrApplicationPrecondition
 	}
 	if err := verify(ctx); err != nil {
 		return err
@@ -314,6 +315,17 @@ func (c *Client) ReconcileApplicationConsent(ctx context.Context, realm, realmUI
 		return nil
 	}
 	return a.reconcile(ctx, app, want, desired)
+}
+
+func desiredConsentScopes(want []ConsentScope) (map[string]string, bool) {
+	desired := map[string]string{}
+	for _, s := range want {
+		if !ValidConsentScope(s) || desired[s.Name] != "" {
+			return nil, false
+		}
+		desired[s.Name] = s.Text
+	}
+	return desired, true
 }
 
 func (a applicationConsent) reconcile(ctx context.Context, app *Application, want []ConsentScope, desired map[string]string) error {

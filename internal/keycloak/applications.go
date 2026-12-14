@@ -82,7 +82,7 @@ func (c *Client) ReadApplicationChildren(ctx context.Context, realm string, app 
 			return ApplicationChildren{}, err
 		}
 	}
-	if app.Protocol == "openid-connect" {
+	if app.Protocol == openIDConnectProtocol {
 		mappers, err := c.listClientProtocolMappersByUUID(ctx, realm, app.ID)
 		if err != nil {
 			return ApplicationChildren{}, err
@@ -230,8 +230,8 @@ func preserveApplicationSiblingAttributes(current map[string]any, next map[strin
 		}
 	}
 	if _, actor := current[BoundedDelegationActorAttribute].(string); actor {
-		if value, ok := current["standard.token.exchange.enabled"].(string); ok {
-			next["standard.token.exchange.enabled"] = value
+		if value, ok := current[tokenExchangeAttribute].(string); ok {
+			next[tokenExchangeAttribute] = value
 		}
 	}
 }
@@ -250,7 +250,7 @@ func (c *Client) MarkApplicationOwner(ctx context.Context, realm string, expecte
 	if attrs == nil {
 		attrs = map[string]any{}
 	}
-	if current["clientId"] != expected.ClientID || current["protocol"] != expected.Protocol || (attrs[ownerKey] != nil && attrs[ownerKey] != "") || attrs["hanko.sh/client-owner-kind"] != nil || attrs["hanko.sh/client-owner-uid"] != nil || attrs["hanko.sh/adoption-receipt"] != nil || attrs["hanko.sh/role-owner"] != nil {
+	if current["clientId"] != expected.ClientID || current["protocol"] != expected.Protocol || (attrs[ownerKey] != nil && attrs[ownerKey] != "") || attrs["hanko.sh/client-owner-kind"] != nil || attrs["hanko.sh/client-owner-uid"] != nil || attrs[adoptionReceiptAttribute] != nil || attrs["hanko.sh/role-owner"] != nil {
 		return ErrApplicationPrecondition
 	}
 	delete(current, "secret")
