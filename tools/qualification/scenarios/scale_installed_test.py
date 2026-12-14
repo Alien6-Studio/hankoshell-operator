@@ -392,23 +392,27 @@ class Scale(installed.Installed):
             measurement["seconds"] = round(time.monotonic() - started, 3)
             self.persist_progress()
 
+    def realm_clients(self, realm):
+        first = 0
+        while True:
+            page = self.api("GET", f"/admin/realms/{realm}/clients?first={first}&max=100")
+            yield from page
+            if len(page) < 100:
+                return
+            first += 100
+            if first > 2200:
+                raise ValueError("Native client inventory exceeds fixture budget")
+
     def snapshot_clients(self):
         identities = {}
         for index in range(self.counts["realms"]):
-            realm, first = f"scale-{index:03d}", 0
-            while True:
-                page = self.api("GET", f"/admin/realms/{realm}/clients?first={first}&max=100")
-                for obj in page:
-                    name = obj.get("clientId", "")
-                    if name.startswith("scale-app-"):
-                        if name in identities or not obj.get("id"):
-                            raise ValueError("Duplicate or missing native client identity")
-                        identities[name] = obj["id"]
-                if len(page) < 100:
-                    break
-                first += 100
-                if first > 2200:
-                    raise ValueError("Native client inventory exceeds fixture budget")
+            for obj in self.realm_clients(f"scale-{index:03d}"):
+                name = obj.get("clientId", "")
+                if not name.startswith("scale-app-"):
+                    continue
+                if name in identities or not obj.get("id"):
+                    raise ValueError("Duplicate or missing native client identity")
+                identities[name] = obj["id"]
         if len(identities) != self.counts["applications"]:
             raise ValueError("Native client inventory differs from created object count")
         return identities

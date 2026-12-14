@@ -397,19 +397,25 @@ def run_command(command, root, seconds):
             process.wait()
 
 
+def go_event(line):
+    """Parse one Go JSON test event, refusing crashes as assertion results."""
+    try:
+        event = json.loads(line)
+    except (ValueError, TypeError) as error:
+        raise GateError("test command did not produce a complete Go JSON stream") from error
+    if not isinstance(event, dict):
+        raise GateError("malformed Go test event")
+    if re.search(r"panic:|fatal error:|\[build failed\]|DATA RACE", event.get("Output", "")):
+        raise GateError("panic, build failure or race is not a security assertion")
+    return event
+
+
 def outcome(returncode, output, item):
     """Use Go events, not an arbitrary nonzero process status, as the oracle."""
     ran = False
     test_results, package_results = [], []
     for line in output.splitlines():
-        try:
-            event = json.loads(line)
-        except (ValueError, TypeError) as error:
-            raise GateError("test command did not produce a complete Go JSON stream") from error
-        if not isinstance(event, dict):
-            raise GateError("malformed Go test event")
-        if re.search(r"panic:|fatal error:|\[build failed\]|DATA RACE", event.get("Output", "")):
-            raise GateError("panic, build failure or race is not a security assertion")
+        event = go_event(line)
         if event.get("Package") != item["package"]:
             continue
         action, test = event.get("Action"), event.get("Test")
@@ -419,8 +425,10 @@ def outcome(returncode, output, item):
                 test_results.append(action)
         elif test is None and action in ("pass", "fail", "skip"):
             package_results.append(action)
-    if (not ran or len(test_results) != 1 or test_results[0] not in ("pass", "fail")
-            or package_results != test_results or returncode != (0 if test_results[0] == "pass" else 1)):
+    if not ran or len(test_results) != 1 or package_results != test_results:
+        raise GateError("expected test did not finish with a matching package result")
+    expected = {"pass": 0, "fail": 1}.get(test_results[0])
+    if expected is None or returncode != expected:
         raise GateError("expected test did not finish with a matching package result")
     return test_results[0]
 
@@ -448,6 +456,30 @@ def prepare_compilation(source, items, runner=run_command):
             "packages": len(packages), "tests_executed": 0, "budget_seconds": COMPILATION_SECONDS}
 
 
+def mutate(root, item, baselines, execute):
+    """Run one mutation against its baseline; execute runs the item's command."""
+    entry = {"name": item["name"], "file": item["file"], "test": item["test"], "phase": "baseline"}
+    original = None
+    try:
+        key = tuple(item["command"])
+        if key not in baselines:
+            if outcome(*execute(), item) != "pass":
+                raise GateError("unmodified baseline test failed")
+            baselines.add(key)
+        original = apply_mutation(root, item)
+        entry["phase"] = "mutation"
+        entry["result"] = "detected" if outcome(*execute(), item) == "fail" else "survived"
+    except (GateError, OSError, subprocess.SubprocessError) as error:
+        entry["result"] = "error"
+        # Exception messages from subprocess/OSError can include paths or
+        # output. Only our fixed gate diagnostics belong in the report.
+        entry["reason"] = str(error) if isinstance(error, GateError) else type(error).__name__
+    finally:
+        if original is not None:
+            (root / item["file"]).write_bytes(original)
+    return entry
+
+
 def qualify(source, items, runner=run_command):
     if not items:
         raise GateError("at least one reviewed mutation is required")
@@ -458,28 +490,8 @@ def qualify(source, items, runner=run_command):
         root = Path(directory)
         snapshot(source, root)
         for item in items:
-            entry = {"name": item["name"], "file": item["file"], "test": item["test"], "phase": "baseline"}
-            original = None
             step_started = time.monotonic()
-            try:
-                key = tuple(item["command"])
-                if key not in baselines:
-                    code, output = runner(item["command"], root, min(COMMAND_SECONDS, deadline - time.monotonic()))
-                    if outcome(code, output, item) != "pass":
-                        raise GateError("unmodified baseline test failed")
-                    baselines.add(key)
-                original = apply_mutation(root, item)
-                entry["phase"] = "mutation"
-                code, output = runner(item["command"], root, min(COMMAND_SECONDS, deadline - time.monotonic()))
-                entry["result"] = "detected" if outcome(code, output, item) == "fail" else "survived"
-            except (GateError, OSError, subprocess.SubprocessError) as error:
-                entry["result"] = "error"
-                # Exception messages from subprocess/OSError can include paths or
-                # output. Only our fixed gate diagnostics belong in the report.
-                entry["reason"] = str(error) if isinstance(error, GateError) else type(error).__name__
-            finally:
-                if original is not None:
-                    (root / item["file"]).write_bytes(original)
+            entry = mutate(root, item, baselines, lambda item=item: runner(item["command"], root, min(COMMAND_SECONDS, deadline - time.monotonic())))
             entry["seconds"] = round(time.monotonic() - step_started, 3)
             results.append(entry)
             print(item["name"] + ": " + entry["result"], flush=True)

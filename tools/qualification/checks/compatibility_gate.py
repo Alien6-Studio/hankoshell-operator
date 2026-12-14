@@ -90,6 +90,30 @@ def local_file(root, name):
     return path
 
 
+def notice_elapsed(entry, announcement, policy, today):
+    """Enough later minors and days have passed since the announcement."""
+    announced = date.fromisoformat(announcement["published_on"])
+    announced_minor = tuple(map(int, entry["announced_in"].split(".")[:2]))
+    subsequent = {tuple(map(int, r["version"].split(".")[:2])) for r in policy["public_releases"]
+                  if announced < date.fromisoformat(r["published_on"]) <= today
+                  and tuple(map(int, r["version"].split(".")[:2])) > announced_minor}
+    rules = policy["notice_rules"]
+    return len(subsequent) >= rules["minimum_minor_releases"] and (today - announced).days >= rules["minimum_days"]
+
+
+def reviewed_exception(entry, root):
+    """The exception links its review, a notice ID and a nonempty migration note."""
+    if not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9]\d*", entry.get("review", "")):
+        return False
+    if not re.fullmatch(r"[A-Z][A-Z0-9_-]{2,63}", entry.get("notice_id", "")):
+        return False
+    try:
+        migration = local_file(root, entry.get("migration_note"))
+    except ValueError:
+        return False
+    return migration.suffix == ".md" and bool(migration.read_text().strip())
+
+
 def approved(change, key, policy, root, today):
     releases = policy["public_releases"]
     by_version = {entry["version"]: entry for entry in releases}
@@ -97,23 +121,9 @@ def approved(change, key, policy, root, today):
         if any(entry.get(field) != value for field, value in {"schema": key, **change}.items()):
             continue
         announcement = by_version.get(entry.get("announced_in"))
-        if announcement is None:
+        if announcement is None or not notice_elapsed(entry, announcement, policy, today):
             continue
-        announced = date.fromisoformat(announcement["published_on"])
-        subsequent = {(int(r["version"].split(".")[0]), int(r["version"].split(".")[1]))
-                      for r in releases if date.fromisoformat(r["published_on"]) > announced and date.fromisoformat(r["published_on"]) <= today
-                      and tuple(map(int, r["version"].split(".")[:2])) > tuple(map(int, entry["announced_in"].split(".")[:2]))}
-        if len(subsequent) < policy["notice_rules"]["minimum_minor_releases"] or (today - announced).days < policy["notice_rules"]["minimum_days"]:
-            continue
-        if not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/pull/[1-9]\d*", entry.get("review", "")):
-            continue
-        if not re.fullmatch(r"[A-Z][A-Z0-9_-]{2,63}", entry.get("notice_id", "")):
-            continue
-        try:
-            migration = local_file(root, entry.get("migration_note"))
-        except ValueError:
-            continue
-        if migration.suffix != ".md" or not migration.read_text().strip():
+        if not reviewed_exception(entry, root):
             continue
         if not any(notice.get("id") == entry.get("notice_id") and notice.get("announced_in") == entry.get("announced_in")
                    and notice.get("schema") == key and notice.get("path") == change["path"] for notice in policy["notices"]):

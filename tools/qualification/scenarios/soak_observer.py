@@ -47,6 +47,25 @@ def validate(args):
         raise ValueError("Metrics TLS hostname must name an in-cluster service")
 
 
+def transport_diagnostic(component, error, attempt):
+    """Describe a failed read without its message, and whether a retry may help."""
+    cause = error.reason if isinstance(error, URLError) else error
+    code = error.code if isinstance(error, HTTPError) else None
+    number = getattr(cause, "errno", None)
+    if code:
+        transient = code in {429, 500, 502, 503, 504}
+    else:
+        transient = isinstance(cause, (TimeoutError, ConnectionError)) or number in {
+            errno.ECONNRESET, errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT, socket.EAI_AGAIN}
+    diagnostic = {"component": component, "exception": type(cause).__name__,
+        "attempt": attempt + 1, "at": datetime.now(timezone.utc).isoformat()}
+    if code is not None:
+        diagnostic["http_status"] = code
+    if type(number) is int:
+        diagnostic["errno"] = number
+    return diagnostic, transient
+
+
 class PodConnection(http.client.HTTPSConnection):
     def __init__(self, hostname, address, context):
         self.address = str(ipaddress.ip_address(address))
@@ -88,18 +107,7 @@ class Observer:
             try:
                 return operation()
             except OSError as error:
-                cause = error.reason if isinstance(error, URLError) else error
-                code = error.code if isinstance(error, HTTPError) else None
-                number = getattr(cause, "errno", None)
-                transient = (code in {429, 500, 502, 503, 504} if code else
-                    isinstance(cause, (TimeoutError, ConnectionError)) or
-                    number in {errno.ECONNRESET, errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT, socket.EAI_AGAIN})
-                diagnostic = {"component": component, "exception": type(cause).__name__,
-                    "attempt": attempt + 1, "at": datetime.now(timezone.utc).isoformat()}
-                if code is not None:
-                    diagnostic["http_status"] = code
-                if type(number) is int:
-                    diagnostic["errno"] = number
+                diagnostic, transient = transport_diagnostic(component, error, attempt)
                 errors = self.report.setdefault("transport_errors", {})
                 errors[component] = errors.get(component, 0) + 1
                 self.report["last_transport_error"] = diagnostic

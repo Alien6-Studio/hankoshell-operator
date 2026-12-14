@@ -28,6 +28,19 @@ EXCEPTION_FIELDS = {"module", "version", "sum", "license", "justification", "exp
 SHIPPED_PLATFORMS = (("linux", "amd64"), ("linux", "arm64"))
 
 
+def check_exception(exception, allowed, today):
+    if (not isinstance(exception, dict) or set(exception) != EXCEPTION_FIELDS
+            or any(not isinstance(v, str) or not v.strip() for v in exception.values())):
+        raise ValueError("Invalid license exception fields")
+    if (not MODULE_SUM.fullmatch(exception["sum"]) or not exception["version"].startswith("v")
+            or exception["license"] not in allowed
+            or len(exception["justification"].strip()) < 20):
+        raise ValueError("Exception needs a module hash, an allowed license and a justification")
+    expiry = date.fromisoformat(exception["expires"])
+    if expiry.isoformat() != exception["expires"] or not today < expiry <= today + timedelta(days=365):
+        raise ValueError("Exception must be unexpired and reviewed within a year")
+
+
 def read_policy(path=POLICY, today=None):
     policy = json.loads(path.read_text())
     sources = policy.get("module_sources")
@@ -47,16 +60,7 @@ def read_policy(path=POLICY, today=None):
     today = today or date.today()
     seen = set()
     for exception in policy["exceptions"]:
-        if (not isinstance(exception, dict) or set(exception) != EXCEPTION_FIELDS
-                or any(not isinstance(v, str) or not v.strip() for v in exception.values())):
-            raise ValueError("Invalid license exception fields")
-        if (not MODULE_SUM.fullmatch(exception["sum"]) or not exception["version"].startswith("v")
-                or exception["license"] not in policy["allowed_licenses"]
-                or len(exception["justification"].strip()) < 20):
-            raise ValueError("Exception needs a module hash, an allowed license and a justification")
-        expiry = date.fromisoformat(exception["expires"])
-        if expiry.isoformat() != exception["expires"] or not today < expiry <= today + timedelta(days=365):
-            raise ValueError("Exception must be unexpired and reviewed within a year")
+        check_exception(exception, policy["allowed_licenses"], today)
         key = (exception["module"], exception["version"])
         if key in seen:
             raise ValueError("Duplicate license exception")

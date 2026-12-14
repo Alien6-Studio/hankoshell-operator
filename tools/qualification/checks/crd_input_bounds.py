@@ -39,6 +39,17 @@ def resolve(schema, path):
     return node
 
 
+def check_limit(key, value, kind, integer_or_string):
+    expected = LIMIT_TYPES.get(key, "string")
+    if kind != expected and not (expected == "string" and integer_or_string):
+        raise ValueError("Input-bound schema type changed")
+    if key == "pattern":
+        if not isinstance(value, str) or not value.startswith("^") or not value.endswith("$"):
+            raise ValueError("Input-bound pattern must be anchored")
+    elif type(value) is not int or not 0 < value <= 16384:
+        raise ValueError("Invalid input bound")
+
+
 def constrain(node, limits):
     current = yaml.safe_load(yaml.serialize(node))
     kind = current.get("type")
@@ -47,14 +58,7 @@ def constrain(node, limits):
         raise ValueError("Unreviewed validation keyword")
     added = {}
     for key, value in limits.items():
-        expected = LIMIT_TYPES.get(key, "string")
-        if kind != expected and not (expected == "string" and integer_or_string):
-            raise ValueError("Input-bound schema type changed")
-        if key == "pattern":
-            if not isinstance(value, str) or not value.startswith("^") or not value.endswith("$"):
-                raise ValueError("Input-bound pattern must be anchored")
-        elif type(value) is not int or not 0 < value <= 16384:
-            raise ValueError("Invalid input bound")
+        check_limit(key, value, kind, integer_or_string)
         if key in current and current[key] != value:
             raise ValueError("Input bound conflicts with generated validation")
         if key not in current:

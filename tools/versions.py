@@ -65,6 +65,13 @@ def crd_inventory(root=ROOT, data=None):
     return {"version": api["version"], "crd_count": len(kinds), "kinds": sorted(kinds)}
 
 
+def support_window(data):
+    window = ["| Component | Exact qualification versions | Default |", "| --- | --- | --- |"]
+    for family in ("kubernetes", "keycloak"):
+        window.append("| " + family + " | " + ", ".join("`" + value + "`" for value in sorted(data[family]["versions"], key=lambda v: tuple(map(int, v.split("."))))) + " | `" + data[family]["default"] + "` |")
+    return "<!-- support-window:start -->\n" + "\n".join(window) + "\n<!-- support-window:end -->"
+
+
 def generated(root=ROOT, data=None):
     """Render only owned literals; never rewrite actions, base images or gates."""
     data = DATA if data is None else data
@@ -113,10 +120,7 @@ def generated(root=ROOT, data=None):
         marker = "workload-keycloak" if name == "keycloak" else "kubernetes"
         replace(scale_workflow, rf"^(        {name}: ).+(?= # versions:{marker}$)", json.dumps(values))
 
-    window = ["| Component | Exact qualification versions | Default |", "| --- | --- | --- |"]
-    for family in ("kubernetes", "keycloak"):
-        window.append("| " + family + " | " + ", ".join("`" + value + "`" for value in sorted(data[family]["versions"], key=lambda v: tuple(map(int, v.split("."))))) + " | `" + data[family]["default"] + "` |")
-    block = "<!-- support-window:start -->\n" + "\n".join(window) + "\n<!-- support-window:end -->"
+    block = support_window(data)
     for filename in (README_MD, "SECURITY.md", CHARTS_HANKOSHELL_OPERATOR_README_MD, "docs/support-window.md", "docs/secure-deployment.md"):
         original = output.get(filename, (root / filename).read_text())
         if original.count("<!-- support-window:start -->") != 1 or original.count("<!-- support-window:end -->") != 1:
@@ -129,7 +133,11 @@ def generated(root=ROOT, data=None):
     replace(README_MD, r"^(\[!\[Go\]\(https://img.shields.io/badge/go-).*?(?=-00ADD8\.svg)", data["go"]["toolchain"])
     replace(README_MD, r"^(Use Go )\S+(?=, Python)", data["go"]["toolchain"])
 
-    cosign = data["tools"]["cosign"]
+    output["tools/bootstrap/cosign_pins.sh"] = cosign_pins(data["tools"]["cosign"])
+    return output
+
+
+def cosign_pins(cosign):
     # One generated shell fragment is sourced by both native and image builds.
     dependencies = " ".join(module + "@" + version for module, version in cosign["dependencies"].items())
     if not re.fullmatch(r"(?a)v\d+\.\d+\.\d+", cosign["version"]):
@@ -143,11 +151,10 @@ def generated(root=ROOT, data=None):
     for module in cosign["dependencies"]:
         if not re.fullmatch(r"[a-zA-Z0-9./_-]+", module):
             raise ValueError("Invalid cosign dependency module")
-    output["tools/bootstrap/cosign_pins.sh"] = (
+    return (
         "# Generated from versions.json by tools.versions sync; do not edit.\n"
         f"COSIGN_VERSION='{cosign['version']}'\n"
         f"COSIGN_DEPENDENCIES='{dependencies}'\n")
-    return output
 
 
 def check(root=ROOT, data=None):
@@ -165,18 +172,22 @@ def check(root=ROOT, data=None):
     return crd_inventory(root, data)
 
 
+def validate_family(versions, family, count):
+    values = versions["versions"]
+    if (len(values) != count or len(values) != len(set(values)) or versions["default"] not in values
+            or any(not re.fullmatch(r"(?a)\d+\.\d+\.\d+", value) for value in values)):
+        raise ValueError("Invalid qualification versions for " + family)
+    ordered = sorted(tuple(map(int, value.split("."))) for value in values)
+    if (versions["default"] != ".".join(map(str, ordered[-1]))
+            or any(b[:2] != (a[0], a[1] + 1) for a, b in zip(ordered, ordered[1:]))):
+        raise ValueError("Qualification requires consecutive minors and the newest default: " + family)
+
+
 def validate(data):
     if not re.fullmatch(r"(?a)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", chart_version(data)):
         raise ValueError("Expected a pinned chart version")
     for family, count in (("kubernetes", 3), ("keycloak", 2)):
-        values = data[family]["versions"]
-        if (len(values) != count or len(values) != len(set(values)) or data[family]["default"] not in values
-                or any(not re.fullmatch(r"(?a)\d+\.\d+\.\d+", value) for value in values)):
-            raise ValueError("Invalid qualification versions for " + family)
-        ordered = sorted(tuple(map(int, value.split("."))) for value in values)
-        if (data[family]["default"] != ".".join(map(str, ordered[-1]))
-                or any(b[:2] != (a[0], a[1] + 1) for a, b in zip(ordered, ordered[1:]))):
-            raise ValueError("Qualification requires consecutive minors and the newest default: " + family)
+        validate_family(data[family], family, count)
     kubernetes = data["kubernetes"]
     if (kubernetes["deep_migration"] not in kubernetes["versions"]
             or set(kubernetes["node_images"]) | {kubernetes["built_node"]["version"]} != set(kubernetes["versions"])

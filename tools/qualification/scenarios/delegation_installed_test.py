@@ -394,6 +394,12 @@ class Delegation(installed.Installed):
             self.report["recovery"].append({"phase": phase, "accepted_write_status": accepted["upstream_status"],
                 "lost_acknowledgement": True, "status_lost": True, "status_failure": "post_commit_after_native_recovery", "inventory_preserved": same, "methods_preserved": methods})
 
+    def client_preserved(self, name, original):
+        client = self.client("managed", name)
+        if client["id"] != original["id"] or stable_client_attributes(client) != stable_client_attributes(original):
+            return False
+        return name not in IDENTITIES or client["clientAuthenticatorType"] == "federated-jwt"
+
     def ha_phase_recovery(self):
         baseline, original = self.native_inventory(), self.document()
         clients = {name: self.client("managed", name) for name in ("installed-api", *IDENTITIES)}
@@ -437,13 +443,8 @@ class Delegation(installed.Installed):
             expected = copy.deepcopy(original)
             expected["revision"] = checkpoint["revision"]
             expected["grants"][0]["maxTTLSeconds"] = 23 - index
-            same = self.native_inventory() == baseline and self.document() == expected
-            for name, identity in identities.items():
-                client = self.client("managed", name)
-                same = same and client["id"] == identity and stable_client_attributes(client) == stable_client_attributes(clients[name])
-                if name in IDENTITIES:
-                    same = same and client["clientAuthenticatorType"] == "federated-jwt"
-            if not same:
+            if not (self.native_inventory() == baseline and self.document() == expected
+                    and all(self.client_preserved(name, clients[name]) for name in identities)):
                 raise ValueError("Delegation handoff changed native identity, authority or authentication")
             self.positive()
             self.report["ha_recovery"].append({"phase": phase, "complete": True, "leader_replaced": True,

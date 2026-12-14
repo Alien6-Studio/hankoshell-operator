@@ -11,6 +11,14 @@ import re
 _PART = re.compile(r"[\w-]+|\.")
 
 
+def _component(part, json_header):
+    value = part.group()
+    if not json_header:
+        return part.start(), part.end(), len(value) >= 12
+    marker = value.find("eyJ")
+    return part.start() + max(marker, 0), part.end(), 0 <= marker < len(value) - 3
+
+
 def jwt_spans(text, *, json_header=True):
     """Yield nonoverlapping candidate spans with linear input traversal.
 
@@ -22,24 +30,16 @@ remain conservatively eligible; genuine JWTs use the narrower ASCII alphabet.
     components = deque(maxlen=3)
     previous_end, after_component = 0, False
     for part in _PART.finditer(text):
-        if part.start() != previous_end:
+        # Components and dots must alternate without gaps.
+        is_dot = part.group() == "."
+        if part.start() != previous_end or is_dot != after_component:
             components.clear()
-            after_component = False
-        value = part.group()
-        if value == ".":
-            if not after_component:
-                components.clear()
-            after_component = False
-        else:
-            if after_component:
-                components.clear()
-            marker = value.find("eyJ") if json_header else 0
-            eligible = marker >= 0 and (marker + 3 < len(value) if json_header else len(value) >= 12)
-            components.append((part.start() + max(marker, 0), part.end(), eligible))
+        if not is_dot:
+            components.append(_component(part, json_header))
             if len(components) == 3 and components[0][2]:
                 yield components[0][0], components[-1][1]
                 components.clear()
-            after_component = True
+        after_component = not is_dot
         previous_end = part.end()
 
 

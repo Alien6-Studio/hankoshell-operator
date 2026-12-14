@@ -104,6 +104,15 @@ def timestamp_authority(openssl, private):
         thread.join(timeout=5)
 
 
+def require_refusal(action, errors, message):
+    """Run a negative check: action must raise one of errors."""
+    try:
+        action()
+    except errors:
+        return
+    raise ValueError(message)
+
+
 def rehearse(args):
     publication.qualify_source_reuse()
     if args.output.exists():
@@ -146,12 +155,9 @@ def rehearse(args):
         original = (dist / CHECKSUMS_TXT).read_bytes()
         (dist / CHECKSUMS_TXT).write_bytes(original + b"tamper\n")
         try:
-            verify_blob(args.openssl, args.output / COSIGN_FIXTURE_PUB, dist / CHECKSUMS_SIGSTORE_JSON,
-                        dist / CHECKSUMS_TXT, private / "signature")
-        except ValueError:
-            pass
-        else:
-            raise ValueError("Tampered signed checksums were accepted")
+            require_refusal(lambda: verify_blob(args.openssl, args.output / COSIGN_FIXTURE_PUB, dist / CHECKSUMS_SIGSTORE_JSON,
+                                                dist / CHECKSUMS_TXT, private / "signature"),
+                            ValueError, "Tampered signed checksums were accepted")
         finally:
             (dist / CHECKSUMS_TXT).write_bytes(original)
         with timestamp_authority(args.openssl, private) as (tsa_url, tsa_cert):
@@ -173,22 +179,15 @@ def rehearse(args):
                                  ("SIGNING_KEY", other_private),
                                  ("SIGNING_KEY", "-----BEGIN " + "PRIVATE KEY-----\ninvalid\n"),
                                  ("TSA_CERTIFICATE", "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----")):
-                try:
-                    attest.validate_configuration(dict(config, **{field: wrong}), args.attest, args.openssl)
-                except ValueError:
-                    pass
-                else:
-                    raise ValueError("Invalid release trust was accepted: " + field)
+                require_refusal(lambda field=field, wrong=wrong: attest.validate_configuration(
+                    dict(config, **{field: wrong}), args.attest, args.openssl),
+                    ValueError, "Invalid release trust was accepted: " + field)
             attest.sign_delivery(signing_args, dict(config))
             with tempfile.TemporaryDirectory(prefix="hankoshell-rejected-tsa-") as rejected:
                 failed = SimpleNamespace(**dict(vars(signing_args), workspace=Path(rejected) / "workspace",
                                                 output=Path(rejected) / "evidence"))
-                try:
-                    attest.sign_delivery(failed, dict(config, TSA_URL=tsa_url + "/wrong"))
-                except subprocess.CalledProcessError:
-                    pass
-                else:
-                    raise ValueError("Wrong TSA endpoint was accepted")
+                require_refusal(lambda: attest.sign_delivery(failed, dict(config, TSA_URL=tsa_url + "/wrong")),
+                                subprocess.CalledProcessError, "Wrong TSA endpoint was accepted")
                 if list(Path(rejected).rglob("*.key")) or failed.output.exists():
                     raise ValueError("Failed TSA left signing material or accepted delivery evidence")
             payload = workspace / "delivery/image-digest.txt"
@@ -207,22 +206,15 @@ def rehearse(args):
                 "KEY_ID": key_id, "PUBLIC_KEY": public_key, "TSA_CERTIFICATE": tsa_cert.read_text(),
             })
             for wrong_id in ("0" * 32, hashlib.sha256(public_der[-32:]).hexdigest()[:32]):
-                try:
-                    publication.publish.verify_attest(args.output / "checkpoint", args.attest, dict(config, KEY_ID=wrong_id))
-                except ValueError:
-                    pass
-                else:
-                    raise ValueError("Checkpoint accepted a wrong Attest key ID")
+                require_refusal(lambda wrong_id=wrong_id: publication.publish.verify_attest(
+                    args.output / "checkpoint", args.attest, dict(config, KEY_ID=wrong_id)),
+                    ValueError, "Checkpoint accepted a wrong Attest key ID")
             other = private / "other-tsa"
             other.mkdir()
             with timestamp_authority(args.openssl, other) as (_, wrong_certificate):
-                try:
-                    publication.publish.verify_attest(args.output / "checkpoint", args.attest,
-                                                     dict(config, TSA_CERTIFICATE=wrong_certificate.read_text()))
-                except RuntimeError:
-                    pass
-                else:
-                    raise ValueError("Checkpoint timestamp accepted an unrelated TSA certificate")
+                require_refusal(lambda: publication.publish.verify_attest(
+                    args.output / "checkpoint", args.attest, dict(config, TSA_CERTIFICATE=wrong_certificate.read_text())),
+                    RuntimeError, "Checkpoint timestamp accepted an unrelated TSA certificate")
         if list(args.output.rglob("*.key")):
             raise ValueError("Private signing material leaked into rehearsal artifacts")
     report = {

@@ -96,49 +96,68 @@ def rationale(rule):
             raise ValueError("Unreviewed non-resource authority")
         return "Read current-cluster public issuer and signing keys; no token issuance or review."
     if rule["apiGroups"] == ["hanko.sh"]:
-        for resource in resources:
-            base, _, subresource = resource.partition("/")
-            if base not in CUSTOM_RESOURCES:
-                raise ValueError("Unreviewed custom resource grant")
-            allowed = {"get", "list", "watch"}
-            if subresource == "status":
-                allowed = {"get", "update", "patch"}
-            elif subresource == "finalizers" and base in FINALIZER_RESOURCES:
-                allowed = {"update"}
-            elif subresource:
-                raise ValueError("Unreviewed custom subresource grant")
-            else:
-                if base in METADATA_WRITERS:
-                    allowed |= {"update", "patch"}
-                if base in CREATED_RESOURCES:
-                    allowed.add("create")
-                if base in DELETED_RESOURCES:
-                    allowed.add("delete")
-            if not set(verbs) <= allowed:
-                raise ValueError("Custom resource authority exceeds its controller use: " + resource)
-        if all(resource.endswith("/status") for resource in resources):
-            return "Publish observed status independently of spec/metadata write authority."
-        if all(resource.endswith("/finalizers") for resource in resources):
-            return "Finalizer updates for lifecycle-owning controllers; regular metadata updates use separately reviewed main-resource grants."
-        if verbs == ["get", "list", "watch"]:
-            return "Watch/cache every registered CR; no spec mutation follows from these read grants."
-        if verbs == ["create"]:
-            return "Create five Fleet content kinds, Observe role imports, and opt-in approved Operation children (instance/import/snapshot); no arbitrary request creation."
-        if verbs == ["delete"]:
-            return "Delete only five Fleet content kinds during owned rollback and HankoTenant during approved decommission."
-        return "Update metadata/finalizers of lifecycle-owned CRs and reviewed Fleet content; Issuer, MeshService, Import and legacy EmailProvider remain status-only writers."
+        return custom_resource_rationale(resources, verbs)
     if resources == ["leases"]:
-        if names == [] and verbs == ["create"]:
-            return "Create the leader lock; Kubernetes RBAC cannot name-scope CREATE. Namespace-scoped residual authority."
-        if names == ["hanko-operator.hanko.sh"] and verbs == ["get", "update"]:
-            return "Read and renew only the configured client-go LeaseLock; no list/watch/patch/delete."
-        raise ValueError("Leader election authority exceeds the named lock")
+        return lease_rationale(names, verbs)
     if resources == ["secrets"]:
-        if not names and "delete" in verbs:
-            return "Opt-in transport bookkeeping: namespace-scoped get/list/delete; mandatory admission limits deletion to configured exact Secrets or exact release name, namespace, Helm type/labels and versioned history prefix."
-        if set(verbs) <= {"get", "delete"}:
-            return "Read referenced credentials without caching, or delete exact release bootstrap/CA Secrets at approved decommission."
-        return "Administrator-approved exact credential/projection targets. Updates and patches are name-scoped; mandatory fail-closed admission constrains CREATE to those same namespace/name pairs and Opaque data, forbidding ServiceAccount token minting. Controller ownership and consumer UID consent remain required."
+        return secret_rationale(names, verbs)
+    return native_rationale(resources)
+
+
+def allowed_verbs(resource):
+    base, _, subresource = resource.partition("/")
+    if base not in CUSTOM_RESOURCES:
+        raise ValueError("Unreviewed custom resource grant")
+    if subresource == "status":
+        return {"get", "update", "patch"}
+    if subresource == "finalizers" and base in FINALIZER_RESOURCES:
+        return {"update"}
+    if subresource:
+        raise ValueError("Unreviewed custom subresource grant")
+    allowed = {"get", "list", "watch"}
+    if base in METADATA_WRITERS:
+        allowed |= {"update", "patch"}
+    if base in CREATED_RESOURCES:
+        allowed.add("create")
+    if base in DELETED_RESOURCES:
+        allowed.add("delete")
+    return allowed
+
+
+def custom_resource_rationale(resources, verbs):
+    for resource in resources:
+        if not set(verbs) <= allowed_verbs(resource):
+            raise ValueError("Custom resource authority exceeds its controller use: " + resource)
+    if all(resource.endswith("/status") for resource in resources):
+        return "Publish observed status independently of spec/metadata write authority."
+    if all(resource.endswith("/finalizers") for resource in resources):
+        return "Finalizer updates for lifecycle-owning controllers; regular metadata updates use separately reviewed main-resource grants."
+    if verbs == ["get", "list", "watch"]:
+        return "Watch/cache every registered CR; no spec mutation follows from these read grants."
+    if verbs == ["create"]:
+        return "Create five Fleet content kinds, Observe role imports, and opt-in approved Operation children (instance/import/snapshot); no arbitrary request creation."
+    if verbs == ["delete"]:
+        return "Delete only five Fleet content kinds during owned rollback and HankoTenant during approved decommission."
+    return "Update metadata/finalizers of lifecycle-owned CRs and reviewed Fleet content; Issuer, MeshService, Import and legacy EmailProvider remain status-only writers."
+
+
+def lease_rationale(names, verbs):
+    if names == [] and verbs == ["create"]:
+        return "Create the leader lock; Kubernetes RBAC cannot name-scope CREATE. Namespace-scoped residual authority."
+    if names == ["hanko-operator.hanko.sh"] and verbs == ["get", "update"]:
+        return "Read and renew only the configured client-go LeaseLock; no list/watch/patch/delete."
+    raise ValueError("Leader election authority exceeds the named lock")
+
+
+def secret_rationale(names, verbs):
+    if not names and "delete" in verbs:
+        return "Opt-in transport bookkeeping: namespace-scoped get/list/delete; mandatory admission limits deletion to configured exact Secrets or exact release name, namespace, Helm type/labels and versioned history prefix."
+    if set(verbs) <= {"get", "delete"}:
+        return "Read referenced credentials without caching, or delete exact release bootstrap/CA Secrets at approved decommission."
+    return "Administrator-approved exact credential/projection targets. Updates and patches are name-scoped; mandatory fail-closed admission constrains CREATE to those same namespace/name pairs and Opaque data, forbidding ServiceAccount token minting. Controller ownership and consumer UID consent remain required."
+
+
+def native_rationale(resources):
     purposes = {
         "namespaces": "Read the exact kube-system UID used to bind this physical cluster.",
         "nodes": "Read Pod.nodeName-derived node identity; names are discovered dynamically; no list/watch or writes.",
@@ -165,6 +184,17 @@ def rationale(rule):
     return " ".join(dict.fromkeys(purposes[resource] for resource in resources))
 
 
+def check_rule(row):
+    if any("*" in item for key in ("apiGroups", "resources", "resourceNames", "verbs", "nonResourceURLs") for item in row[key]):
+        raise ValueError("Wildcard RBAC is forbidden")
+    if set(row["verbs"]) & {"impersonate", "bind", "escalate"} or set(row["resources"]) & {"serviceaccounts/token", "tokenreviews", "pods/exec"}:
+        raise ValueError("Operator received runtime identity or escalation authority")
+    if row["resourceNames"] and "create" in row["verbs"]:
+        raise ValueError("resourceNames cannot constrain CREATE")
+    if set(row["resources"]) & {"secrets", "deployments"} and set(row["verbs"]) & {"update", "patch"} and not row["resourceNames"]:
+        raise ValueError("Secret/Deployment updates require exact resourceNames")
+
+
 def rbac(documents):
     rules, bindings = [], []
     for document in documents:
@@ -179,14 +209,7 @@ def rbac(documents):
         for entry in document["rules"]:
             row = {**identity, **{key: sorted(entry.get(key, [])) for key in
                    ("apiGroups", "resources", "resourceNames", "verbs", "nonResourceURLs")}}
-            if any("*" in item for key in ("apiGroups", "resources", "resourceNames", "verbs", "nonResourceURLs") for item in row[key]):
-                raise ValueError("Wildcard RBAC is forbidden")
-            if set(row["verbs"]) & {"impersonate", "bind", "escalate"} or set(row["resources"]) & {"serviceaccounts/token", "tokenreviews", "pods/exec"}:
-                raise ValueError("Operator received runtime identity or escalation authority")
-            if row["resourceNames"] and "create" in row["verbs"]:
-                raise ValueError("resourceNames cannot constrain CREATE")
-            if set(row["resources"]) & {"secrets", "deployments"} and set(row["verbs"]) & {"update", "patch"} and not row["resourceNames"]:
-                raise ValueError("Secret/Deployment updates require exact resourceNames")
+            check_rule(row)
             row["justification"] = rationale(row)
             rules.append(row)
     if not rules or not bindings:

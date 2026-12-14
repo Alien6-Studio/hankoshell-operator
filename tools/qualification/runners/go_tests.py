@@ -125,12 +125,26 @@ def checkout_identity():
     return revision, dirty
 
 
+def summary_lines(report, failures):
+    counts = report["counts"]
+    lines = [f"### Go tests: {html.escape(report['suite'])}", "",
+             f"Exit code: {report['returncode']}. Passed: {counts['passed']}; failed: {counts['failed']}; "
+             f"skipped: {counts['skipped']}; package errors: {report['suite_errors']}.", ""]
+    lines += [f"Revision: `{report['revision']}`; checkout: {'modified' if report['worktree_dirty'] else 'clean'}.", ""]
+    if report["source_changed"]:
+        lines += ["Checkout changed during execution; this is not qualification of the ending revision.", ""]
+    for case in failures[:100]:
+        identity = html.escape(case["package"] + " / " + case["name"]).replace("\n", " ").replace("\r", " ")
+        lines.append(f"- <code>{identity}</code>")
+    if len(failures) > 100:
+        lines.append(f"- {len(failures) - 100} additional failures in the JUnit artifact.")
+    return lines
+
+
 def write_summary(output, label, returncode, selected=None, source=None, require_all_pass=False):
     cases, suite_errors = parse_junit(output / JUNIT_XML)
-    if selected is not None and returncode == 0:
-        roots = {c["name"].split("/", 1)[0] for c in cases}
-        if roots != set(selected):
-            raise ValueError("Successful shard did not report every selected test root")
+    if selected is not None and returncode == 0 and {c["name"].split("/", 1)[0] for c in cases} != set(selected):
+        raise ValueError("Successful shard did not report every selected test root")
     failures = [c for c in cases if c["outcome"] == "failed"]
     if returncode == 0 and (failures or suite_errors):
         raise ValueError("Go exit status contradicts JUnit failures")
@@ -145,18 +159,7 @@ def write_summary(output, label, returncode, selected=None, source=None, require
     report = {"schema": 1, "suite": label, "revision": revision, "returncode": returncode,
               "worktree_dirty": dirty, "source_changed": changed, "suite_errors": suite_errors, "counts": counts, "tests": cases}
     (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
-    lines = [f"### Go tests: {html.escape(label)}", "",
-             f"Exit code: {returncode}. Passed: {counts['passed']}; failed: {counts['failed']}; "
-             f"skipped: {counts['skipped']}; package errors: {suite_errors}.", ""]
-    lines += [f"Revision: `{revision}`; checkout: {'modified' if dirty else 'clean'}.", ""]
-    if changed:
-        lines += ["Checkout changed during execution; this is not qualification of the ending revision.", ""]
-    for case in failures[:100]:
-        identity = html.escape(case["package"] + " / " + case["name"]).replace("\n", " ").replace("\r", " ")
-        lines.append(f"- <code>{identity}</code>")
-    if len(failures) > 100:
-        lines.append(f"- {len(failures) - 100} additional failures in the JUnit artifact.")
-    summary = "\n".join(lines) + "\n"
+    summary = "\n".join(summary_lines(report, failures)) + "\n"
     (output / "summary.md").write_text(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:

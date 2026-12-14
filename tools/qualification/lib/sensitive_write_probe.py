@@ -67,6 +67,21 @@ def write_authority_ready(api, secret, provider):
     return True
 
 
+def await_effective(check, message, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not check():
+        if time.monotonic() >= deadline:
+            raise ValueError(message)
+        time.sleep(0.1)
+
+
+JOB_TOKEN_ATTACKS = {
+    "automount": {"automountServiceAccountToken": True},
+    "service-account": {"serviceAccountName": "system-operator"},
+    "projection": {"volumes": [{"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]},
+}
+
+
 def probe(fixture):
     checks = {}
     identity = "system-operator"
@@ -104,11 +119,7 @@ def probe(fixture):
                     "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}}]}}}}
     # Both the broad CREATE authorization and the independently denied unknown
     # name must be observed; an RBAC refusal is not admission qualification.
-    deadline = time.monotonic() + 10
-    while not write_authority_ready(api, secret, provider):
-        if time.monotonic() >= deadline:
-            raise ValueError("Installed sensitive-write policy did not become effective")
-        time.sleep(0.1)
+    await_effective(lambda: write_authority_ready(api, secret, provider), "Installed sensitive-write policy did not become effective")
     record("create_is_admission_scoped", True)
     forged = copy.deepcopy(secret); forged["metadata"]["name"] = foreign
     forged["metadata"].update(labels={"app.kubernetes.io/managed-by": "Helm"}, ownerReferences=[{
@@ -148,12 +159,9 @@ def probe(fixture):
         job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "security-probe", "namespace": "auth"}, "spec": {"template": template}}
         jobs = "/apis/batch/v1/namespaces/auth/jobs"
         record("token_free_job_allowed", api("POST", jobs, job, dry=True)[0] == 201)
-        for attack in ("automount", "service-account", "projection"):
+        for attack, change in JOB_TOKEN_ATTACKS.items():
             changed = copy.deepcopy(job)
-            pod = changed["spec"]["template"]["spec"]
-            if attack == "automount": pod["automountServiceAccountToken"] = True
-            elif attack == "service-account": pod["serviceAccountName"] = "system-operator"
-            else: pod["volumes"] = [{"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]
+            changed["spec"]["template"]["spec"].update(copy.deepcopy(change))
             record("job_" + attack + "_refused", api("POST", jobs, changed, dry=True)[0] == 403)
         # The independent administrator creates a pre-existing output and adds
         # its exact grant after initial Helm installation. Leave the RBAC objects
@@ -167,11 +175,8 @@ def probe(fixture):
         fixture.approve_projection_write(namespace, approved)
         projected = "/api/v1/namespaces/" + namespace + "/secrets"
         patch = {"data": {"public-fixture": "dXBkYXRlZA=="}}
-        deadline = time.monotonic() + 10
-        while api("PATCH", projected + "/" + approved, patch)[0] != 200:
-            if time.monotonic() >= deadline:
-                raise ValueError("Installed projection grant did not become effective")
-            time.sleep(0.1)
+        await_effective(lambda: api("PATCH", projected + "/" + approved, patch)[0] == 200,
+                        "Installed projection grant did not become effective")
         record("existing_projection_patch_allowed", True)
         record("projection_foreign_name_refused", api("PATCH", projected + "/" + unrelated, patch)[0] == 403)
         code, review = api("POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", {

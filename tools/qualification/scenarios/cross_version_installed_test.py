@@ -185,6 +185,16 @@ class HistoricalSystem(system.System):
         self.kubectl("apply", "-f", "-", input=yaml.safe_dump_all(grants).encode())
 
 
+def native_client(fixture, path):
+    value = fixture.api("GET", path)
+    entry = {"client": value}
+    if not value.get("publicClient") and not value.get("bearerOnly") and value.get("protocol", "openid-connect") == "openid-connect":
+        entry["credential"] = fixture.api("GET", path + "/client-secret")
+    if value.get("authorizationServicesEnabled"):
+        entry["authorization"] = fixture.api("GET", path + "/authz/resource-server/settings")
+    return entry
+
+
 def snapshot(fixture, objects, excluded_clients=()):
     """Secrets and native representations stay in memory; only comparisons leave it."""
     result = {"objects": {}, "secrets": {}, "native": {}}
@@ -206,17 +216,9 @@ def snapshot(fixture, objects, excluded_clients=()):
     for realm in ("managed", "upgrade-adoption-target"):
         base = "/admin/realms/" + realm
         native = {"realm": fixture.api("GET", base), "clients": [], "roles": []}
-        for client in fixture.api("GET", base + "/clients?max=100"):
-            if (realm, client["clientId"]) in excluded_clients:
-                continue
-            path = base + CLIENTS + client["id"]
-            value = fixture.api("GET", path)
-            entry = {"client": value}
-            if not value.get("publicClient") and not value.get("bearerOnly") and value.get("protocol", "openid-connect") == "openid-connect":
-                entry["credential"] = fixture.api("GET", path + "/client-secret")
-            if value.get("authorizationServicesEnabled"):
-                entry["authorization"] = fixture.api("GET", path + "/authz/resource-server/settings")
-            native["clients"].append(entry)
+        native["clients"] = [native_client(fixture, base + CLIENTS + client["id"])
+                             for client in fixture.api("GET", base + "/clients?max=100")
+                             if (realm, client["clientId"]) not in excluded_clients]
         for role in fixture.api("GET", base + "/roles?max=100"):
             native["roles"].append({"role": role, "composites": fixture.api("GET", base + "/roles-by-id/" + role["id"] + "/composites")})
         result["native"][realm] = fingerprint(native)
