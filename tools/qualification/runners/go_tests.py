@@ -167,6 +167,41 @@ def write_summary(output, label, returncode, selected=None, source=None, require
     return changed
 
 
+def keycloak_arguments(suite, shard):
+    version = os.environ.get("KEYCLOAK_VERSION", versions.get("keycloak", "default"))
+    if version not in versions.get("keycloak", "versions"):
+        raise ValueError("Unsupported Keycloak version")
+    if suite == "keycloak-extension":
+        jar = Path(os.environ.get("KEYCLOAK_EXTENSION_JAR", ""))
+        extension.verify_artifact(version, jar)
+        selected = extension_selection()
+        label = suite + "/" + version
+        deadline = "8m"
+        tags = "keycloak_integration,keycloak_extension_integration"
+    else:
+        label = suite + "/" + version + "/" + shard
+        selected = keycloak_selection(shard)
+        deadline = "25m" if shard == "all" else "10m"
+        tags = "keycloak_integration"
+    expression = "^(" + "|".join(selected) + ")$"
+    return label, selected, ["-tags=" + tags, "-timeout=" + deadline, "-run", expression, "./internal/controller"]
+
+
+def suite_arguments(suite, output, shard):
+    args = ["-race", "-count=1"]
+    if suite in ("unit", "kubernetes"):
+        args += ["-covermode=atomic", "-coverprofile=" + str((output / "coverage.out").resolve())]
+    if suite == "unit":
+        return suite, None, args + ["./..."]
+    if suite == "kubernetes":
+        version = os.environ["KUBERNETES_VERSION"]
+        if version not in versions.get("kubernetes", "versions") or not os.environ.get("KUBEBUILDER_ASSETS"):
+            raise ValueError("Kubernetes tests require reviewed envtest assets and version")
+        return suite + "/" + version, None, args + ["-tags=integration", "-timeout=5m", "./api/v1alpha1"]
+    label, selected, extra = keycloak_arguments(suite, shard)
+    return label, selected, args + extra
+
+
 def run(suite, gotestsum, output, shard="all"):
     output.mkdir(parents=True, exist_ok=True)
     # Never publish stale success from an earlier local invocation.
@@ -176,38 +211,7 @@ def run(suite, gotestsum, output, shard="all"):
     if actual != "gotestsum version " + versions.get("tools", "gotestsum"):
         raise ValueError("gotestsum does not match its reviewed version pin")
     source = checkout_identity()
-    selected = None
-    args = ["-race", "-count=1"]
-    if suite in ("unit", "kubernetes"):
-        args += ["-covermode=atomic", "-coverprofile=" + str((output / "coverage.out").resolve())]
-    label = suite
-    if suite == "unit":
-        args += ["./..."]
-    elif suite == "kubernetes":
-        version = os.environ["KUBERNETES_VERSION"]
-        if version not in versions.get("kubernetes", "versions") or not os.environ.get("KUBEBUILDER_ASSETS"):
-            raise ValueError("Kubernetes tests require reviewed envtest assets and version")
-        label += "/" + version
-        args += ["-tags=integration", "-timeout=5m", "./api/v1alpha1"]
-    else:
-        version = os.environ.get("KEYCLOAK_VERSION", versions.get("keycloak", "default"))
-        if version not in versions.get("keycloak", "versions"):
-            raise ValueError("Unsupported Keycloak version")
-        if suite == "keycloak-extension":
-            jar = Path(os.environ.get("KEYCLOAK_EXTENSION_JAR", ""))
-            extension.verify_artifact(version, jar)
-            selected = extension_selection()
-            label += "/" + version
-        else:
-            label += "/" + version + "/" + shard
-            selected = keycloak_selection(shard)
-        expression = "^(" + "|".join(selected) + ")$"
-        if suite == "keycloak-extension":
-            deadline = "8m"
-        else:
-            deadline = "25m" if shard == "all" else "10m"
-        tags = "keycloak_integration,keycloak_extension_integration" if suite == "keycloak-extension" else "keycloak_integration"
-        args += ["-tags=" + tags, "-timeout=" + deadline, "-run", expression, "./internal/controller"]
+    label, selected, args = suite_arguments(suite, output, shard)
     result = subprocess.run([gotestsum, "--format=standard-verbose", "--junitfile", str(output / JUNIT_XML), "--", *args], cwd=ROOT, check=False)
     try:
         changed = write_summary(output, label, result.returncode, selected, source, suite == "keycloak-extension")

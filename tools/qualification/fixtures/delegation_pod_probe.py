@@ -61,24 +61,27 @@ def actor_depth(claims):
     return depth
 
 
+def grant(settings, context):
+    assertion = projected_assertion(settings)
+    authentication = {"client_id": settings["client"], "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": assertion}
+    if settings["action"] == "exchange":
+        return request(settings["endpoint"], context, exchange_fields(authentication, settings))
+    if settings["action"] != "input":
+        raise ValueError("Unknown private fixture action")
+    status, body = request(settings["endpoint"], context, {**authentication, "grant_type": "client_credentials"})
+    if status != 200 or not body.get("access_token"):
+        raise ValueError("Workload authentication refused")
+    return request(settings["endpoint"], context, {"grant_type": "urn:ietf:params:oauth:grant-type:uma-ticket",
+        "audience": settings["audience"], "permission": settings["permissions"]}, body["access_token"])
+
+
 def execute(settings):
     context = ssl.create_default_context(cafile="/ca/ca.crt")
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     if settings["action"] == "access":
         status, body = request(settings["resource_endpoint"], context, bearer=settings["token"])
         return {"http_status": status, "allowed": body.get("allowed") is True}
-    assertion = projected_assertion(settings)
-    authentication = {"client_id": settings["client"], "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": assertion}
-    if settings["action"] == "input":
-        status, body = request(settings["endpoint"], context, {**authentication, "grant_type": "client_credentials"})
-        if status != 200 or not body.get("access_token"):
-            raise ValueError("Workload authentication refused")
-        status, body = request(settings["endpoint"], context, {"grant_type": "urn:ietf:params:oauth:grant-type:uma-ticket",
-            "audience": settings["audience"], "permission": settings["permissions"]}, body["access_token"])
-    elif settings["action"] == "exchange":
-        status, body = request(settings["endpoint"], context, exchange_fields(authentication, settings))
-    else:
-        raise ValueError("Unknown private fixture action")
+    status, body = grant(settings, context)
     if status != 200:
         code = body.get("error")
         return {"http_status": status, "oauth_error": code if code in ("invalid_request", "invalid_client", "invalid_token", "access_denied") else "withheld"}

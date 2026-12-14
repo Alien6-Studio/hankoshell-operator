@@ -178,6 +178,35 @@ class Collector:
                 destination.write("\n".join(lines) + "\n")
 
 
+def pod_logs(collector, base, fixture, pods):
+    writers = set(fixture.scanned_operators) | {("auth", "keycloak")}
+    selected = [pod for pod in pods if any(pod["metadata"].get("namespace") == namespace and
+                pod["metadata"]["name"].startswith(deployment + "-") for namespace, deployment in writers)]
+    # Standalone, known fixture writer: its bounded audit/error output is
+    # needed to distinguish a recipient refusal from a transport failure.
+    selected += [pod for pod in pods if pod["metadata"].get("namespace") == "auth"
+                 and pod["metadata"]["name"] == "delegation-resource"]
+    for index, pod in enumerate(selected[:8]):
+        metadata = pod["metadata"]
+        for previous in (False, True):
+            command = [*base, "logs", metadata["name"], "-n", metadata["namespace"], "--all-containers=true", "--tail=30"]
+            if previous:
+                command.append("--previous")
+            text = collector.command(command)
+            prefix = f"pod-{index}-{'previous' if previous else 'current'}.log"
+            collector.write(prefix, f"Pod: {metadata['namespace']}/{metadata['name']}\n" + (text if text is not None else "Diagnostics unavailable or exceeded budget.\n"))
+
+
+def custom_resources(collector, base):
+    resources = collector.command([*base, "api-resources", "--api-group=hanko.sh", "--verbs=list", "--namespaced", "-o", "name"])
+    for resource in sorted(set((resources or "").splitlines()))[:64]:
+        if time.monotonic() >= collector.deadline:
+            break
+        if not re.fullmatch(r"[a-z]+\.hanko\.sh", resource):
+            continue
+        collector.document(resource + ".yaml", [*base, "get", resource, "-A", "-o", "json"])
+
+
 def capture(fixture, error):
     """Collect before fixture teardown; diagnostics must never replace failure."""
     collector, events = None, None
@@ -196,32 +225,11 @@ def capture(fixture, error):
         statuses = [{"metadata": {key: pod["metadata"].get(key) for key in ("name", "namespace", "uid")},
                      "status": pod.get("status", {})} for pod in pods]
         collector.write("pods.yaml", yaml.safe_dump(collector.public_object(statuses)))
-        writers = set(fixture.scanned_operators) | {("auth", "keycloak")}
-        selected = [pod for pod in pods if any(pod["metadata"].get("namespace") == namespace and
-                    pod["metadata"]["name"].startswith(deployment + "-") for namespace, deployment in writers)]
-        # Standalone, known fixture writer: its bounded audit/error output is
-        # needed to distinguish a recipient refusal from a transport failure.
-        selected += [pod for pod in pods if pod["metadata"].get("namespace") == "auth"
-                     and pod["metadata"]["name"] == "delegation-resource"]
-        for index, pod in enumerate(selected[:8]):
-            metadata = pod["metadata"]
-            for previous in (False, True):
-                command = [*base, "logs", metadata["name"], "-n", metadata["namespace"], "--all-containers=true", "--tail=30"]
-                if previous:
-                    command.append("--previous")
-                text = collector.command(command)
-                prefix = f"pod-{index}-{'previous' if previous else 'current'}.log"
-                collector.write(prefix, f"Pod: {metadata['namespace']}/{metadata['name']}\n" + (text if text is not None else "Diagnostics unavailable or exceeded budget.\n"))
+        pod_logs(collector, base, fixture, pods)
         if hasattr(fixture, "external_name"):
             text = collector.command(["docker", "logs", "--tail=200", fixture.external_name], include_stderr=True)
             collector.write("external-keycloak.log", text if text is not None else "Diagnostics unavailable.\n")
-        resources = collector.command([*base, "api-resources", "--api-group=hanko.sh", "--verbs=list", "--namespaced", "-o", "name"])
-        for resource in sorted(set((resources or "").splitlines()))[:64]:
-            if time.monotonic() >= collector.deadline:
-                break
-            if not re.fullmatch(r"[a-z]+\.hanko\.sh", resource):
-                continue
-            collector.document(resource + ".yaml", [*base, "get", resource, "-A", "-o", "json"])
+        custom_resources(collector, base)
     except Exception:
         # Disk, API or redaction failures cannot hide or turn the original
         # failed qualification into a pass. Never print a diagnostic exception.

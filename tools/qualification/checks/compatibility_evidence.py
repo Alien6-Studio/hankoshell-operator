@@ -52,14 +52,7 @@ def local_file(root, name):
     return path
 
 
-def load(root=ROOT, today=None):
-    today = today or date.today()
-    registry = json.loads((root / REGISTRY).read_text())
-    exact_keys(registry, {"schema_version", "reports"})
-    require(type(registry["schema_version"]) is int and registry["schema_version"] == 1, "Unknown evidence registry version")
-    reports = registry["reports"]
-    require(isinstance(reports, list) and len(reports) <= 4096, "Evidence report budget exceeded")
-    policy = json.loads((root / "tools/qualification/config/contracts/compatibility-policy.json").read_text())
+def public_releases(policy, today):
     releases = {}
     for release in policy["public_releases"]:
         version = release["version"]
@@ -68,6 +61,45 @@ def load(root=ROOT, today=None):
         published = date.fromisoformat(release["published_on"])
         require(published <= today, "A future publication is not production evidence")
         releases[version] = published
+    return releases
+
+
+def check_incidents(incidents):
+    incident_ids = set()
+    for incident in incidents:
+        exact_keys(incident, {"id", "issue", "status", "resolution"})
+        require(match(r"INC-[0-9]{4,8}", incident["id"]) and incident["id"] not in incident_ids, "Incident IDs must be unique per report")
+        incident_ids.add(incident["id"])
+        reference(incident["issue"], "issues")
+        require(incident["status"] in ("open", "resolved"), "Unknown incident resolution state")
+        if incident["status"] == "resolved":
+            reference(incident["resolution"], "pull")
+        else:
+            require(incident["resolution"] is None, "Open incident cannot claim a resolution")
+
+
+def check_fixtures(root, fixtures, identifier, versions):
+    paths = set()
+    for fixture in fixtures:
+        exact_keys(fixture, {"path", "sha256"})
+        path = local_file(root, fixture["path"])
+        require(fixture["path"] not in paths, "Repeated fixture reference")
+        paths.add(fixture["path"])
+        require(match(r"[0-9a-f]{64}", fixture["sha256"]) and hashlib.sha256(path.read_bytes()).hexdigest() == fixture["sha256"], "Referenced fixture changed without review")
+        captured = json.loads(path.read_text())
+        require(isinstance(captured, dict) and identifier in captured.get("compatibility_reports", []) and captured.get("source_release") in versions,
+                "A historical fixture must cite its report and observed release")
+
+
+def load(root=ROOT, today=None):
+    today = today or date.today()
+    registry = json.loads((root / REGISTRY).read_text())
+    exact_keys(registry, {"schema_version", "reports"})
+    require(type(registry["schema_version"]) is int and registry["schema_version"] == 1, "Unknown evidence registry version")
+    reports = registry["reports"]
+    require(isinstance(reports, list) and len(reports) <= 4096, "Evidence report budget exceeded")
+    policy = json.loads((root / "tools/qualification/config/contracts/compatibility-policy.json").read_text())
+    releases = public_releases(policy, today)
     kinds = {r["kind"] for r in json.loads((root / "tools/qualification/config/contracts/api-support.json").read_text())["resources"]}
     seen = set()
     sources = set()
@@ -100,31 +132,12 @@ def load(root=ROOT, today=None):
         require(all(value is True for value in report["privacy_review"].values()), "Every human privacy review check is mandatory")
         incidents = report["incidents"]
         require(isinstance(incidents, list) and len(incidents) <= 32, "Incident budget exceeded")
-        incident_ids = set()
-        for incident in incidents:
-            exact_keys(incident, {"id", "issue", "status", "resolution"})
-            require(match(r"INC-[0-9]{4,8}", incident["id"]) and incident["id"] not in incident_ids, "Incident IDs must be unique per report")
-            incident_ids.add(incident["id"])
-            reference(incident["issue"], "issues")
-            require(incident["status"] in ("open", "resolved"), "Unknown incident resolution state")
-            if incident["status"] == "resolved":
-                reference(incident["resolution"], "pull")
-            else:
-                require(incident["resolution"] is None, "Open incident cannot claim a resolution")
+        check_incidents(incidents)
         require(report["outcome"] == "pass" or incidents, "Failures and limitations require a tracked incident")
         require(report["migration"] in ("not-required", "planned", "reproduced"), "Unknown migration observation")
         fixtures = report["fixtures"]
         require(isinstance(fixtures, list) and len(fixtures) <= 32, "Fixture budget exceeded")
-        paths = set()
-        for fixture in fixtures:
-            exact_keys(fixture, {"path", "sha256"})
-            path = local_file(root, fixture["path"])
-            require(fixture["path"] not in paths, "Repeated fixture reference")
-            paths.add(fixture["path"])
-            require(match(r"[0-9a-f]{64}", fixture["sha256"]) and hashlib.sha256(path.read_bytes()).hexdigest() == fixture["sha256"], "Referenced fixture changed without review")
-            captured = json.loads(path.read_text())
-            require(isinstance(captured, dict) and identifier in captured.get("compatibility_reports", []) and captured.get("source_release") in versions,
-                    "A historical fixture must cite its report and observed release")
+        check_fixtures(root, fixtures, identifier, versions)
         if report["migration"] == "reproduced":
             require("migration" in report["scenarios"] and fixtures, "Reproduced migration needs an explicit scenario and retained fixture")
     return releases, reports

@@ -22,6 +22,43 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+FORBIDDEN = {"password", "accesstoken", "refreshtoken", "privatekey", "clientsecret"}
+
+
+def fixture_entry(obj):
+    kind, metadata = obj.get("kind"), obj.get("metadata", {})
+    if (kind not in KINDS or not str(metadata.get("name", "")).startswith("public-")
+            or metadata.get("namespace") != "auth" or metadata.get("labels", {}).get("hanko-fixture") != "public-contract"
+            or obj.get("apiVersion") != "hanko.sh/v1alpha1" or not metadata.get("uid")):
+        raise ValueError("Capture is restricted to explicitly labelled synthetic public-contract objects")
+    status = obj.get("status", {})
+    generation = metadata.get("generation")
+    if (type(generation) is not int or generation < 1 or status.get("observedGeneration") != generation
+            or status.get("phase") != "Ready" or not status.get("appliedPlanHash")
+            or status.get("appliedPlanHash") != status.get("observationPlanHash")
+            or status.get("observationComplete") is not True):
+        raise ValueError("Capture requires current applied and complete read-back evidence")
+    return {"apiVersion": obj["apiVersion"], "kind": kind,
+        "metadata": {field: copy.deepcopy(metadata[field]) for field in ("name", "namespace", "uid", "generation", "finalizers") if field in metadata},
+        "spec": copy.deepcopy(obj["spec"]), "status": copy.deepcopy(status)}
+
+
+def secret_reference(key, child):
+    return (key == "clientSecret" and isinstance(child, dict) and set(child) == {"secretRef"}
+            and isinstance(child["secretRef"], dict) and {"name", "key"} <= set(child["secretRef"]) <= {"name", "key", "optional"})
+
+
+def reject_credentials(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if re.sub(r"[_-]", "", key).lower() in FORBIDDEN and not secret_reference(key, child):
+                raise ValueError("Credential fields are forbidden in public fixtures")
+            reject_credentials(child)
+    elif isinstance(value, list):
+        for child in value:
+            reject_credentials(child)
+
+
 def capture(objects, schemas, version, revision, image, sensitive=()):
     if not IDENTITY.fullmatch(revision) or not IMAGE.fullmatch(image):
         raise ValueError("Capture needs exact installed source and image identities")
@@ -31,23 +68,11 @@ def capture(objects, schemas, version, revision, image, sensitive=()):
         raise ValueError("Synthetic capture object budget exceeded")
     fixtures, seen = [], set()
     for obj in objects:
-        kind, metadata = obj.get("kind"), obj.get("metadata", {})
-        key = kind, metadata.get("name")
-        if (kind not in KINDS or key in seen or not str(metadata.get("name", "")).startswith("public-")
-                or metadata.get("namespace") != "auth" or metadata.get("labels", {}).get("hanko-fixture") != "public-contract"
-                or obj.get("apiVersion") != "hanko.sh/v1alpha1" or not metadata.get("uid")):
+        key = obj.get("kind"), obj.get("metadata", {}).get("name")
+        if key in seen:
             raise ValueError("Capture is restricted to explicitly labelled synthetic public-contract objects")
+        fixtures.append(fixture_entry(obj))
         seen.add(key)
-        status = obj.get("status", {})
-        generation = metadata.get("generation")
-        if (type(generation) is not int or generation < 1 or status.get("observedGeneration") != generation
-                or status.get("phase") != "Ready" or not status.get("appliedPlanHash")
-                or status.get("appliedPlanHash") != status.get("observationPlanHash")
-                or status.get("observationComplete") is not True):
-            raise ValueError("Capture requires current applied and complete read-back evidence")
-        fixtures.append({"apiVersion": obj["apiVersion"], "kind": kind,
-            "metadata": {field: copy.deepcopy(metadata[field]) for field in ("name", "namespace", "uid", "generation", "finalizers") if field in metadata},
-            "spec": copy.deepcopy(obj["spec"]), "status": copy.deepcopy(status)})
     used_schemas = {kind: copy.deepcopy(schemas[kind]) for kind in sorted({obj["kind"] for obj in fixtures})}
     result = {"schema_version": 1, "state": "captured-for-review", "published": False,
               "source_release": version, "revision": revision, "image": image,
@@ -56,19 +81,7 @@ def capture(objects, schemas, version, revision, image, sensitive=()):
     raw = json.dumps(result, sort_keys=True)
     if len(raw.encode()) > MAX_BYTES or contains_jwt(raw) or any(value and value in raw for value in sensitive):
         raise ValueError("Capture exceeds its budget or contains credential-shaped data")
-    forbidden = {"password", "accesstoken", "refreshtoken", "privatekey", "clientsecret"}
-    def inspect(value):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                secret_reference = (key == "clientSecret" and isinstance(child, dict) and set(child) == {"secretRef"}
-                    and isinstance(child["secretRef"], dict) and {"name", "key"} <= set(child["secretRef"]) <= {"name", "key", "optional"})
-                if re.sub(r"[_-]", "", key).lower() in forbidden and not secret_reference:
-                    raise ValueError("Credential fields are forbidden in public fixtures")
-                inspect(child)
-        elif isinstance(value, list):
-            for child in value:
-                inspect(child)
-    inspect(fixtures)
+    reject_credentials(fixtures)
     return result
 
 
