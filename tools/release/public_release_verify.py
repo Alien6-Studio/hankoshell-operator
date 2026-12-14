@@ -74,7 +74,7 @@ def published_files(assets, release, required):
     files = {path.name: path for path in assets.iterdir()}
     if any(path.is_symlink() or not path.is_file() for path in files.values()):
         raise ValueError("Historical assets must be regular files")
-    if not required <= files.keys() or sum(path.stat().st_size for path in files.values()) > 96 * 1024**2:
+    if required - files.keys() or sum(path.stat().st_size for path in files.values()) > 96 * 1024**2:
         raise ValueError("Historical delivery is incomplete or oversized")
     published = {asset.get("name"): asset for asset in release.get("assets", [])}
     for name, path in files.items():

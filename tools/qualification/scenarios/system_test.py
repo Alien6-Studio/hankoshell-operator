@@ -48,6 +48,7 @@ DEPLOYMENT_SYSTEM_OPERATOR = "deployment/system-operator"
 RBAC_AUTHORIZATION_K8S_IO_V1 = "rbac.authorization.k8s.io/v1"
 RBAC_AUTHORIZATION_K8S_IO = "rbac.authorization.k8s.io"
 TYPE_MERGE = "--type=merge"
+NULL_STATUS = '{"status":null}'
 IDENTITY_JSON = "identity.json"
 HANKO_SH_RUNTIME_BINDING_REVISION = "hanko.sh/runtime-binding-revision"
 TIMEOUT_30S = "--timeout=30s"
@@ -336,8 +337,7 @@ class System:
              "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=keycloak.auth.svc",
              "-addext", "subjectAltName=DNS:keycloak.auth.svc,DNS:localhost",
              "-addext", "basicConstraints=critical,CA:true"])
-        self.http = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        self.http.load_verify_locations(cafile=str(cert))
+        self.http = ssl.create_default_context(cafile=str(cert))
         self.http.minimum_version = ssl.TLSVersion.TLSv1_3
         self.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "auth", "labels": {
             POD_SECURITY_KUBERNETES_IO_ENFORCE: "restricted", POD_SECURITY_KUBERNETES_IO_ENFORCE_VERSION: V1_37}}},
@@ -871,7 +871,7 @@ class System:
                 raise ValueError("Adopted Manage lost native metadata or replaced UUID")
             # Lose status, then restart the real manager. The provider receipt
             # must remain the only ownership checkpoint.
-            self.kubectl("patch", kind, name, "-n", "auth", SUBRESOURCE_STATUS, TYPE_MERGE, "-p", '{"status":null}')
+            self.kubectl("patch", kind, name, "-n", "auth", SUBRESOURCE_STATUS, TYPE_MERGE, "-p", NULL_STATUS)
             if kind == "hankorole":
                 current["description"] = "Drift"
                 self.api("PUT", base + ROLES_2 + value, current)
@@ -1182,7 +1182,7 @@ class System:
         # Clear diagnostic status after the old process has stopped: only the
         # new controller can reconstruct Ready from current native ownership.
         self.kubectl("patch", "hankoworkloadtrust", "shared-workload", "-n", "auth", SUBRESOURCE_STATUS,
-                     TYPE_MERGE, "-p", '{"status":null}')
+                     TYPE_MERGE, "-p", NULL_STATUS)
         wait("installed trust reconstructs after restart", lambda: self.ready("hankoworkloadtrust", "shared-workload"))
         if self.api("GET", path)["internalId"] != native["internalId"]:
             raise ValueError("Installed trust restart replaced native UUID")
@@ -1313,7 +1313,7 @@ class System:
         changed = self.api("GET", native_path)
         changed["enabled"] = False
         self.api("PUT", native_path, changed)
-        self.kubectl("patch", "hankoorganization", name, "-n", namespace, SUBRESOURCE_STATUS, TYPE_MERGE, "-p", '{"status":null}')
+        self.kubectl("patch", "hankoorganization", name, "-n", namespace, SUBRESOURCE_STATUS, TYPE_MERGE, "-p", NULL_STATUS)
         self.kubectl("rollout", "restart", DEPLOYMENT + namespace + "-operator", "-n", namespace)
         self.kubectl("rollout", "status", DEPLOYMENT + namespace + "-operator", "-n", namespace, TIMEOUT_120S)
         wait("installed adopted native Organization repair", lambda: self.api("GET", native_path).get("enabled") is True and self.ready("hankoorganization", name, namespace))
@@ -1394,7 +1394,7 @@ class System:
             raise ValueError("Installed V2 selected journal identities/receipt differ")
         if json.loads(actual["attributes"][HANKO_SH_ADOPTION_RECEIPT]) != app_receipt:
             raise ValueError("Installed V2 journal overwrote Application receipt")
-        self.kubectl("patch", "hankoresourceserver", "server", "-n", namespace, SUBRESOURCE_STATUS, TYPE_MERGE, "-p", '{"status":null}')
+        self.kubectl("patch", "hankoresourceserver", "server", "-n", namespace, SUBRESOURCE_STATUS, TYPE_MERGE, "-p", NULL_STATUS)
         self.aggregate_manage("hankoresourceserver", "server", namespace)
         # Drift a selected field; foreign resource and all selected UUIDs remain.
         self.api("PUT", authz + SCOPE + scope_id, {"id": scope_id, "name": "read", "displayName": "Drift"})

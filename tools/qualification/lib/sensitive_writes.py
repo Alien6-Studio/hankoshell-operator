@@ -29,22 +29,36 @@ def credential_targets(kind, spec, namespace):
         yield "secrets", credential_name("hanko-sa-", client_id), namespace
 
 
-def kind_targets(kind, metadata, spec, namespace):
-    if kind == "HankoApplication":
-        for target in (spec.get("clientSecretProjections") or []):
-            yield "secrets", target.get("name"), target.get("namespace")
-        for target in (spec.get("runtimeBindings") or []):
-            yield "secrets", (target.get("credentials") or {}).get("secretRef"), (target.get("workload") or {}).get("namespace")
-    if kind == "HankoKeycloakInstance":
-        if spec.get("mode") == "managed":
-            yield "deployments", metadata.get("name"), namespace
-        if spec.get("rotateAdminCredentials") is True:
-            yield "secrets", (spec.get("adminRef") or {}).get("name"), namespace
-    if kind == "HankoTenant":
-        yield "secrets", (spec.get("hubTokenSecretRef") or {}).get("name"), namespace
-    if kind == "HankoOperation" and spec.get("type") == "Clone":
+def application_targets(metadata, spec, namespace):
+    for target in (spec.get("clientSecretProjections") or []):
+        yield "secrets", target.get("name"), target.get("namespace")
+    for target in (spec.get("runtimeBindings") or []):
+        yield "secrets", (target.get("credentials") or {}).get("secretRef"), (target.get("workload") or {}).get("namespace")
+
+
+def keycloak_targets(metadata, spec, namespace):
+    if spec.get("mode") == "managed":
+        yield "deployments", metadata.get("name"), namespace
+    if spec.get("rotateAdminCredentials") is True:
+        yield "secrets", (spec.get("adminRef") or {}).get("name"), namespace
+
+
+def tenant_targets(metadata, spec, namespace):
+    yield "secrets", (spec.get("hubTokenSecretRef") or {}).get("name"), namespace
+
+
+def operation_targets(metadata, spec, namespace):
+    if spec.get("type") == "Clone":
         clone = spec.get("clone") or {}
         yield "deployments", clone.get("targetName"), clone.get("targetNamespace", namespace)
+
+
+KIND_TARGETS = {"HankoApplication": application_targets, "HankoKeycloakInstance": keycloak_targets,
+                "HankoTenant": tenant_targets, "HankoOperation": operation_targets}
+
+
+def kind_targets(kind, metadata, spec, namespace):
+    return KIND_TARGETS[kind](metadata, spec, namespace) if isinstance(kind, str) and kind in KIND_TARGETS else ()
 
 
 def managed(obj, namespace):

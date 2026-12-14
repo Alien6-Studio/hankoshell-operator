@@ -199,8 +199,7 @@ class Metrics:
         fixture.sensitive.append(key.read_text().strip())
         fixture.apply(fixture.secret("scale-metrics-server", {"tls.crt": server.read_text(), "tls.key": server_key.read_text()}),
                       fixture.secret("scale-metrics-ca", {CA_CRT: ca.read_text()}))
-        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        self.context.load_verify_locations(cafile=str(ca))
+        self.context = ssl.create_default_context(cafile=str(ca))
         self.context.minimum_version = ssl.TLSVersion.TLSv1_3
         self.context.load_cert_chain(client, client_key)
         fixture.install_values["metrics"] = {"enabled": True,

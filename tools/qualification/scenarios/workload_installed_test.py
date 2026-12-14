@@ -865,8 +865,7 @@ class Installed(native.Fixture):
             "-days", str(getattr(self, "certificate_days", 1)), "-sha256", "-copy_extensions", "copy"])
         self.apply(self.secret("fixture-api-tls", {TLS_CRT: cert.read_text(), "tls.key": key.read_text()}))
         self.api_proxy = self.setup_proxy("fault-api", "https://kubernetes.default.svc", ca, 8444, "fixture-api-tls")
-        self.api_proxy_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        self.api_proxy_context.load_verify_locations(cafile=str(ca_path))
+        self.api_proxy_context = ssl.create_default_context(cafile=str(ca_path))
         self.api_proxy_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     def configure_api_proxy(self):

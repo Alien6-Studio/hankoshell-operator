@@ -84,8 +84,7 @@ class Observer:
     def __init__(self, args):
         validate(args)
         self.args = args
-        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        self.context.load_verify_locations(cafile=str(SERVICE_ACCOUNT / "ca.crt"))
+        self.context = ssl.create_default_context(cafile=str(SERVICE_ACCOUNT / "ca.crt"))
         self.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.ledger = measure.Ledger()
         self.requests = 0
