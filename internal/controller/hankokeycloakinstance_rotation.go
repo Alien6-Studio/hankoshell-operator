@@ -176,27 +176,8 @@ func (r *HankoKeycloakInstanceReconciler) resumeServiceAccountRotation(
 		return r.rotationFailure(ctx, instance, statusPatch, "PendingCredentialInvalid", err)
 	}
 	if _, pendingErr := pendingClient.ServerVersion(ctx); pendingErr != nil {
-		var status *keycloak.StatusError
-		if !errors.As(pendingErr, &status) || status.Code != http.StatusUnauthorized {
-			return r.rotationFailure(ctx, instance, statusPatch, "PendingCredentialVerificationFailed", pendingErr)
-		}
-		if _, activeErr := activeClient.ServerVersion(ctx); activeErr != nil {
-			return r.rotationFailure(ctx, instance, statusPatch, "CredentialRecoveryFailed",
-				fmt.Errorf("active and pending credentials were rejected"))
-		}
-		clientID := string(secret.Data["HANKO_KC_CLIENT_ID"])
-		if err := activeClient.SetClientSecret(ctx, "master", clientID, string(secret.Data[pendingClientSecretKey])); err != nil {
-			return r.rotationFailure(ctx, instance, statusPatch, "KeycloakRotationFailed", err)
-		}
-		// The credential's authority just changed. Discard the client's earlier
-		// negative authentication observation before verifying activation; normal
-		// queued requests must retain their shared failed-refresh cooldown.
-		pendingClient, err = buildKCClientFromAdminSecret(ctx, r.Client, instance, secret, pendingClientSecretKey, r.RequireHTTPS)
-		if err != nil {
-			return r.rotationFailure(ctx, instance, statusPatch, "PendingCredentialInvalid", err)
-		}
-		if _, err := pendingClient.ServerVersion(ctx); err != nil {
-			return r.rotationFailure(ctx, instance, statusPatch, "PendingCredentialVerificationFailed", err)
+		if result, handled, err := r.recoverPendingCredential(ctx, instance, secret, activeClient, statusPatch, pendingErr); handled || err != nil {
+			return result, handled, err
 		}
 	}
 	if err := r.promotePendingServiceAccountCredential(ctx, client.ObjectKeyFromObject(secret), secret.Data[pendingClientSecretKey], rotationID, now); err != nil {
@@ -219,6 +200,42 @@ func (r *HankoKeycloakInstanceReconciler) resumeServiceAccountRotation(
 		return ctrl.Result{}, true, fmt.Errorf("patch completed credential rotation status: %w", err)
 	}
 	return ctrl.Result{RequeueAfter: requeueImmediately}, true, nil
+}
+
+// recoverPendingCredential handles a pending credential the provider did not
+// accept: only a rejection is recovered, by activating it through the active
+// credential and verifying it again. The result is final when handled is true.
+func (r *HankoKeycloakInstanceReconciler) recoverPendingCredential(
+	ctx context.Context,
+	instance *hankoshv1alpha1.HankoKeycloakInstance,
+	secret *corev1.Secret,
+	activeClient *keycloak.Client,
+	statusPatch client.Patch,
+	pendingErr error,
+) (ctrl.Result, bool, error) {
+	var status *keycloak.StatusError
+	if !errors.As(pendingErr, &status) || status.Code != http.StatusUnauthorized {
+		return r.rotationFailure(ctx, instance, statusPatch, "PendingCredentialVerificationFailed", pendingErr)
+	}
+	if _, activeErr := activeClient.ServerVersion(ctx); activeErr != nil {
+		return r.rotationFailure(ctx, instance, statusPatch, "CredentialRecoveryFailed",
+			fmt.Errorf("active and pending credentials were rejected"))
+	}
+	clientID := string(secret.Data["HANKO_KC_CLIENT_ID"])
+	if err := activeClient.SetClientSecret(ctx, "master", clientID, string(secret.Data[pendingClientSecretKey])); err != nil {
+		return r.rotationFailure(ctx, instance, statusPatch, "KeycloakRotationFailed", err)
+	}
+	// The credential's authority just changed. Discard the client's earlier
+	// negative authentication observation before verifying activation; normal
+	// queued requests must retain their shared failed-refresh cooldown.
+	pendingClient, err := buildKCClientFromAdminSecret(ctx, r.Client, instance, secret, pendingClientSecretKey, r.RequireHTTPS)
+	if err != nil {
+		return r.rotationFailure(ctx, instance, statusPatch, "PendingCredentialInvalid", err)
+	}
+	if _, err := pendingClient.ServerVersion(ctx); err != nil {
+		return r.rotationFailure(ctx, instance, statusPatch, "PendingCredentialVerificationFailed", err)
+	}
+	return ctrl.Result{}, false, nil
 }
 
 func (r *HankoKeycloakInstanceReconciler) promotePendingServiceAccountCredential(

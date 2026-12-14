@@ -56,6 +56,19 @@ const (
 	reconcileRequestAnnotation = "hanko.sh/reconcile-request"
 )
 
+// trackedKeysChanged reports whether any of the keys differs in value or
+// presence between the two maps.
+func trackedKeysChanged(oldValues, newValues map[string]string, keys []string) bool {
+	for _, key := range keys {
+		oldValue, oldPresent := oldValues[key]
+		newValue, newPresent := newValues[key]
+		if oldValue != newValue || oldPresent != newPresent {
+			return true
+		}
+	}
+	return false
+}
+
 func generationOrReconcileRequestChanged() predicate.Predicate {
 	return predicate.Or(
 		predicate.GenerationChangedPredicate{},
@@ -63,19 +76,11 @@ func generationOrReconcileRequestChanged() predicate.Predicate {
 			if update.ObjectOld == nil || update.ObjectNew == nil {
 				return false
 			}
-			for _, key := range []string{lifecycleApprovalAnnotation, reconcileRequestAnnotation, adoption.SourceAnnotation, adoption.ContractAnnotation, adoption.CandidateAnnotation, "hanko.sh/migrate-keycloak-client-uuid", "hanko.sh/migrate-keycloak-observation"} {
-				oldValue, oldPresent := update.ObjectOld.GetAnnotations()[key]
-				newValue, newPresent := update.ObjectNew.GetAnnotations()[key]
-				if oldValue != newValue || oldPresent != newPresent {
-					return true
-				}
+			if trackedKeysChanged(update.ObjectOld.GetAnnotations(), update.ObjectNew.GetAnnotations(), []string{lifecycleApprovalAnnotation, reconcileRequestAnnotation, adoption.SourceAnnotation, adoption.ContractAnnotation, adoption.CandidateAnnotation, "hanko.sh/migrate-keycloak-client-uuid", "hanko.sh/migrate-keycloak-observation"}) {
+				return true
 			}
-			for _, key := range []string{importedByLabel, "hanko.sh/tenant"} {
-				oldValue, oldPresent := update.ObjectOld.GetLabels()[key]
-				newValue, newPresent := update.ObjectNew.GetLabels()[key]
-				if oldValue != newValue || oldPresent != newPresent {
-					return true
-				}
+			if trackedKeysChanged(update.ObjectOld.GetLabels(), update.ObjectNew.GetLabels(), []string{importedByLabel, "hanko.sh/tenant"}) {
+				return true
 			}
 			return providerConnectionChanged(update.ObjectOld.GetLabels(), update.ObjectNew.GetLabels()) || !update.ObjectOld.GetDeletionTimestamp().Equal(update.ObjectNew.GetDeletionTimestamp())
 		}},
@@ -316,27 +321,13 @@ func buildKCClientFromAdminSecret(ctx context.Context, c client.Reader, ki *hank
 	if err := validateKeycloakURL(baseURL); err != nil {
 		return nil, err
 	}
-	var kc *keycloak.Client
-	if ki.Spec.TLSCARef != "" {
-		var caSecret corev1.Secret
-		if err := c.Get(ctx, types.NamespacedName{Name: ki.Spec.TLSCARef, Namespace: ki.Namespace}, &caSecret); err != nil {
-			return nil, fmt.Errorf("get TLS CA secret %q: %w", ki.Spec.TLSCARef, err)
-		}
-		caPEM, ok := caSecret.Data["ca.crt"]
-		if !ok || len(caPEM) == 0 {
-			return nil, fmt.Errorf("TLS CA secret %q missing or empty \"ca.crt\" key", ki.Spec.TLSCARef)
-		}
-		var err error
-		kc, err = keycloak.NewForOperator(baseURL, clientID, clientSecret, caPEM)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		var err error
-		kc, err = keycloak.NewForOperator(baseURL, clientID, clientSecret, nil)
-		if err != nil {
-			return nil, err
-		}
+	caPEM, err := operatorTLSCA(ctx, c, ki)
+	if err != nil {
+		return nil, err
+	}
+	kc, err := keycloak.NewForOperator(baseURL, clientID, clientSecret, caPEM)
+	if err != nil {
+		return nil, err
 	}
 	if requireHTTPS {
 		if err := kc.RequireHTTPS(); err != nil {
@@ -344,6 +335,23 @@ func buildKCClientFromAdminSecret(ctx context.Context, c client.Reader, ki *hank
 		}
 	}
 	return kc, nil
+}
+
+// operatorTLSCA returns the PEM CA bundle referenced by the instance, or nil
+// when the instance does not reference one.
+func operatorTLSCA(ctx context.Context, c client.Reader, ki *hankoshv1alpha1.HankoKeycloakInstance) ([]byte, error) {
+	if ki.Spec.TLSCARef == "" {
+		return nil, nil
+	}
+	var caSecret corev1.Secret
+	if err := c.Get(ctx, types.NamespacedName{Name: ki.Spec.TLSCARef, Namespace: ki.Namespace}, &caSecret); err != nil {
+		return nil, fmt.Errorf("get TLS CA secret %q: %w", ki.Spec.TLSCARef, err)
+	}
+	caPEM, ok := caSecret.Data["ca.crt"]
+	if !ok || len(caPEM) == 0 {
+		return nil, fmt.Errorf("TLS CA secret %q missing or empty \"ca.crt\" key", ki.Spec.TLSCARef)
+	}
+	return caPEM, nil
 }
 
 // importResourceName produces a valid Kubernetes resource name from a realm ID and

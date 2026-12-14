@@ -287,27 +287,9 @@ func (r *HankoKeycloakInstanceReconciler) buildKCClient(ctx context.Context, ki 
 	return buildKCClientForInstance(ctx, r.Client, ki, r.RequireHTTPS)
 }
 
-// ensureDeployment creates or updates the Keycloak Deployment for mode=managed.
-func (r *HankoKeycloakInstanceReconciler) ensureDeployment(ctx context.Context, ki *hankoshv1alpha1.HankoKeycloakInstance) error {
-	log := log.FromContext(ctx)
-
-	managed := ki.Spec.Managed
-	if managed == nil {
-		return fmt.Errorf("mode=managed but spec.managed is nil")
-	}
-	if err := r.ImageValidator.VerifyImage(ctx, imagevalidator.Keycloak, managed.Image); err != nil {
-		return err
-	}
-	transport, err := r.managedServerTransport(ctx, ki)
-	if err != nil {
-		return err
-	}
-
-	replicas := int32(1)
-	if managed.Replicas != nil {
-		replicas = *managed.Replicas
-	}
-
+// managedKeycloakContainer builds the Keycloak container and the volumes it
+// mounts for a managed instance.
+func managedKeycloakContainer(ki *hankoshv1alpha1.HankoKeycloakInstance, managed *hankoshv1alpha1.ManagedKeycloakSpec, transport managedTransport) (corev1.Container, []corev1.Volume) {
 	falseVal := false
 	trueVal := true
 	runAsUser := int64(1000)
@@ -396,6 +378,56 @@ func (r *HankoKeycloakInstanceReconciler) ensureDeployment(ctx context.Context, 
 			MountPath: "/opt/keycloak/providers",
 		})
 	}
+	return container, volumes
+}
+
+// managedKeycloakPodSecurityContext is the pod level security context of the
+// managed Keycloak Deployment.
+func managedKeycloakPodSecurityContext() *corev1.PodSecurityContext {
+	trueVal := true
+	runAsUser := int64(1000)
+	return &corev1.PodSecurityContext{
+		RunAsNonRoot: &trueVal,
+		RunAsUser:    &runAsUser,
+		FSGroup:      &runAsUser,
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
+	}
+}
+
+// managedKeycloakTopologySpread spreads replicas across nodes.
+func managedKeycloakTopologySpread(labels map[string]string) []corev1.TopologySpreadConstraint {
+	return []corev1.TopologySpreadConstraint{{
+		MaxSkew:           1,
+		TopologyKey:       "kubernetes.io/hostname",
+		WhenUnsatisfiable: corev1.DoNotSchedule,
+		LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
+	}}
+}
+
+// ensureDeployment creates or updates the Keycloak Deployment for mode=managed.
+func (r *HankoKeycloakInstanceReconciler) ensureDeployment(ctx context.Context, ki *hankoshv1alpha1.HankoKeycloakInstance) error {
+	log := log.FromContext(ctx)
+
+	managed := ki.Spec.Managed
+	if managed == nil {
+		return fmt.Errorf("mode=managed but spec.managed is nil")
+	}
+	if err := r.ImageValidator.VerifyImage(ctx, imagevalidator.Keycloak, managed.Image); err != nil {
+		return err
+	}
+	transport, err := r.managedServerTransport(ctx, ki)
+	if err != nil {
+		return err
+	}
+
+	replicas := int32(1)
+	if managed.Replicas != nil {
+		replicas = *managed.Replicas
+	}
+
+	container, volumes := managedKeycloakContainer(ki, managed, transport)
 
 	labels := map[string]string{"app": ki.Name}
 
@@ -415,24 +447,12 @@ func (r *HankoKeycloakInstanceReconciler) ensureDeployment(ctx context.Context, 
 	if errors.IsNotFound(err) {
 		podSpec := corev1.PodSpec{
 			AutomountServiceAccountToken: boolPtr(false),
-			SecurityContext: &corev1.PodSecurityContext{
-				RunAsNonRoot: &trueVal,
-				RunAsUser:    &runAsUser,
-				FSGroup:      &runAsUser,
-				SeccompProfile: &corev1.SeccompProfile{
-					Type: corev1.SeccompProfileTypeRuntimeDefault,
-				},
-			},
-			Containers: []corev1.Container{container},
-			Volumes:    volumes,
+			SecurityContext:              managedKeycloakPodSecurityContext(),
+			Containers:                   []corev1.Container{container},
+			Volumes:                      volumes,
 		}
 		if replicas > 1 {
-			podSpec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
-				MaxSkew:           1,
-				TopologyKey:       "kubernetes.io/hostname",
-				WhenUnsatisfiable: corev1.DoNotSchedule,
-				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
-			}}
+			podSpec.TopologySpreadConstraints = managedKeycloakTopologySpread(labels)
 		}
 		dep.Spec = appsv1.DeploymentSpec{
 			Replicas: &replicas,
@@ -459,21 +479,9 @@ func (r *HankoKeycloakInstanceReconciler) ensureDeployment(ctx context.Context, 
 	existing.Spec.Template.Spec.AutomountServiceAccountToken = boolPtr(false)
 	existing.Spec.Template.Spec.Containers = []corev1.Container{container}
 	existing.Spec.Template.Spec.Volumes = volumes
-	existing.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
-		RunAsNonRoot: &trueVal,
-		RunAsUser:    &runAsUser,
-		FSGroup:      &runAsUser,
-		SeccompProfile: &corev1.SeccompProfile{
-			Type: corev1.SeccompProfileTypeRuntimeDefault,
-		},
-	}
+	existing.Spec.Template.Spec.SecurityContext = managedKeycloakPodSecurityContext()
 	if replicas > 1 {
-		existing.Spec.Template.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
-			MaxSkew:           1,
-			TopologyKey:       "kubernetes.io/hostname",
-			WhenUnsatisfiable: corev1.DoNotSchedule,
-			LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
-		}}
+		existing.Spec.Template.Spec.TopologySpreadConstraints = managedKeycloakTopologySpread(labels)
 	} else {
 		existing.Spec.Template.Spec.TopologySpreadConstraints = nil
 	}
@@ -624,6 +632,22 @@ func (r *HankoKeycloakInstanceReconciler) ensureNetworkPolicy(ctx context.Contex
 	return nil
 }
 
+// deleteStalePDB deletes the PDB if it exists — a single-replica deployment must
+// not have a PDB as it would block all node drains.
+func (r *HankoKeycloakInstanceReconciler) deleteStalePDB(ctx context.Context, ki *hankoshv1alpha1.HankoKeycloakInstance) error {
+	log := log.FromContext(ctx)
+	var existingPDB policyv1.PodDisruptionBudget
+	if err := r.readManagedInfrastructure(ctx, ki, ki.Name, &existingPDB); err == nil {
+		if delErr := r.Delete(ctx, &existingPDB, client.Preconditions{UID: &existingPDB.UID, ResourceVersion: &existingPDB.ResourceVersion}); delErr != nil && !errors.IsNotFound(delErr) {
+			return fmt.Errorf("delete stale PodDisruptionBudget: %w", delErr)
+		}
+		log.Info("deleted stale PodDisruptionBudget", "name", ki.Name)
+	} else if !errors.IsNotFound(err) {
+		return fmt.Errorf("get stale PodDisruptionBudget: %w", err)
+	}
+	return nil
+}
+
 // ensurePDB creates or updates a PodDisruptionBudget for the managed Keycloak Deployment.
 // A PDB is only created when replicas >= 2; a single-replica deployment should not have
 // a PDB as it would prevent all node drains.
@@ -637,18 +661,7 @@ func (r *HankoKeycloakInstanceReconciler) ensurePDB(ctx context.Context, ki *han
 		replicas = *ki.Spec.Managed.Replicas
 	}
 	if replicas < 2 {
-		// Delete PDB if it exists — a single-replica deployment must not have a PDB
-		// as it would block all node drains.
-		var existingPDB policyv1.PodDisruptionBudget
-		if err := r.readManagedInfrastructure(ctx, ki, ki.Name, &existingPDB); err == nil {
-			if delErr := r.Delete(ctx, &existingPDB, client.Preconditions{UID: &existingPDB.UID, ResourceVersion: &existingPDB.ResourceVersion}); delErr != nil && !errors.IsNotFound(delErr) {
-				return fmt.Errorf("delete stale PodDisruptionBudget: %w", delErr)
-			}
-			log.Info("deleted stale PodDisruptionBudget", "name", ki.Name)
-		} else if !errors.IsNotFound(err) {
-			return fmt.Errorf("get stale PodDisruptionBudget: %w", err)
-		}
-		return nil
+		return r.deleteStalePDB(ctx, ki)
 	}
 
 	minAvailable := intstr.FromInt32(1)

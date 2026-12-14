@@ -71,70 +71,94 @@ func (r *HankoOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if effectiveOrganizationMode(&org) == ModeObserve {
 		return r.reconcileOrganizationObserve(ctx, &org)
 	}
-	if err := validateOrganizationAuthorityRoles(&org, r.ProtectedRealm); err != nil {
-		if !org.DeletionTimestamp.IsZero() {
-			return r.releaseInvalidOrganization(ctx, &org, err.Error())
-		}
-		patch := client.MergeFrom(org.DeepCopy())
-		org.Status.Phase = "Error"
-		org.Status.ObservedGeneration = org.Generation
-		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", err.Error())
-		if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
-	}
-
-	if err := validateOrganizationEffectiveAuthorityRoles(ctx, &org, r.ProtectedRealm, kc); err != nil {
-		if !org.DeletionTimestamp.IsZero() {
-			if isReservedAuthorityRoleViolation(err) {
-				return r.releaseInvalidOrganization(ctx, &org, err.Error())
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify organization authority roles before deletion: %w", err)
-		}
-		patch := client.MergeFrom(org.DeepCopy())
-		org.Status.Phase = "Error"
-		org.Status.ObservedGeneration = org.Generation
-		reason := "AuthorityRoleLookupFailed"
-		if isReservedAuthorityRoleViolation(err) {
-			reason = "ReservedAuthorityRole"
-		}
-		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, reason, err.Error())
-		if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		if isReservedAuthorityRoleViolation(err) {
-			return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
-		}
-		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify organization authority roles: %w", err)
+	if handled, result, err := r.checkOrganizationAuthority(ctx, &org, kc); handled {
+		return result, err
 	}
 
 	// ── Deletion path ─────────────────────────────────────────────────────────
 	if !org.DeletionTimestamp.IsZero() {
-		if err := r.discoverOrganizationDeletionReferences(ctx, &org, kc); err != nil {
-			if isOrganizationProviderSecurityViolation(err) {
-				return r.releaseInvalidOrganization(ctx, &org, "provider ownership conflict")
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, err
-		}
-		if err := r.validateOrganizationResourcesBeforeDeletion(ctx, &org, kc); err != nil {
-			if isOrganizationProviderSecurityViolation(err) {
-				return r.releaseInvalidOrganization(ctx, &org, err.Error())
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify organization group before deletion: %w", err)
-		}
-		return r.reconcileOrgDeletion(ctx, &org, kc)
+		return r.reconcileOrganizationDeletionPath(ctx, &org, kc)
 	}
 
 	// ── Ensure finalizer ──────────────────────────────────────────────────────
 	if err := r.ensureOrgFinalizer(ctx, &org); err != nil {
 		return ctrl.Result{}, err
 	}
+	return r.reconcileOrganizationProvider(ctx, &org, kc)
+}
 
+// checkOrganizationAuthority rejects organizations whose roles reach reserved
+// authority roles, statically first and then against the provider closure.
+func (r *HankoOrganizationReconciler) checkOrganizationAuthority(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client) (bool, ctrl.Result, error) {
+	if err := validateOrganizationAuthorityRoles(org, r.ProtectedRealm); err != nil {
+		if !org.DeletionTimestamp.IsZero() {
+			result, releaseErr := r.releaseInvalidOrganization(ctx, org, err.Error())
+			return true, result, releaseErr
+		}
+		patch := client.MergeFrom(org.DeepCopy())
+		org.Status.Phase = "Error"
+		org.Status.ObservedGeneration = org.Generation
+		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", err.Error())
+		if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
+			return true, ctrl.Result{}, patchErr
+		}
+		return true, ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+	}
+
+	if err := validateOrganizationEffectiveAuthorityRoles(ctx, org, r.ProtectedRealm, kc); err != nil {
+		result, resultErr := r.recordOrganizationEffectiveAuthorityFailure(ctx, org, err)
+		return true, result, resultErr
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (r *HankoOrganizationReconciler) recordOrganizationEffectiveAuthorityFailure(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, err error) (ctrl.Result, error) {
+	if !org.DeletionTimestamp.IsZero() {
+		if isReservedAuthorityRoleViolation(err) {
+			return r.releaseInvalidOrganization(ctx, org, err.Error())
+		}
+		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify organization authority roles before deletion: %w", err)
+	}
+	patch := client.MergeFrom(org.DeepCopy())
+	org.Status.Phase = "Error"
+	org.Status.ObservedGeneration = org.Generation
+	reason := "AuthorityRoleLookupFailed"
+	if isReservedAuthorityRoleViolation(err) {
+		reason = "ReservedAuthorityRole"
+	}
+	setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, reason, err.Error())
+	if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	if isReservedAuthorityRoleViolation(err) {
+		return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+	}
+	return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify organization authority roles: %w", err)
+}
+
+func (r *HankoOrganizationReconciler) reconcileOrganizationDeletionPath(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client) (ctrl.Result, error) {
+	if err := r.discoverOrganizationDeletionReferences(ctx, org, kc); err != nil {
+		if isOrganizationProviderSecurityViolation(err) {
+			return r.releaseInvalidOrganization(ctx, org, "provider ownership conflict")
+		}
+		return ctrl.Result{RequeueAfter: requeueOnError}, err
+	}
+	if err := r.validateOrganizationResourcesBeforeDeletion(ctx, org, kc); err != nil {
+		if isOrganizationProviderSecurityViolation(err) {
+			return r.releaseInvalidOrganization(ctx, org, err.Error())
+		}
+		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify organization group before deletion: %w", err)
+	}
+	return r.reconcileOrgDeletion(ctx, org, kc)
+}
+
+// reconcileOrganizationProvider converges the Keycloak group, role mappings,
+// tenant root organization and optional platform projection.
+func (r *HankoOrganizationReconciler) reconcileOrganizationProvider(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client) (ctrl.Result, error) {
 	patch := client.MergeFrom(org.DeepCopy())
 	now := metav1.Now()
 	org.Status.ObservedGeneration = org.Generation
-	r.initializeProjectionCondition(&org)
+	r.initializeProjectionCondition(org)
 
 	// ── Reject domains on internal nodes ──────────────────────────────────────
 	// Isolation (alias + domains) is a property of the root alone; an internal
@@ -143,26 +167,55 @@ func (r *HankoOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if org.Spec.ParentRef != "" && (len(org.Spec.Domains) > 0 || org.Spec.IdentityProvider != "") {
 		org.Status.Phase = "Error"
 		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "InvalidSpec", "domains and identityProvider are only valid on a root organization (empty parentRef)")
-		if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
+		if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
 		return ctrl.Result{}, nil
 	}
 
 	// ── Resolve parent group (multi-level hierarchy) ──────────────────────────
-	parentID, parentPath, err := r.resolveProviderParent(ctx, &org)
+	parentID, parentPath, err := r.resolveProviderParent(ctx, org)
 	if err != nil {
 		org.Status.Phase = "Pending"
 		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "ParentPending", err.Error())
-		if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
+		if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
 		return ctrl.Result{RequeueAfter: requeueOnError}, nil
 	}
 
-	// ── Ensure the Keycloak group ─────────────────────────────────────────────
-	ownershipAttributes := organizationGroupOwnershipAttributes(&org)
-	attributes := map[string][]string{keycloak.OrganizationSlugAttribute: {orgSlug(&org)}}
+	groupID, handled, result, err := r.ensureOrganizationGroup(ctx, org, kc, patch, parentID, parentPath)
+	if handled {
+		return result, err
+	}
+	if handled, result, err := r.mapOrganizationRoles(ctx, org, kc, patch, groupID); handled {
+		return result, err
+	}
+
+	// ── Reconcile the tenant root as a Keycloak Organization ──────────────────
+	// The root alone carries isolation: a KC Organization holds the stable
+	// alias and owned domains (and later the org-scoped IdP), while the group
+	// tree keeps expressing structure. Internal nodes skip this entirely.
+	orgID := org.Status.OrgID
+	if org.Spec.ParentRef == "" {
+		orgID, handled, result, err = r.reconcileOrganizationRoot(ctx, org, kc, patch)
+		if handled {
+			return result, err
+		}
+	}
+
+	// Provider success is recorded independently of the optional API call.
+	org.Status.OrgID = orgID
+	org.Status.LastReconciled = &now
+	setCondition(&org.Status.Conditions, "Synced", metav1.ConditionTrue, "Reconciled", "organization provider state reconciled")
+	return r.projectOrganization(ctx, org, patch, groupID)
+}
+
+// ensureOrganizationGroup converges the Keycloak group of the organization and
+// records its identity in the status.
+func (r *HankoOrganizationReconciler) ensureOrganizationGroup(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client, patch client.Patch, parentID, parentPath string) (string, bool, ctrl.Result, error) {
+	ownershipAttributes := organizationGroupOwnershipAttributes(org)
+	attributes := map[string][]string{keycloak.OrganizationSlugAttribute: {orgSlug(org)}}
 	for key, value := range ownershipAttributes {
 		attributes[key] = value
 	}
@@ -177,48 +230,67 @@ func (r *HankoOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		PreserveAdopted:     true,
 	}
 	if protectedGroup {
-		if org.Spec.ParentRef == "" {
-			existingOrganization, lookupErr := kc.GetOrganizationByAlias(ctx, org.Spec.RealmRef, orgSlug(&org))
-			if lookupErr != nil {
-				return r.recordOrganizationProviderSecurityError(ctx, &org, patch, fmt.Errorf("look up root organization before adoption: %w", lookupErr))
-			}
-			if existingOrganization != nil && !keycloak.OrganizationMatchesOwnership(existingOrganization, ownershipAttributes, org.Status.OrgID) {
-				return r.recordOrganizationProviderSecurityError(ctx, &org, patch, fmt.Errorf("%w: Keycloak organization alias %q in fleet authority realm %q is not owned by HankoOrganization %s/%s", errRootOrganizationOwnership, orgSlug(&org), org.Spec.RealmRef, org.Namespace, org.Name))
-			}
-		}
-		existing, lookupErr := kc.GetGroupByPath(ctx, org.Spec.RealmRef, organizationGroupPath(parentPath, org.Spec.Name))
-		if lookupErr == nil {
-			if err := validateExistingOrganizationGroupAuthority(ctx, &org, r.ProtectedRealm, kc, existing); err != nil {
-				return r.recordOrganizationProviderSecurityError(ctx, &org, patch, err)
-			}
-		} else if !keycloak.IsNotFound(lookupErr) {
-			return r.recordOrganizationProviderSecurityError(ctx, &org, patch, fmt.Errorf("look up organization group before adoption: %w", lookupErr))
+		if handled, result, err := r.guardProtectedOrganizationGroup(ctx, org, kc, patch, parentPath, ownershipAttributes); handled {
+			return "", true, result, err
 		}
 	}
 	groupID, err := kc.EnsureGroup(ctx, org.Spec.RealmRef, spec)
 	if err != nil {
 		if errors.Is(err, keycloak.ErrGroupOwnershipConflict) {
-			return r.recordOrganizationProviderSecurityError(ctx, &org, patch, fmt.Errorf("%w: %v", errOrganizationGroupOwnership, err))
+			result, recordErr := r.recordOrganizationProviderSecurityError(ctx, org, patch, fmt.Errorf("%w: %v", errOrganizationGroupOwnership, err))
+			return "", true, result, recordErr
 		}
 		org.Status.Phase = "Error"
 		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "GroupFailed", err.Error())
-		if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
-			return ctrl.Result{}, patchErr
+		if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
+			return "", true, ctrl.Result{}, patchErr
 		}
-		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("ensure group %q: %w", org.Spec.Name, err)
+		return "", true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("ensure group %q: %w", org.Spec.Name, err)
 	}
 
 	org.Status.GroupID = groupID
 	org.Status.GroupPath = organizationGroupPath(spec.ParentPath, org.Spec.Name)
+	return groupID, false, ctrl.Result{}, nil
+}
 
+// guardProtectedOrganizationGroup verifies ownership of an existing root
+// organization or group before it is adopted in the fleet authority realm.
+func (r *HankoOrganizationReconciler) guardProtectedOrganizationGroup(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client, patch client.Patch, parentPath string, ownershipAttributes map[string][]string) (bool, ctrl.Result, error) {
+	if org.Spec.ParentRef == "" {
+		existingOrganization, lookupErr := kc.GetOrganizationByAlias(ctx, org.Spec.RealmRef, orgSlug(org))
+		if lookupErr != nil {
+			result, err := r.recordOrganizationProviderSecurityError(ctx, org, patch, fmt.Errorf("look up root organization before adoption: %w", lookupErr))
+			return true, result, err
+		}
+		if existingOrganization != nil && !keycloak.OrganizationMatchesOwnership(existingOrganization, ownershipAttributes, org.Status.OrgID) {
+			result, err := r.recordOrganizationProviderSecurityError(ctx, org, patch, fmt.Errorf("%w: Keycloak organization alias %q in fleet authority realm %q is not owned by HankoOrganization %s/%s", errRootOrganizationOwnership, orgSlug(org), org.Spec.RealmRef, org.Namespace, org.Name))
+			return true, result, err
+		}
+	}
+	existing, lookupErr := kc.GetGroupByPath(ctx, org.Spec.RealmRef, organizationGroupPath(parentPath, org.Spec.Name))
+	if lookupErr == nil {
+		if err := validateExistingOrganizationGroupAuthority(ctx, org, r.ProtectedRealm, kc, existing); err != nil {
+			result, recordErr := r.recordOrganizationProviderSecurityError(ctx, org, patch, err)
+			return true, result, recordErr
+		}
+	} else if !keycloak.IsNotFound(lookupErr) {
+		result, err := r.recordOrganizationProviderSecurityError(ctx, org, patch, fmt.Errorf("look up organization group before adoption: %w", lookupErr))
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// mapOrganizationRoles maps the realm roles and the per-application client
+// roles of the organization onto its Keycloak group.
+func (r *HankoOrganizationReconciler) mapOrganizationRoles(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client, patch client.Patch, groupID string) (bool, ctrl.Result, error) {
 	// ── Map realm roles onto the group ────────────────────────────────────────
 	if err := kc.AssignRealmRolesToGroup(ctx, org.Spec.RealmRef, groupID, org.Spec.Roles); err != nil {
 		org.Status.Phase = "Error"
 		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "RolesFailed", err.Error())
-		if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
-			return ctrl.Result{}, patchErr
+		if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
+			return true, ctrl.Result{}, patchErr
 		}
-		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("map roles to group %q: %w", org.Spec.Name, err)
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("map roles to group %q: %w", org.Spec.Name, err)
 	}
 
 	// ── Map client roles onto the group (permissions per application) ─────────
@@ -226,52 +298,52 @@ func (r *HankoOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		if err := kc.AssignClientRolesToGroup(ctx, org.Spec.RealmRef, groupID, cr.Client, cr.Roles); err != nil {
 			org.Status.Phase = "Error"
 			setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "ClientRolesFailed", err.Error())
-			if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
-				return ctrl.Result{}, patchErr
+			if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
+				return true, ctrl.Result{}, patchErr
 			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("map client roles of %q to group %q: %w", cr.Client, org.Spec.Name, err)
+			return true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("map client roles of %q to group %q: %w", cr.Client, org.Spec.Name, err)
 		}
 	}
+	return false, ctrl.Result{}, nil
+}
 
-	// ── Reconcile the tenant root as a Keycloak Organization ──────────────────
-	// The root alone carries isolation: a KC Organization holds the stable
-	// alias and owned domains (and later the org-scoped IdP), while the group
-	// tree keeps expressing structure. Internal nodes skip this entirely.
-	orgID := org.Status.OrgID
-	if org.Spec.ParentRef == "" {
-		orgID, err = r.reconcileRootOrganization(ctx, &org, kc)
-		org.Status.OrgID = orgID
-		if err != nil {
-			if errors.Is(err, keycloak.ErrOrganizationOwnershipConflict) {
-				return r.recordOrganizationProviderSecurityError(ctx, &org, patch, fmt.Errorf("%w: %v", errRootOrganizationOwnership, err))
-			}
-			org.Status.Phase = "Error"
-			setCondition(&org.Status.Conditions, "Organization", metav1.ConditionFalse, "OrganizationFailed", "Keycloak organization reconciliation failed")
-			setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "OrganizationFailed", "Keycloak organization reconciliation failed")
-			if patchErr := r.patchOrganizationStatus(ctx, &org, patch); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("reconcile root organization %q: %w", org.Spec.Name, err)
-		}
-		setCondition(&org.Status.Conditions, "Organization", metav1.ConditionTrue, "Reconciled", "tenant root present as Keycloak organization")
-	}
-
-	// Provider success is recorded independently of the optional API call.
+// reconcileOrganizationRoot reconciles the tenant root as a Keycloak
+// Organization and returns its identifier.
+func (r *HankoOrganizationReconciler) reconcileOrganizationRoot(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client, patch client.Patch) (string, bool, ctrl.Result, error) {
+	orgID, err := r.reconcileRootOrganization(ctx, org, kc)
 	org.Status.OrgID = orgID
-	org.Status.LastReconciled = &now
-	setCondition(&org.Status.Conditions, "Synced", metav1.ConditionTrue, "Reconciled", "organization provider state reconciled")
+	if err != nil {
+		if errors.Is(err, keycloak.ErrOrganizationOwnershipConflict) {
+			result, recordErr := r.recordOrganizationProviderSecurityError(ctx, org, patch, fmt.Errorf("%w: %v", errRootOrganizationOwnership, err))
+			return orgID, true, result, recordErr
+		}
+		org.Status.Phase = "Error"
+		setCondition(&org.Status.Conditions, "Organization", metav1.ConditionFalse, "OrganizationFailed", "Keycloak organization reconciliation failed")
+		setCondition(&org.Status.Conditions, "Synced", metav1.ConditionFalse, "OrganizationFailed", "Keycloak organization reconciliation failed")
+		if patchErr := r.patchOrganizationStatus(ctx, org, patch); patchErr != nil {
+			return orgID, true, ctrl.Result{}, patchErr
+		}
+		return orgID, true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("reconcile root organization %q: %w", org.Spec.Name, err)
+	}
+	setCondition(&org.Status.Conditions, "Organization", metav1.ConditionTrue, "Reconciled", "tenant root present as Keycloak organization")
+	return orgID, false, ctrl.Result{}, nil
+}
+
+// projectOrganization mirrors the reconciled group into the platform API
+// model when projection is enabled.
+func (r *HankoOrganizationReconciler) projectOrganization(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, patch client.Patch, groupID string) (ctrl.Result, error) {
 	if r.ProjectionMode == hankoapi.ProjectionDisabled {
 		org.Status.Phase = "Ready"
-		return r.finishOrganization(ctx, &org, patch, requeueWithJitter())
+		return r.finishOrganization(ctx, org, patch, requeueWithJitter())
 	}
 	if r.ProjectionMode != hankoapi.ProjectionEnabled || r.Positions == nil {
-		return r.projectionFailure(ctx, &org, patch, "ProjectorUnavailable")
+		return r.projectionFailure(ctx, org, patch, "ProjectorUnavailable")
 	}
-	parentPositionID, err := r.resolveProjectionParent(ctx, &org)
+	parentPositionID, err := r.resolveProjectionParent(ctx, org)
 	if err != nil {
 		org.Status.Phase = "Pending"
 		setCondition(&org.Status.Conditions, "Projection", metav1.ConditionFalse, "ParentProjectionPending", "parent platform projection is not ready")
-		return r.finishOrganization(ctx, &org, patch, requeueOnError)
+		return r.finishOrganization(ctx, org, patch, requeueOnError)
 	}
 	positionID, err := r.Positions.EnsurePosition(ctx, org.Spec.RealmRef, hankoapi.PositionSpec{
 		Title: org.Spec.Name, ParentID: parentPositionID, GroupID: groupID, RoleIDs: org.Spec.Roles,
@@ -281,15 +353,15 @@ func (r *HankoOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		if errors.Is(err, errProjectorUnavailable) {
 			reason = "ProjectorUnavailable"
 		}
-		return r.projectionFailure(ctx, &org, patch, reason)
+		return r.projectionFailure(ctx, org, patch, reason)
 	}
 	if positionID == "" {
-		return r.projectionFailure(ctx, &org, patch, "ProjectionFailed")
+		return r.projectionFailure(ctx, org, patch, "ProjectionFailed")
 	}
 	org.Status.PositionID = positionID
 	org.Status.Phase = "Ready"
 	setCondition(&org.Status.Conditions, "Projection", metav1.ConditionTrue, "Reconciled", "organization platform projection reconciled")
-	return r.finishOrganization(ctx, &org, patch, requeueWithJitter())
+	return r.finishOrganization(ctx, org, patch, requeueWithJitter())
 }
 
 func (r *HankoOrganizationReconciler) releaseInvalidOrganization(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, _ string) (ctrl.Result, error) {
@@ -351,31 +423,40 @@ func validateExistingOrganizationGroupAuthority(ctx context.Context, org *hankos
 
 func (r *HankoOrganizationReconciler) validateOrganizationResourcesBeforeDeletion(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client) error {
 	if org.Status.GroupID != "" {
-		group, err := kc.GetGroup(ctx, org.Spec.RealmRef, org.Status.GroupID)
-		if err != nil {
-			if !keycloak.IsNotFound(err) {
-				return err
-			}
-		} else {
-			if !keycloak.GroupMatchesOwnership(group, organizationGroupOwnershipAttributes(org), "") {
-				return errOrganizationGroupOwnership
-			}
-			if err := validateExistingOrganizationGroupAuthority(ctx, org, r.ProtectedRealm, kc, group); err != nil {
-				return err
-			}
+		if err := r.validateOrganizationGroupBeforeDeletion(ctx, org, kc); err != nil {
+			return err
 		}
 	}
 	if org.Status.OrgID != "" {
-		organization, err := kc.GetOrganization(ctx, org.Spec.RealmRef, org.Status.OrgID)
-		if err != nil {
-			if keycloak.IsNotFound(err) {
-				return nil
-			}
+		return validateOrganizationRootBeforeDeletion(ctx, org, kc)
+	}
+	return nil
+}
+
+func (r *HankoOrganizationReconciler) validateOrganizationGroupBeforeDeletion(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client) error {
+	group, err := kc.GetGroup(ctx, org.Spec.RealmRef, org.Status.GroupID)
+	if err != nil {
+		if !keycloak.IsNotFound(err) {
 			return err
 		}
-		if !keycloak.OrganizationMatchesOwnership(organization, organizationGroupOwnershipAttributes(org), "") {
-			return fmt.Errorf("%w: Keycloak organization %q in fleet authority realm %q is not owned by HankoOrganization %s/%s", errRootOrganizationOwnership, organization.ID, org.Spec.RealmRef, org.Namespace, org.Name)
+		return nil
+	}
+	if !keycloak.GroupMatchesOwnership(group, organizationGroupOwnershipAttributes(org), "") {
+		return errOrganizationGroupOwnership
+	}
+	return validateExistingOrganizationGroupAuthority(ctx, org, r.ProtectedRealm, kc, group)
+}
+
+func validateOrganizationRootBeforeDeletion(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client) error {
+	organization, err := kc.GetOrganization(ctx, org.Spec.RealmRef, org.Status.OrgID)
+	if err != nil {
+		if keycloak.IsNotFound(err) {
+			return nil
 		}
+		return err
+	}
+	if !keycloak.OrganizationMatchesOwnership(organization, organizationGroupOwnershipAttributes(org), "") {
+		return fmt.Errorf("%w: Keycloak organization %q in fleet authority realm %q is not owned by HankoOrganization %s/%s", errRootOrganizationOwnership, organization.ID, org.Spec.RealmRef, org.Namespace, org.Name)
 	}
 	return nil
 }
@@ -420,12 +501,7 @@ func (r *HankoOrganizationReconciler) reconcileRootOrganization(ctx context.Cont
 		return "", err
 	}
 	adopted := native != nil && len(native.Attributes["hanko.sh/adoption-receipt"]) != 0
-	if external || adopted {
-		enabled, err := kc.InventoryOrganizationsEnabled(ctx, org.Spec.RealmRef)
-		if err != nil || !enabled {
-			return "", errors.New("organizations must already be enabled on an external or adopted realm")
-		}
-	} else if err := kc.EnsureOrganizationsEnabled(ctx, org.Spec.RealmRef); err != nil {
+	if err := ensureRootOrganizationsEnabled(ctx, org, kc, external || adopted); err != nil {
 		return "", err
 	}
 	orgID, err := kc.EnsureOrganization(ctx, org.Spec.RealmRef, keycloak.OrganizationSpec{
@@ -448,6 +524,19 @@ func (r *HankoOrganizationReconciler) reconcileRootOrganization(ctx context.Cont
 		return orgID, fmt.Errorf("link identity provider %q: %w", org.Spec.IdentityProvider, err)
 	}
 	return orgID, nil
+}
+
+// ensureRootOrganizationsEnabled enables organizations on a realm this
+// operator owns; an external or adopted realm must already have them enabled.
+func ensureRootOrganizationsEnabled(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, kc *keycloak.Client, foreign bool) error {
+	if foreign {
+		enabled, err := kc.InventoryOrganizationsEnabled(ctx, org.Spec.RealmRef)
+		if err != nil || !enabled {
+			return errors.New("organizations must already be enabled on an external or adopted realm")
+		}
+		return nil
+	}
+	return kc.EnsureOrganizationsEnabled(ctx, org.Spec.RealmRef)
 }
 
 func (r *HankoOrganizationReconciler) ensureOrgFinalizer(ctx context.Context, org *hankoshv1alpha1.HankoOrganization) error {

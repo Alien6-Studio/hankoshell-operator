@@ -123,37 +123,48 @@ func (inventory *realmAdoptionInventory) full() bool {
 	}
 	return false
 }
+
+// brokerConfigAllowlist is a typed allowlist, not a suffix heuristic. Unknown
+// options (including tokens under innocent names) never enter a manifest,
+// status, hash, event or log.
+var brokerConfigAllowlist = map[string]func(string) bool{
+	"authorizationUrl":             safeBrokerURL,
+	"tokenUrl":                     safeBrokerURL,
+	"userInfoUrl":                  safeBrokerURL,
+	"issuer":                       safeBrokerURL,
+	"jwksUrl":                      safeBrokerURL,
+	"clientId":                     safeBrokerClientID,
+	"privateKeySignatureAlgorithm": brokerOneOf("RS256", "ES256"),
+	"syncMode":                     brokerOneOf("IMPORT", "FORCE", "LEGACY"),
+	"validateSignature":            brokerOneOf("true", "false"),
+	"useJwksUrl":                   brokerOneOf("true", "false"),
+	"backchannelSupported":         brokerOneOf("true", "false"),
+	"disableUserInfo":              brokerOneOf("true", "false"),
+}
+
+func safeBrokerURL(value string) bool {
+	u, err := url.Parse(value)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && len(value) <= adoption.MaxTextBytes
+}
+
+func safeBrokerClientID(value string) bool {
+	return len(value) <= 255 && !strings.ContainsAny(value, " \t\r\n")
+}
+
+func brokerOneOf(allowed ...string) func(string) bool {
+	return func(value string) bool { return slices.Contains(allowed, value) }
+}
+
 func safeBrokerConfig(config map[string]string) map[string]string {
-	// Typed allowlist, not a suffix heuristic. Unknown options (including tokens
-	// under innocent names) never enter a manifest, status, hash, event or log.
 	result := map[string]string{}
 	for key, value := range config {
-		switch key {
-		case "authorizationUrl", "tokenUrl", "userInfoUrl", "issuer", "jwksUrl":
-			u, err := url.Parse(value)
-			if err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && len(value) <= adoption.MaxTextBytes {
-				result[key] = value
-			}
-		case "clientId":
-			if len(value) <= 255 && !strings.ContainsAny(value, " \t\r\n") {
-				result[key] = value
-			}
-		case "privateKeySignatureAlgorithm":
-			if value == "RS256" || value == "ES256" {
-				result[key] = value
-			}
-		case "syncMode":
-			if value == "IMPORT" || value == "FORCE" || value == "LEGACY" {
-				result[key] = value
-			}
-		case "validateSignature", "useJwksUrl", "backchannelSupported", "disableUserInfo":
-			if value == "true" || value == "false" {
-				result[key] = value
-			}
+		if valid, ok := brokerConfigAllowlist[key]; ok && valid(value) {
+			result[key] = value
 		}
 	}
 	return result
 }
+
 func adoptionSourceIdentity(ctx context.Context, reader client.Reader, source *api.HankoKeycloakInstance, kc *keycloak.Client, realmID string) (adoption.ProviderIdentity, error) {
 	origin, err := adoptionEndpointOrigin(kc.BaseURL())
 	if err != nil {
@@ -169,26 +180,9 @@ func adoptionSourceIdentity(ctx context.Context, reader client.Reader, source *a
 		if err := reader.Get(ctx, types.NamespacedName{Namespace: source.Namespace, Name: source.Spec.TLSCARef}, &ca); err != nil {
 			return p, err
 		}
-		certificates := []string{}
-		remaining := ca.Data["ca.crt"]
-		for {
-			block, rest := pem.Decode(remaining)
-			if block == nil {
-				break
-			}
-			remaining = rest
-			if block.Type != "CERTIFICATE" {
-				continue
-			}
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil {
-				return p, fmt.Errorf("invalid public trust certificate")
-			}
-			sum := sha256.Sum256(cert.Raw)
-			certificates = append(certificates, hex.EncodeToString(sum[:]))
-		}
-		if len(certificates) == 0 {
-			return p, fmt.Errorf("public trust certificate missing")
+		certificates, err := adoptionCertificateDigests(ca.Data["ca.crt"])
+		if err != nil {
+			return p, err
 		}
 		slices.Sort(certificates)
 		certificates = slices.Compact(certificates)
@@ -199,6 +193,32 @@ func adoptionSourceIdentity(ctx context.Context, reader client.Reader, source *a
 		p.CAIdentity = string(ca.UID) + ":sha256:" + hex.EncodeToString(sum[:])
 	}
 	return p, nil
+}
+
+// adoptionCertificateDigests returns the SHA-256 digest of every certificate in
+// a PEM bundle and fails when the bundle holds none or an unparsable one.
+func adoptionCertificateDigests(remaining []byte) ([]string, error) {
+	certificates := []string{}
+	for {
+		block, rest := pem.Decode(remaining)
+		if block == nil {
+			break
+		}
+		remaining = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid public trust certificate")
+		}
+		sum := sha256.Sum256(cert.Raw)
+		certificates = append(certificates, hex.EncodeToString(sum[:]))
+	}
+	if len(certificates) == 0 {
+		return nil, fmt.Errorf("public trust certificate missing")
+	}
+	return certificates, nil
 }
 
 func adoptionEndpointOrigin(endpoint string) (string, error) {
@@ -292,124 +312,145 @@ func (r *HankoImportReconciler) discoverClientInventory(ctx context.Context, kc 
 			continue
 		}
 		kind := "application"
-		if c.ServiceAccountsEnabled && c.Protocol == "openid-connect" {
-			kind = "service-account"
+		if c.ServiceAccountsEnabled && c.Protocol == keycloakProtocolOIDC {
+			kind = adoptionKindServiceAccount
 		}
 		item := newInventoryItem(kind, realm, c.ID, c.ClientID)
-		if c.UnqualifiedNative {
-			item.native("nativePresence", "native root settings or scope collections are not qualified for lossless leaf acquisition", true)
-		}
-		item.fact("name", textValue(c.ClientID))
-		item.fact("protocol", textValue(c.Protocol))
-		item.fact("clientAuthenticatorType", textValue(c.ClientAuthenticatorType))
-		item.fact("defaultClientScopes", setValue(c.DefaultClientScopes))
-		item.fact("optionalClientScopes", setValue(c.OptionalClientScopes))
-		if c.ClientAuthenticatorType == "federated-jwt" {
-			item.fact("federatedIssuer", textValue(c.Attributes["jwt.credential.issuer"]))
-			item.fact("federatedSubject", textValue(c.Attributes["jwt.credential.sub"]))
-		}
-		item.fact("enabled", flagValue(c.Enabled))
-		item.fact("publicClient", flagValue(c.PublicClient))
-		item.fact("standardFlow", flagValue(c.StandardFlowEnabled))
-		item.fact("serviceAccounts", flagValue(c.ServiceAccountsEnabled))
-		item.fact("directAccessGrants", flagValue(c.DirectAccessGrantsEnabled))
-		item.fact("implicitFlow", flagValue(c.ImplicitFlowEnabled))
-		item.fact("fullScopeAllowed", flagValue(c.FullScopeAllowed))
-		feature := inventoryFact(kind, c.ID, c.ClientID, "authorizationServices", flagValue(c.AuthorizationServicesEnabled))
-		feature.Classification, feature.RoundTrip = adoption.Preserved, adoption.PreservedNative
-		item.observation.Facts = append(item.observation.Facts, feature)
-		if c.FrontchannelLogout != nil {
-			logout := inventoryFact(kind, c.ID, c.ClientID, "frontchannelLogout", flagValue(*c.FrontchannelLogout))
-			logout.Classification, logout.RoundTrip = adoption.Preserved, adoption.PreservedNative
-			item.observation.Facts = append(item.observation.Facts, logout)
-		}
-		pattern := "web"
-		if c.PublicClient {
-			pattern = "spa"
-		}
-		if c.ServiceAccountsEnabled {
-			pattern = "m2m"
-		}
-		if c.Protocol != "saml" {
-			item.fact("pattern", textValue(pattern))
-		}
-		if safeInventoryURLs(c.RedirectURIs) {
-			item.fact("redirectURIs", setValue(c.RedirectURIs))
-		} else {
-			item.native("nativePresence", "callback URL is outside the public safe projection", true)
-			item.credential(true)
-		}
-		if safeInventoryURLs(c.WebOrigins) {
-			item.fact("webOrigins", setValue(c.WebOrigins))
-		} else {
-			item.native("nativePresence", "web origin is outside the public safe projection", true)
-			item.credential(true)
-		}
-		item.credential(!c.PublicClient)
-		owner := "unmarked"
-		class := adoption.Supported
-		item.ownerID = c.Attributes[applications.OwnerAttribute]
-		if c.Attributes[applications.OwnerAttribute] != "" {
-			owner = "application-marked"
-			class = adoption.Conflicting
-		}
-		for k := range c.Attributes {
-			if strings.Contains(k, "owner") && k != applications.OwnerAttribute && k != "hanko.sh/resource-server-ownership" {
-				owner = "unknown-owner"
-				class = adoption.Conflicting
-			}
-		}
-		if kind == "service-account" && keycloak.ServiceAccountOwned(&c.Application, c.Attributes[adoption.ClientOwnerUIDKey]) {
-			owner, class = "service-account-marked", adoption.Conflicting
-			item.ownerID = c.Attributes[adoption.ClientOwnerUIDKey]
-		}
-		f := inventoryFact(kind, c.ID, c.ClientID, "owner", textValue(owner))
-		f.Classification = class
-		item.observation.Facts = append(item.observation.Facts, f)
-		rs, err := kc.InventoryClientRoles(ctx, realm, c.ID)
-		if err != nil {
-			item.failedRead("client_roles_unreadable", err)
-		} else {
-			for _, role := range sortedRoles(rs) {
-				r.observeInventoryRole(ctx, kc, item, realm, role, "client-role")
-			}
-		}
-		mappers, err := kc.ListClientProtocolMappers(ctx, realm, c.ClientID)
-		if err != nil {
-			item.failedRead("protocol_mappers_unreadable", err)
-		} else {
-			observeInventoryMappers(item, mappers)
-		}
-		scopes, err := kc.GetClientRealmRoleScopes(ctx, realm, c.ClientID)
-		if err != nil {
-			item.failedRead("client_scopes_unreadable", err)
-		} else {
-			ids := []string{}
-			for _, role := range scopes {
-				ids = append(ids, role.Name)
-				item.ids = append(item.ids, role.ID)
-			}
-			item.fact("realmRoles", setValue(ids))
-		}
-		spec, qualified := importedApplicationSpec(realm, c, rs, mappers)
-		if qualified {
-			if kind == "service-account" {
-				item.account = &api.HankoServiceAccountSpec{RealmRef: realm, ClientID: c.ClientID, TokenClaims: spec.TokenClaims, Attributes: spec.Attributes}
-			} else {
-				item.app = &spec
-			}
-		} else {
-			item.finding("application_mapping_unsupported", "client semantics cannot be represented by a qualified Observe declaration", true)
-		}
-		observeClientAttributes(item, c)
-		current, err := kc.GetApplication(ctx, realm, c.ClientID)
-		if err != nil || current == nil || current.ID != c.ID {
-			item.failed("provider_identity_changed")
-		}
+		observeInventoryClientFlags(item, kind, c)
+		observeInventoryClientEndpoints(item, c)
+		observeInventoryClientOwner(item, kind, c)
+		r.observeInventoryClientProvider(ctx, kc, item, realm, kind, c)
 		inventory.add(item)
 		if includeAuthorization && c.AuthorizationServicesEnabled {
 			r.discoverInventoryAuthorization(ctx, kc, inventory, realm, c)
 		}
+	}
+}
+
+// observeInventoryClientFlags records the protocol and flow facts of a client.
+func observeInventoryClientFlags(item *adoptionInventoryItem, kind string, c keycloak.InventoryClient) {
+	if c.UnqualifiedNative {
+		item.native("nativePresence", "native root settings or scope collections are not qualified for lossless leaf acquisition", true)
+	}
+	item.fact("name", textValue(c.ClientID))
+	item.fact("protocol", textValue(c.Protocol))
+	item.fact("clientAuthenticatorType", textValue(c.ClientAuthenticatorType))
+	item.fact("defaultClientScopes", setValue(c.DefaultClientScopes))
+	item.fact("optionalClientScopes", setValue(c.OptionalClientScopes))
+	if c.ClientAuthenticatorType == "federated-jwt" {
+		item.fact("federatedIssuer", textValue(c.Attributes["jwt.credential.issuer"]))
+		item.fact("federatedSubject", textValue(c.Attributes["jwt.credential.sub"]))
+	}
+	item.fact("enabled", flagValue(c.Enabled))
+	item.fact("publicClient", flagValue(c.PublicClient))
+	item.fact("standardFlow", flagValue(c.StandardFlowEnabled))
+	item.fact("serviceAccounts", flagValue(c.ServiceAccountsEnabled))
+	item.fact("directAccessGrants", flagValue(c.DirectAccessGrantsEnabled))
+	item.fact("implicitFlow", flagValue(c.ImplicitFlowEnabled))
+	item.fact("fullScopeAllowed", flagValue(c.FullScopeAllowed))
+	feature := inventoryFact(kind, c.ID, c.ClientID, "authorizationServices", flagValue(c.AuthorizationServicesEnabled))
+	feature.Classification, feature.RoundTrip = adoption.Preserved, adoption.PreservedNative
+	item.observation.Facts = append(item.observation.Facts, feature)
+	if c.FrontchannelLogout != nil {
+		logout := inventoryFact(kind, c.ID, c.ClientID, "frontchannelLogout", flagValue(*c.FrontchannelLogout))
+		logout.Classification, logout.RoundTrip = adoption.Preserved, adoption.PreservedNative
+		item.observation.Facts = append(item.observation.Facts, logout)
+	}
+}
+
+// observeInventoryClientEndpoints records the application pattern and the
+// callback and origin URLs that are safe to project publicly.
+func observeInventoryClientEndpoints(item *adoptionInventoryItem, c keycloak.InventoryClient) {
+	pattern := "web"
+	if c.PublicClient {
+		pattern = "spa"
+	}
+	if c.ServiceAccountsEnabled {
+		pattern = "m2m"
+	}
+	if c.Protocol != "saml" {
+		item.fact("pattern", textValue(pattern))
+	}
+	if safeInventoryURLs(c.RedirectURIs) {
+		item.fact("redirectURIs", setValue(c.RedirectURIs))
+	} else {
+		item.native("nativePresence", "callback URL is outside the public safe projection", true)
+		item.credential(true)
+	}
+	if safeInventoryURLs(c.WebOrigins) {
+		item.fact("webOrigins", setValue(c.WebOrigins))
+	} else {
+		item.native("nativePresence", "web origin is outside the public safe projection", true)
+		item.credential(true)
+	}
+	item.credential(!c.PublicClient)
+}
+
+func observeInventoryClientOwner(item *adoptionInventoryItem, kind string, c keycloak.InventoryClient) {
+	owner := "unmarked"
+	class := adoption.Supported
+	item.ownerID = c.Attributes[applications.OwnerAttribute]
+	if c.Attributes[applications.OwnerAttribute] != "" {
+		owner = "application-marked"
+		class = adoption.Conflicting
+	}
+	for k := range c.Attributes {
+		if strings.Contains(k, "owner") && k != applications.OwnerAttribute && k != "hanko.sh/resource-server-ownership" {
+			owner = "unknown-owner"
+			class = adoption.Conflicting
+		}
+	}
+	if kind == adoptionKindServiceAccount && keycloak.ServiceAccountOwned(&c.Application, c.Attributes[adoption.ClientOwnerUIDKey]) {
+		owner, class = "service-account-marked", adoption.Conflicting
+		item.ownerID = c.Attributes[adoption.ClientOwnerUIDKey]
+	}
+	f := inventoryFact(kind, c.ID, c.ClientID, "owner", textValue(owner))
+	f.Classification = class
+	item.observation.Facts = append(item.observation.Facts, f)
+}
+
+// observeInventoryClientProvider reads the provider-side roles, mappers and
+// scopes of a client and records the importable declaration.
+func (r *HankoImportReconciler) observeInventoryClientProvider(ctx context.Context, kc *keycloak.Client, item *adoptionInventoryItem, realm, kind string, c keycloak.InventoryClient) {
+	rs, err := kc.InventoryClientRoles(ctx, realm, c.ID)
+	if err != nil {
+		item.failedRead("client_roles_unreadable", err)
+	} else {
+		for _, role := range sortedRoles(rs) {
+			r.observeInventoryRole(ctx, kc, item, realm, role, "client-role")
+		}
+	}
+	mappers, err := kc.ListClientProtocolMappers(ctx, realm, c.ClientID)
+	if err != nil {
+		item.failedRead("protocol_mappers_unreadable", err)
+	} else {
+		observeInventoryMappers(item, mappers)
+	}
+	scopes, err := kc.GetClientRealmRoleScopes(ctx, realm, c.ClientID)
+	if err != nil {
+		item.failedRead("client_scopes_unreadable", err)
+	} else {
+		ids := []string{}
+		for _, role := range scopes {
+			ids = append(ids, role.Name)
+			item.ids = append(item.ids, role.ID)
+		}
+		item.fact("realmRoles", setValue(ids))
+	}
+	spec, qualified := importedApplicationSpec(realm, c, rs, mappers)
+	if qualified {
+		if kind == adoptionKindServiceAccount {
+			item.account = &api.HankoServiceAccountSpec{RealmRef: realm, ClientID: c.ClientID, TokenClaims: spec.TokenClaims, Attributes: spec.Attributes}
+		} else {
+			item.app = &spec
+		}
+	} else {
+		item.finding("application_mapping_unsupported", "client semantics cannot be represented by a qualified Observe declaration", true)
+	}
+	observeClientAttributes(item, c)
+	current, err := kc.GetApplication(ctx, realm, c.ClientID)
+	if err != nil || current == nil || current.ID != c.ID {
+		item.failed("provider_identity_changed")
 	}
 }
 func sortedRoles(values []keycloak.RealmRole) []keycloak.RealmRole {
@@ -431,47 +472,77 @@ func (r *HankoImportReconciler) observeInventoryRole(ctx context.Context, kc *ke
 	item.observation.Facts = append(item.observation.Facts, inventoryFact(domain, role.ID, role.Name, "composites", setValue(direct)), inventoryFact(domain, role.ID, role.Name, "effectiveComposites", setValue(closure)))
 	native := false
 	for key, values := range role.Attributes {
-		if key == "hanko.sh/adoption-receipt" {
-			continue
+		if observeInventoryRoleAttribute(item, domain, role, key, values) {
+			native = true
 		}
-		if key == roles.OwnerAttribute {
-			if len(values) == 1 && role.ID == item.id {
-				item.ownerID = values[0]
-			} else if len(values) > 0 {
-				item.finding("foreign_role_owner", "role has an ambiguous or child owner marker", true)
-			}
-			continue
-		}
-		if keycloak.QualifiedNativeLocale(key, values) {
-			f := inventoryFact(domain, role.ID, role.Name, "nativeLocale", textValue(values[0]))
-			f.Classification, f.RoundTrip = adoption.Preserved, adoption.PreservedNative
-			item.observation.Facts = append(item.observation.Facts, f)
-			continue
-		}
-		native = true
 	}
 	if native {
 		item.native("nativePresence", "role attributes present", true)
 	}
 }
-func inventoryRoleClosure(ctx context.Context, kc *keycloak.Client, realm string, root keycloak.RealmRole) ([]string, []string, error) {
-	type queuedRole struct {
-		role  keycloak.RealmRole
-		depth int
+
+// observeInventoryRoleAttribute records one role attribute and reports whether
+// it is provider-native content that cannot be represented.
+func observeInventoryRoleAttribute(item *adoptionInventoryItem, domain string, role keycloak.RealmRole, key string, values []string) bool {
+	switch {
+	case key == "hanko.sh/adoption-receipt":
+		return false
+	case key == roles.OwnerAttribute:
+		if len(values) == 1 && role.ID == item.id {
+			item.ownerID = values[0]
+		} else if len(values) > 0 {
+			item.finding("foreign_role_owner", "role has an ambiguous or child owner marker", true)
+		}
+		return false
+	case keycloak.QualifiedNativeLocale(key, values):
+		f := inventoryFact(domain, role.ID, role.Name, "nativeLocale", textValue(values[0]))
+		f.Classification, f.RoundTrip = adoption.Preserved, adoption.PreservedNative
+		item.observation.Facts = append(item.observation.Facts, f)
+		return false
 	}
-	queue := []queuedRole{{root, 0}}
+	return true
+}
+
+type inventoryQueuedRole struct {
+	role  keycloak.RealmRole
+	depth int
+}
+
+// inventoryClosureWalk accumulates the bounded breadth-first role closure.
+type inventoryClosureWalk struct {
+	queue           []inventoryQueuedRole
+	direct, closure []string
+	edges           int
+}
+
+func (w *inventoryClosureWalk) enqueueChildren(node inventoryQueuedRole, children []keycloak.RealmRole) bool {
+	for _, child := range sortedRoles(children) {
+		w.edges++
+		if w.edges > adoption.MaxEdges || child.ID == "" {
+			return false
+		}
+		identity := child.ContainerID + "/" + child.ID + "/" + child.Name
+		w.closure = append(w.closure, identity)
+		if node.depth == 0 {
+			w.direct = append(w.direct, child.Name)
+		}
+		w.queue = append(w.queue, inventoryQueuedRole{child, node.depth + 1})
+	}
+	return true
+}
+
+func inventoryRoleClosure(ctx context.Context, kc *keycloak.Client, realm string, root keycloak.RealmRole) ([]string, []string, error) {
+	walk := &inventoryClosureWalk{queue: []inventoryQueuedRole{{root, 0}}, direct: []string{}, closure: []string{}}
 	seen := map[string]bool{}
-	direct, closure := []string{}, []string{}
-	edges := 0
-	for len(queue) > 0 {
-		node := queue[0]
-		queue = queue[1:]
+	for len(walk.queue) > 0 {
+		node := walk.queue[0]
+		walk.queue = walk.queue[1:]
 		if seen[node.role.ID] {
 			continue
 		}
 		seen[node.role.ID] = true
 		if node.depth > adoption.MaxDepth || len(seen) > adoption.MaxNodes {
-			return direct, closure, keycloak.ErrAuthorizationReadLimit
+			return walk.direct, walk.closure, keycloak.ErrAuthorizationReadLimit
 		}
 		if !node.role.Composite {
 			continue
@@ -480,20 +551,11 @@ func inventoryRoleClosure(ctx context.Context, kc *keycloak.Client, realm string
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, child := range sortedRoles(children) {
-			edges++
-			if edges > adoption.MaxEdges || child.ID == "" {
-				return direct, closure, keycloak.ErrAuthorizationReadLimit
-			}
-			identity := child.ContainerID + "/" + child.ID + "/" + child.Name
-			closure = append(closure, identity)
-			if node.depth == 0 {
-				direct = append(direct, child.Name)
-			}
-			queue = append(queue, queuedRole{child, node.depth + 1})
+		if !walk.enqueueChildren(node, children) {
+			return walk.direct, walk.closure, keycloak.ErrAuthorizationReadLimit
 		}
 	}
-	return direct, closure, nil
+	return walk.direct, walk.closure, nil
 }
 func (r *HankoImportReconciler) discoverInventoryRoles(ctx context.Context, kc *keycloak.Client, inventory *realmAdoptionInventory, realm string) {
 	for _, role := range sortedRoles(inventory.roles) {
@@ -545,25 +607,29 @@ func (r *HankoImportReconciler) discoverInventoryGroups(ctx context.Context, kc 
 			inventory.truncated = true
 			return
 		}
-		item := newInventoryItem("group", realm, group.ID, group.Name)
-		item.fact("path", textValue(group.Path))
-		item.fact("parent", textValue(parent))
-		item.native("owner", ownershipAttributesClass(group.Attributes), false)
-		item.finding("group_inventory_only", "groups are inventory only; no HankoOrganization or membership is generated", true)
-		mappings, err := kc.InventoryGroupRoles(ctx, realm, group.ID)
-		if err != nil {
-			item.failedRead("group_role_mappings_unreadable", err)
-		} else {
-			ids := []string{}
-			for _, role := range mappings {
-				ids = append(ids, role.ContainerID+"/"+role.ID)
-				item.ids = append(item.ids, role.ID)
-			}
-			item.fact("realmRoles", setValue(ids))
-		}
-		inventory.add(item)
+		inventory.add(r.observeInventoryGroup(ctx, kc, realm, parent, group))
 		r.discoverInventoryGroups(ctx, kc, inventory, realm, group.ID, depth+1, seen)
 	}
+}
+
+func (r *HankoImportReconciler) observeInventoryGroup(ctx context.Context, kc *keycloak.Client, realm, parent string, group keycloak.Group) *adoptionInventoryItem {
+	item := newInventoryItem("group", realm, group.ID, group.Name)
+	item.fact("path", textValue(group.Path))
+	item.fact("parent", textValue(parent))
+	item.native("owner", ownershipAttributesClass(group.Attributes), false)
+	item.finding("group_inventory_only", "groups are inventory only; no HankoOrganization or membership is generated", true)
+	mappings, err := kc.InventoryGroupRoles(ctx, realm, group.ID)
+	if err != nil {
+		item.failedRead("group_role_mappings_unreadable", err)
+		return item
+	}
+	ids := []string{}
+	for _, role := range mappings {
+		ids = append(ids, role.ContainerID+"/"+role.ID)
+		item.ids = append(item.ids, role.ID)
+	}
+	item.fact("realmRoles", setValue(ids))
+	return item
 }
 func ownershipAttributesClass(attrs map[string][]string) string {
 	for key := range attrs {
@@ -623,20 +689,24 @@ func (r *HankoImportReconciler) discoverInventoryBrokers(ctx context.Context, kc
 		if err != nil {
 			item.failedRead("identity_provider_mappers_unreadable", err)
 		} else {
-			for _, m := range mappers {
-				item.ids = append(item.ids, m.ID)
-				f := inventoryFact("identity-provider-mapper", m.ID, m.Name, "mapperType", textValue(m.IdentityProviderMapper))
-				f.Classification = adoption.Preserved
-				f.RoundTrip = adoption.PreservedNative
-				item.observation.Facts = append(item.observation.Facts, f)
-				config := safeInventoryIDPMapper(m)
-				if len(config) > 0 {
-					item.observation.Facts = append(item.observation.Facts, inventoryFact("identity-provider-mapper", m.ID, m.Name, "mapperFlags", setValue(config)))
-				}
-				item.credential(len(m.Config) > len(config))
-			}
+			observeIdentityProviderMappers(item, mappers)
 		}
 		inventory.add(item)
+	}
+}
+
+func observeIdentityProviderMappers(item *adoptionInventoryItem, mappers []keycloak.IdentityProviderMapper) {
+	for _, m := range mappers {
+		item.ids = append(item.ids, m.ID)
+		f := inventoryFact("identity-provider-mapper", m.ID, m.Name, "mapperType", textValue(m.IdentityProviderMapper))
+		f.Classification = adoption.Preserved
+		f.RoundTrip = adoption.PreservedNative
+		item.observation.Facts = append(item.observation.Facts, f)
+		config := safeInventoryIDPMapper(m)
+		if len(config) > 0 {
+			item.observation.Facts = append(item.observation.Facts, inventoryFact("identity-provider-mapper", m.ID, m.Name, adoptionFieldMapperFlags, setValue(config)))
+		}
+		item.credential(len(m.Config) > len(config))
 	}
 }
 func (r *HankoImportReconciler) discoverInventoryAuthorization(ctx context.Context, kc *keycloak.Client, inventory *realmAdoptionInventory, realm string, c keycloak.InventoryClient) {
@@ -652,45 +722,53 @@ func (r *HankoImportReconciler) discoverInventoryAuthorization(ctx context.Conte
 		item.observation.Facts = append(item.observation.Facts, inventoryFact("authorization-scope", s.ID, s.Name, "description", textValue(s.DisplayName)))
 	}
 	for _, v := range graph.Resources {
-		item.ids = append(item.ids, v.ID)
-		scopeIDs := []string{}
-		for _, s := range v.Scopes {
-			scopeIDs = append(scopeIDs, s.ID)
-		}
-		item.observation.Facts = append(item.observation.Facts, inventoryFact("authorization-resource", v.ID, v.Name, "scopes", setValue(scopeIDs)), inventoryFact("authorization-resource", v.ID, v.Name, "uris", setValue(v.URIs)), inventoryFact("authorization-resource", v.ID, v.Name, "type", textValue(v.Type)))
+		observeAuthorizationResource(item, v)
 	}
 	for _, p := range graph.Policies {
-		item.ids = append(item.ids, p.ID)
-		principals := []string{}
-		for _, role := range p.Roles {
-			principals = append(principals, "role/"+role.ID+"/required="+strconv.FormatBool(role.Required))
-		}
-		for _, cl := range p.Clients {
-			principals = append(principals, "client/"+cl)
-		}
-		for _, g := range p.Groups {
-			principals = append(principals, "group/"+g.ID+"/descendants="+strconv.FormatBool(g.ExtendChildren))
-		}
-		f := inventoryFact("authorization-policy", p.ID, p.Name, "principals", setValue(principals))
-		f.Classification = adoption.Preserved
-		f.RoundTrip = adoption.PreservedNative
-		item.observation.Facts = append(item.observation.Facts, inventoryFact("authorization-policy", p.ID, p.Name, "policies", setValue(p.AssociatedPolicies)), f, inventoryFact("authorization-policy", p.ID, p.Name, "type", textValue(p.Type)), inventoryFact("authorization-policy", p.ID, p.Name, "logic", textValue(p.Logic)), inventoryFact("authorization-policy", p.ID, p.Name, "decisionStrategy", textValue(p.DecisionStrategy)))
-		if p.Incomplete {
-			item.failed("authorization_policy_incomplete")
-		}
-		if len(p.Config) > 0 {
-			item.native("nativePresence", "opaque policy configuration", false)
-		}
+		observeAuthorizationPolicy(item, p)
 	}
 	for _, p := range graph.Permissions {
 		item.ids = append(item.ids, p.ID)
-		item.observation.Facts = append(item.observation.Facts, inventoryFact("authorization-permission", p.ID, p.Name, "scopes", setValue(p.Scopes)), inventoryFact("authorization-permission", p.ID, p.Name, "resources", setValue(p.Resources)), inventoryFact("authorization-permission", p.ID, p.Name, "policies", setValue(p.Policies)))
+		item.observation.Facts = append(item.observation.Facts, inventoryFact(adoptionDomainAuthzPermission, p.ID, p.Name, "scopes", setValue(p.Scopes)), inventoryFact(adoptionDomainAuthzPermission, p.ID, p.Name, "resources", setValue(p.Resources)), inventoryFact(adoptionDomainAuthzPermission, p.ID, p.Name, "policies", setValue(p.Policies)))
 	}
 	// Provider identities are not portable Hanko refs. Never invent a reference
 	// or assume blanket ownership over native/shared policy dependencies.
 	item.finding("authorization_refs_unresolved", "native authorization graph requires reviewed unambiguous portable principal references; no aggregate is generated", true)
 	item.observation.Complete = false
 	inventory.add(item)
+}
+
+func observeAuthorizationResource(item *adoptionInventoryItem, v keycloak.InventoryAuthorizationResource) {
+	item.ids = append(item.ids, v.ID)
+	scopeIDs := []string{}
+	for _, s := range v.Scopes {
+		scopeIDs = append(scopeIDs, s.ID)
+	}
+	item.observation.Facts = append(item.observation.Facts, inventoryFact(adoptionDomainAuthzResource, v.ID, v.Name, "scopes", setValue(scopeIDs)), inventoryFact(adoptionDomainAuthzResource, v.ID, v.Name, "uris", setValue(v.URIs)), inventoryFact(adoptionDomainAuthzResource, v.ID, v.Name, "type", textValue(v.Type)))
+}
+
+func observeAuthorizationPolicy(item *adoptionInventoryItem, p keycloak.InventoryAuthorizationPolicy) {
+	item.ids = append(item.ids, p.ID)
+	principals := []string{}
+	for _, role := range p.Roles {
+		principals = append(principals, "role/"+role.ID+"/required="+strconv.FormatBool(role.Required))
+	}
+	for _, cl := range p.Clients {
+		principals = append(principals, "client/"+cl)
+	}
+	for _, g := range p.Groups {
+		principals = append(principals, "group/"+g.ID+"/descendants="+strconv.FormatBool(g.ExtendChildren))
+	}
+	f := inventoryFact(adoptionDomainAuthzPolicy, p.ID, p.Name, "principals", setValue(principals))
+	f.Classification = adoption.Preserved
+	f.RoundTrip = adoption.PreservedNative
+	item.observation.Facts = append(item.observation.Facts, inventoryFact(adoptionDomainAuthzPolicy, p.ID, p.Name, "policies", setValue(p.AssociatedPolicies)), f, inventoryFact(adoptionDomainAuthzPolicy, p.ID, p.Name, "type", textValue(p.Type)), inventoryFact(adoptionDomainAuthzPolicy, p.ID, p.Name, "logic", textValue(p.Logic)), inventoryFact(adoptionDomainAuthzPolicy, p.ID, p.Name, "decisionStrategy", textValue(p.DecisionStrategy)))
+	if p.Incomplete {
+		item.failed("authorization_policy_incomplete")
+	}
+	if len(p.Config) > 0 {
+		item.native("nativePresence", "opaque policy configuration", false)
+	}
 }
 func candidateStatus(c adoption.Candidate) *api.AdoptionCandidateStatus {
 	b, _ := json.Marshal(c)
@@ -719,57 +797,83 @@ func (r *HankoImportReconciler) updateImportEvidence(ctx context.Context, operat
 		coverage.Truncated = coverage.Truncated || inventory.truncated
 		for _, item := range inventory.items {
 			coverage.InventoryCount++
-			target, desired := r.currentInventoryTarget(ctx, operation, item)
-			p := inventory.provider
-			p.ObjectIDs = item.ids
-			obs := item.observation
-			obs.Complete = obs.Complete && inventory.complete
-			obs.Truncated = obs.Truncated || inventory.truncated
-			obs.Findings = append(obs.Findings, inventory.findings...)
-			c := adoption.Build(target, p, obs, desired)
-			coverage.Complete = coverage.Complete && c.Complete
-			coverage.Truncated = coverage.Truncated || c.Truncated
-			summary := api.ImportInventoryReference{Kind: item.kind, Realm: item.realm, ProviderID: item.id, Complete: c.Complete, Approvable: c.Approvable, Findings: candidateStatus(c).Findings}
-			if len(summary.Realm) > adoption.MaxReferenceBytes || len(summary.ProviderID) > adoption.MaxProviderIDBytes {
-				summary.Realm = ""
-				summary.ProviderID = ""
-				summary.Complete = false
-				summary.Approvable = false
-				coverage.Complete = false
-				coverage.Truncated = true
-				if len(summary.Findings) >= adoption.MaxFindings {
-					summary.Findings = summary.Findings[:adoption.MaxFindings-1]
-				}
-				summary.Findings = append(summary.Findings, api.AdoptionFinding{Code: "identity_budget_exceeded", Domain: "identity", Message: "inventory identity omitted outside its public byte budget", Blocking: true})
-			}
-			if target.UID != "" {
-				coverage.CandidateCount++
-				summary.Target = &candidateStatus(c).Target
-				summary.CandidateHash = c.CandidateHash
-				published := true
-				if publishCandidates {
-					var err error
-					published, err = r.patchInventoryCandidate(ctx, target, c)
-					if err != nil {
-						publicationErrors = append(publicationErrors, err)
-					}
-				}
-				if !published {
-					coverage.Complete = false
-					summary.Complete = false
-					summary.Approvable = false
-					if len(summary.Findings) >= 32 {
-						summary.Findings = summary.Findings[:31]
-					}
-					summary.Findings = append(summary.Findings, api.AdoptionFinding{Code: "candidate_status_unpublished", Domain: item.kind, Message: "current target changed or evidence status could not be published", Blocking: true})
-				}
-			}
-			if !c.Approvable {
-				coverage.UnsupportedCount++
+			summary, err := r.summarizeInventoryItem(ctx, operation, inventory, item, &coverage, publishCandidates)
+			if err != nil {
+				publicationErrors = append(publicationErrors, err)
 			}
 			summaries = append(summaries, summary)
 		}
 	}
+	summaries = finalizeInventorySummaries(&coverage, summaries)
+	operation.Status.Inventory = summaries
+	operation.Status.Coverage = coverage
+	status, reason := inventoryCoverageCondition(coverage)
+	setCondition(&operation.Status.Conditions, "InventoryComplete", status, reason, "discovery coverage is independent of terminal import completion")
+	return errors.Join(publicationErrors...)
+}
+
+// summarizeInventoryItem builds the candidate for one inventory item, folds it
+// into the coverage counters and optionally publishes it on its target.
+func (r *HankoImportReconciler) summarizeInventoryItem(ctx context.Context, operation *api.HankoImport, inventory *realmAdoptionInventory, item *adoptionInventoryItem, coverage *api.ImportCoverage, publishCandidates bool) (api.ImportInventoryReference, error) {
+	target, desired := r.currentInventoryTarget(ctx, operation, item)
+	p := inventory.provider
+	p.ObjectIDs = item.ids
+	obs := item.observation
+	obs.Complete = obs.Complete && inventory.complete
+	obs.Truncated = obs.Truncated || inventory.truncated
+	obs.Findings = append(obs.Findings, inventory.findings...)
+	c := adoption.Build(target, p, obs, desired)
+	coverage.Complete = coverage.Complete && c.Complete
+	coverage.Truncated = coverage.Truncated || c.Truncated
+	summary := api.ImportInventoryReference{Kind: item.kind, Realm: item.realm, ProviderID: item.id, Complete: c.Complete, Approvable: c.Approvable, Findings: candidateStatus(c).Findings}
+	if len(summary.Realm) > adoption.MaxReferenceBytes || len(summary.ProviderID) > adoption.MaxProviderIDBytes {
+		omitInventoryIdentity(&summary, coverage)
+	}
+	var err error
+	if target.UID != "" {
+		coverage.CandidateCount++
+		summary.Target = &candidateStatus(c).Target
+		summary.CandidateHash = c.CandidateHash
+		published := true
+		if publishCandidates {
+			published, err = r.patchInventoryCandidate(ctx, target, c)
+		}
+		if !published {
+			markInventoryCandidateUnpublished(&summary, coverage, item.kind)
+		}
+	}
+	if !c.Approvable {
+		coverage.UnsupportedCount++
+	}
+	return summary, err
+}
+
+func omitInventoryIdentity(summary *api.ImportInventoryReference, coverage *api.ImportCoverage) {
+	summary.Realm = ""
+	summary.ProviderID = ""
+	summary.Complete = false
+	summary.Approvable = false
+	coverage.Complete = false
+	coverage.Truncated = true
+	if len(summary.Findings) >= adoption.MaxFindings {
+		summary.Findings = summary.Findings[:adoption.MaxFindings-1]
+	}
+	summary.Findings = append(summary.Findings, api.AdoptionFinding{Code: "identity_budget_exceeded", Domain: "identity", Message: "inventory identity omitted outside its public byte budget", Blocking: true})
+}
+
+func markInventoryCandidateUnpublished(summary *api.ImportInventoryReference, coverage *api.ImportCoverage, kind string) {
+	coverage.Complete = false
+	summary.Complete = false
+	summary.Approvable = false
+	if len(summary.Findings) >= 32 {
+		summary.Findings = summary.Findings[:31]
+	}
+	summary.Findings = append(summary.Findings, api.AdoptionFinding{Code: "candidate_status_unpublished", Domain: kind, Message: "current target changed or evidence status could not be published", Blocking: true})
+}
+
+// finalizeInventorySummaries sorts and bounds the summaries, recording any
+// truncation on the coverage together with the observation hash.
+func finalizeInventorySummaries(coverage *api.ImportCoverage, summaries []api.ImportInventoryReference) []api.ImportInventoryReference {
 	sort.Slice(summaries, func(i, j int) bool {
 		return summaries[i].Realm+"\x00"+summaries[i].Kind+"\x00"+summaries[i].ProviderID < summaries[j].Realm+"\x00"+summaries[j].Kind+"\x00"+summaries[j].ProviderID
 	})
@@ -793,8 +897,10 @@ func (r *HankoImportReconciler) updateImportEvidence(ctx context.Context, operat
 	}
 	b, _ := json.Marshal(summaries)
 	coverage.ObservationHash = string(iamcontract.Hash(iamcontract.ContractVersion(adoption.Version), "adoption-observation", "inventory-coverage", b))
-	operation.Status.Inventory = summaries
-	operation.Status.Coverage = coverage
+	return summaries
+}
+
+func inventoryCoverageCondition(coverage api.ImportCoverage) (metav1.ConditionStatus, string) {
 	reason := "Complete"
 	status := metav1.ConditionTrue
 	if !coverage.Complete {
@@ -807,8 +913,7 @@ func (r *HankoImportReconciler) updateImportEvidence(ctx context.Context, operat
 	if coverage.InventoryCount == 0 && !coverage.Complete {
 		reason = "Incomplete"
 	}
-	setCondition(&operation.Status.Conditions, "InventoryComplete", status, reason, "discovery coverage is independent of terminal import completion")
-	return errors.Join(publicationErrors...)
+	return status, reason
 }
 
 func (r *HankoImportReconciler) verifyInventoryIdentity(ctx context.Context, inventory *realmAdoptionInventory, source *api.HankoKeycloakInstance, kc *keycloak.Client, realm keycloak.Realm) {

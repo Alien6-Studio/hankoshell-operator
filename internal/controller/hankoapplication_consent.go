@@ -58,8 +58,27 @@ func (r *HankoApplicationReconciler) reconcileOAuthConsent(ctx context.Context, 
 	if err := reader.Get(ctx, key, &realm); err != nil {
 		return err
 	}
+	verify := r.oauthConsentVerifier(app, kc, reader, key, &realm, guard)
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	want, approved := authorizedConsent(app, &realm)
+	if !approved {
+		// Refuse partial requests. Revoke any previously managed optional grants.
+		want = nil
+	}
+	err := kc.ReconcileApplicationConsent(ctx, key.Name, string(realm.UID), app.Spec.ClientID, string(app.UID), want, verify)
+	if err == nil && !approved {
+		err = fmt.Errorf("realm has not approved the requested consent scopes")
+	}
+	return recordOAuthConsentOutcome(app, err)
+}
+
+// oauthConsentVerifier re-proves, before each provider write, that the realm
+// and the application still carry the authority the reconciliation started from.
+func (r *HankoApplicationReconciler) oauthConsentVerifier(app *api.HankoApplication, kc *keycloak.Client, reader client.Reader, key client.ObjectKey, realm *api.HankoRealm, guard func(context.Context) error) func(context.Context) error {
 	realmUID := realm.UID
-	verify := func(ctx context.Context) error {
+	return func(ctx context.Context) error {
 		if err := guard(ctx); err != nil {
 			return err
 		}
@@ -81,18 +100,11 @@ func (r *HankoApplicationReconciler) reconcileOAuthConsent(ctx context.Context, 
 		}
 		return nil
 	}
-	if err := verify(ctx); err != nil {
-		return err
-	}
-	want, approved := authorizedConsent(app, &realm)
-	if !approved {
-		// Refuse partial requests. Revoke any previously managed optional grants.
-		want = nil
-	}
-	err := kc.ReconcileApplicationConsent(ctx, key.Name, string(realmUID), app.Spec.ClientID, string(app.UID), want, verify)
-	if err == nil && !approved {
-		err = fmt.Errorf("realm has not approved the requested consent scopes")
-	}
+}
+
+// recordOAuthConsentOutcome records the consent condition for the provider
+// outcome and returns that outcome unchanged.
+func recordOAuthConsentOutcome(app *api.HankoApplication, err error) error {
 	if err != nil {
 		meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{Type: oauthConsentReady, Status: metav1.ConditionFalse, ObservedGeneration: app.Generation, Reason: "Unconfirmed", Message: "Delegated OAuth consent was not confirmed."})
 		return err

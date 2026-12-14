@@ -29,30 +29,40 @@ func validateOperationSource(op *api.HankoOperation, instance *api.HankoKeycloak
 	if op.UID == "" || instance.UID == "" || !instance.DeletionTimestamp.IsZero() || !sameTenantScope(op, instance) {
 		return "operation requires a current instance in the same tenant"
 	}
-	switch op.Spec.Type {
-	case api.OperationUpgrade:
-		if op.Spec.Upgrade == nil || op.Spec.Upgrade.ToImage == "" || op.Spec.Clone != nil || op.Spec.DBSwitch != nil {
-			return "Upgrade requires only a nonempty upgrade specification"
-		}
-	case api.OperationDBSwitch:
-		if op.Spec.DBSwitch == nil || op.Spec.DBSwitch.NewDatabaseSecretRef == "" || op.Spec.Clone != nil || op.Spec.Upgrade != nil {
-			return "DBSwitch requires only a nonempty database specification"
-		}
-	case api.OperationClone:
-		if op.Spec.Clone == nil || op.Spec.Clone.TargetName == "" || op.Spec.Clone.TargetName == instance.Name || op.Spec.Upgrade != nil || op.Spec.DBSwitch != nil {
-			return "Clone requires only a distinct target specification"
-		}
-		if op.Spec.Clone.IncludeData || (op.Spec.Clone.TargetNamespace != "" && op.Spec.Clone.TargetNamespace != op.Namespace) {
-			return "Clone supports only same-namespace configuration aliases without data copying"
-		}
-		return ""
-	default:
-		return "unsupported operation type"
+	reason, clone := operationTypeRejection(op, instance)
+	if reason != "" || clone {
+		return reason
 	}
 	if instance.Spec.Mode != "managed" || instance.Spec.Managed == nil {
 		return "Upgrade and DBSwitch require a managed instance"
 	}
 	return ""
+}
+
+// operationTypeRejection validates the type specific specification. The second
+// result is true for a valid Clone, which needs no managed instance.
+func operationTypeRejection(op *api.HankoOperation, instance *api.HankoKeycloakInstance) (string, bool) {
+	switch op.Spec.Type {
+	case api.OperationUpgrade:
+		if op.Spec.Upgrade == nil || op.Spec.Upgrade.ToImage == "" || op.Spec.Clone != nil || op.Spec.DBSwitch != nil {
+			return "Upgrade requires only a nonempty upgrade specification", false
+		}
+	case api.OperationDBSwitch:
+		if op.Spec.DBSwitch == nil || op.Spec.DBSwitch.NewDatabaseSecretRef == "" || op.Spec.Clone != nil || op.Spec.Upgrade != nil {
+			return "DBSwitch requires only a nonempty database specification", false
+		}
+	case api.OperationClone:
+		if op.Spec.Clone == nil || op.Spec.Clone.TargetName == "" || op.Spec.Clone.TargetName == instance.Name || op.Spec.Upgrade != nil || op.Spec.DBSwitch != nil {
+			return "Clone requires only a distinct target specification", false
+		}
+		if op.Spec.Clone.IncludeData || (op.Spec.Clone.TargetNamespace != "" && op.Spec.Clone.TargetNamespace != op.Namespace) {
+			return "Clone supports only same-namespace configuration aliases without data copying", false
+		}
+		return "", true
+	default:
+		return "unsupported operation type", false
+	}
+	return "", false
 }
 
 func validateOperationCheckpoint(op *api.HankoOperation, instance *api.HankoKeycloakInstance) string {
@@ -162,6 +172,12 @@ func operationRolloutCurrent(instance *api.HankoKeycloakInstance, deployment *ap
 	if status.UpdatedReplicas != desired || status.ReadyReplicas != desired || status.AvailableReplicas != desired || status.Replicas != desired || status.UnavailableReplicas != 0 {
 		return false
 	}
+	return operationKeycloakContainerBound(instance, deployment)
+}
+
+// operationKeycloakContainerBound reports whether the keycloak container runs
+// the managed image with the managed database secret.
+func operationKeycloakContainerBound(instance *api.HankoKeycloakInstance, deployment *appsv1.Deployment) bool {
 	for _, container := range deployment.Spec.Template.Spec.Containers {
 		if container.Name != "keycloak" || container.Image != instance.Spec.Managed.Image {
 			continue
