@@ -197,22 +197,22 @@ def evaluate(report, config_digest, policy):
         raise ValueError("Scanner report does not identify the expected runtime image")
     results = report["Results"]
     check_inventory(results)
-    blocked, allowed, unfixed = [], [], []
+    verdict = {"blocked": [], "exceptions_applied": [], "unfixed_high_critical": []}
     for result in results:
         for vulnerability in result.get("Vulnerabilities") or []:
             finding = blocking_finding(result, vulnerability, policy)
-            if not finding:
-                continue
-            if not finding["fixed_version"]:
-                if finding["severity"] in ("HIGH", "CRITICAL"):
-                    unfixed.append(finding)
-                continue
-            exception = next((entry for entry in policy["exceptions"] if all(entry[key] == finding[key] for key in ("cve", "package", "target", "installed_version"))), None)
-            if finding["severity"] == "HIGH" and exception:
-                allowed.append(finding)
-            else:
-                blocked.append(finding)
-    return {"blocked": blocked, "exceptions_applied": allowed, "unfixed_high_critical": unfixed}
+            bucket = finding and classify(finding, policy)
+            if bucket:
+                verdict[bucket].append(finding)
+    return verdict
+
+
+def classify(finding, policy):
+    if not finding["fixed_version"]:
+        return "unfixed_high_critical" if finding["severity"] in ("HIGH", "CRITICAL") else None
+    exception = any(all(entry[key] == finding[key] for key in ("cve", "package", "target", "installed_version"))
+                    for entry in policy["exceptions"])
+    return "exceptions_applied" if finding["severity"] == "HIGH" and exception else "blocked"
 
 
 def blocking_finding(result, vulnerability, policy):
@@ -315,6 +315,22 @@ def check_platform_report(report, record, policy):
         raise ValueError("Compiled verifier package evidence is absent or invalid")
 
 
+def check_archive(summary, archive, digest):
+    records = image_manifests(archive, digest)
+    if summary["archive_sha256"] != sha256(archive):
+        raise ValueError("Verified OCI archive content changed")
+    for platform, record in summary["platforms"].items():
+        if any(record[key] != records[platform][key] for key in ("digest", "config_digest")):
+            raise ValueError("Verified platform digest changed")
+    with tempfile.TemporaryDirectory() as directory:
+        layout = Path(directory)
+        with tarfile.open(archive) as package:
+            package.extractall(layout, filter="data")
+        for platform, record in summary["platforms"].items():
+            if verifier_evidence.inspect(layout, record["digest"], platform) != record["verifier"]:
+                raise ValueError("Compiled verifier evidence changed after image qualification")
+
+
 def verify(evidence, revision, version, digest, archive=None, *, fresh=True):
     policy = read_policy()
     summary = json.loads((evidence / SUMMARY).read_text())
@@ -325,21 +341,10 @@ def verify(evidence, revision, version, digest, archive=None, *, fresh=True):
     now = datetime.now(timezone.utc)
     if scanned > now + timedelta(minutes=5) or (fresh and scanned < now - timedelta(hours=24)):
         raise ValueError("OCI scan must belong to a fresh delivery")
-    records = image_manifests(archive, digest) if archive else None
-    if archive and summary["archive_sha256"] != sha256(archive):
-        raise ValueError("Verified OCI archive content changed")
     for platform, record in summary["platforms"].items():
-        if records and any(record[key] != records[platform][key] for key in ("digest", "config_digest")):
-            raise ValueError("Verified platform digest changed")
         check_platform_report(evidence / REPORTS[platform], record, policy)
     if archive:
-        with tempfile.TemporaryDirectory() as directory:
-            layout = Path(directory)
-            with tarfile.open(archive) as package:
-                package.extractall(layout, filter="data")
-            for platform, record in summary["platforms"].items():
-                if verifier_evidence.inspect(layout, record["digest"], platform) != record["verifier"]:
-                    raise ValueError("Compiled verifier evidence changed after image qualification")
+        check_archive(summary, archive, digest)
     return summary
 
 
