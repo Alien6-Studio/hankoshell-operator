@@ -23,6 +23,14 @@ provider access and rollback sequence.
 - The reviewed extension 0.1.2 is accepted alongside 0.1.0-rc.2, 0.1.0 and
   0.1.1. Its software-v1 contract is unchanged.
 
+### Organizations
+
+- HankoOrganization groups carry their slug in the `hanko_slug` attribute.
+  Groups created by earlier releases keep their previous slug attribute, which
+  the operator no longer qualifies. Rename it to `hanko_slug` before an adopted
+  or pending organization reconciles, or the operator reports
+  `ManagePreservationUnqualified`.
+
 ### Dependencies
 
 - Go 1.27.5 and refreshed reviewed dependencies.

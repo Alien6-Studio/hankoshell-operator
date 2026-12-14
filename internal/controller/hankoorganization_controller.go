@@ -35,7 +35,7 @@ var (
 
 // HankoOrganizationReconciler reconciles HankoOrganization objects into
 // Keycloak groups whose realm-role mappings become the members' effective
-// roles, exposed to Trunx via claims (HKX-09).
+// roles, exposed to consuming applications via claims.
 //
 // +kubebuilder:rbac:groups=hanko.sh,resources=hankoorganizations,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=hanko.sh,resources=hankoorganizations/status,verbs=get;update;patch
@@ -162,7 +162,7 @@ func (r *HankoOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	// ── Ensure the Keycloak group ─────────────────────────────────────────────
 	ownershipAttributes := organizationGroupOwnershipAttributes(&org)
-	attributes := map[string][]string{"trunx_slug": {orgSlug(&org)}}
+	attributes := map[string][]string{keycloak.OrganizationSlugAttribute: {orgSlug(&org)}}
 	for key, value := range ownershipAttributes {
 		attributes[key] = value
 	}

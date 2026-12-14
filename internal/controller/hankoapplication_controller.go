@@ -1110,7 +1110,7 @@ func tokenClaimSourceCount(claim hankoshv1alpha1.ApplicationTokenClaim) int {
 
 // realmRoleProtocolMapper builds a Keycloak realm-role user-model mapper that
 // projects the caller's realm roles into a multivalued claim. This is the
-// projection substrate for HKX-09: a member inherits realm roles from their
+// projection substrate for hierarchical organizations: a member inherits realm roles from their
 // organization group and the consuming application reads them from this claim.
 func realmRoleProtocolMapper(ownerNamespace, ownerName string, claim hankoshv1alpha1.ApplicationTokenClaim, jsonType string, accessToken bool) keycloak.ProtocolMapper {
 	return keycloak.ProtocolMapper{

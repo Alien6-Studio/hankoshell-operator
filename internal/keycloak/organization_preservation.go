@@ -10,6 +10,9 @@ import (
 	"github.com/Alien6-Studio/hankoshell-operator/internal/organization"
 )
 
+// OrganizationSlugAttribute carries the organization slug on its provider group.
+const OrganizationSlugAttribute = "hanko_slug"
+
 // No opaque value enters the adoption projection. Native attribute families
 // are admitted only by an explicit schema; unknown values remain blocked.
 func OrganizationAttributesQualified(attrs map[string][]string) bool {
@@ -20,7 +23,7 @@ func OrganizationAttributesQualified(attrs map[string][]string) bool {
 		if QualifiedOrganizationPublicAttribute(key, values) {
 			continue
 		}
-		if key != "trunx_slug" || len(values) != 1 || len(values[0]) > 253 {
+		if key != OrganizationSlugAttribute || len(values) != 1 || len(values[0]) > 253 {
 			return false
 		}
 	}

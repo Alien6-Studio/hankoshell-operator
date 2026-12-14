@@ -195,7 +195,7 @@ func organizationCandidateOwner(item *adoptionInventoryItem, domain, id, name st
 		if adoption.ReservedAttribute(key) {
 			continue
 		}
-		if key == "trunx_slug" && len(values) == 1 && values[0] == orgSlug(org) {
+		if key == keycloak.OrganizationSlugAttribute && len(values) == 1 && values[0] == orgSlug(org) {
 			item.observation.Facts = append(item.observation.Facts, inventoryFact(domain, id, name, "attributes", setValue([]string{key + "=" + values[0]})))
 		} else if keycloak.QualifiedOrganizationPublicAttribute(key, values) {
 			fact := inventoryFact(domain, id, name, "nativeLocale", textValue(values[0]))
