@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from tools.qualification.checks import release_contract as contract
 from tools.release import attest_release as attest
@@ -236,16 +236,36 @@ def verify_attest(root, tool, config):
         attest.validate_verdict(verdict, config["PUBLIC_KEY"], receipt)
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def check_destination(url):
+    endpoint = urlsplit(url)
+    if (endpoint.scheme != "https" or endpoint.hostname not in ("api.github.com", "uploads.github.com")
+            or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443)):
+        raise ValueError("Unexpected GitHub credential destination")
+
+
+def fetch_redirect(location, budget):
+    redirect = urlsplit(location)
+    if redirect.scheme != "https" or redirect.username or redirect.password or redirect.fragment:
+        raise ValueError("Unsafe release asset redirect")
+    with build_opener(NoRedirect()).open(location, timeout=120) as response:
+        body = response.read(budget + 1)
+    if len(body) > budget:
+        raise ValueError("GitHub asset exceeds the size budget")
+    return body
+
+
 class GitHub:
     def __init__(self, token, api="https://api.github.com"):
         self.token, self.api = token, api
 
     def request(self, method, path, data=None, content_type="application/json"):
         url = path if path.startswith("https://") else self.api + path
-        endpoint = urlsplit(url)
-        if (endpoint.scheme != "https" or endpoint.hostname not in ("api.github.com", "uploads.github.com")
-                or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443)):
-            raise ValueError("Unexpected GitHub credential destination")
+        check_destination(url)
         # Never follow redirects carrying the administrative GitHub credential.
         # Asset verification uses its API endpoint with Accept: octet-stream;
         # the redirect is fetched separately, without the Authorization header.
@@ -254,10 +274,6 @@ class GitHub:
         if content_type == APPLICATION_OCTET_STREAM and method == "GET":
             headers["Accept"] = content_type
         budget = 64 * 1024**2 if headers["Accept"] == APPLICATION_OCTET_STREAM else 1024**2
-        from urllib.request import HTTPRedirectHandler, build_opener
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, *_args, **_kwargs):
-                return None
         request = Request(url, data=data, headers=headers, method=method)
         try:
             response = build_opener(NoRedirect()).open(request, timeout=120)
@@ -265,15 +281,7 @@ class GitHub:
             if method == "GET" and error.code == 404:
                 return None
             if method == "GET" and error.code == 302 and headers["Accept"] == APPLICATION_OCTET_STREAM:
-                location = error.headers["Location"]
-                redirect = urlsplit(location)
-                if redirect.scheme != "https" or redirect.username or redirect.password or redirect.fragment:
-                    raise ValueError("Unsafe release asset redirect")
-                with build_opener(NoRedirect()).open(location, timeout=120) as response:
-                    body = response.read(budget + 1)
-                if len(body) > budget:
-                    raise ValueError("GitHub asset exceeds the size budget")
-                return body
+                return fetch_redirect(error.headers["Location"], budget)
             raise RuntimeError("GitHub API request failed") from None
         with response:
             body = response.read(budget + 1)

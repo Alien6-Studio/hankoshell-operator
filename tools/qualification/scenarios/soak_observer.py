@@ -80,6 +80,17 @@ class PodConnection(http.client.HTTPSConnection):
             raise
 
 
+def check_replicas(pods, image):
+    if len(pods) != 2 or any(not any(c.get("type") == "Ready" and c.get("status") == "True"
+            for c in pod.get("status", {}).get("conditions", [])) for pod in pods):
+        raise ValueError("Continuous qualification requires two Ready replicas")
+    for pod in pods:
+        if any(container["image"] != image for container in pod["spec"]["containers"]):
+            raise ValueError("Measured Pod image differs from the reviewed candidate")
+        if pod["spec"].get("hostNetwork") or len(pod["spec"]["containers"]) != 1:
+            raise ValueError("Qualification requires isolated operator Pods")
+
+
 class Observer:
     def __init__(self, args):
         validate(args)
@@ -172,33 +183,28 @@ class Observer:
             raise ValueError("Measured objects were created, removed or recreated during steady state")
         return bool(converged), identity
 
+    def scrape(self, pod, context):
+        connection = PodConnection(self.args.metrics_hostname, pod["status"]["podIP"], context)
+        try:
+            connection.request("GET", "/metrics", headers={"Accept": "text/plain; version=0.0.4"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise HTTPError("metrics", response.status, "Metrics endpoint unavailable", None, None)
+            return response.read(2 * 1024**2 + 1).decode()
+        finally:
+            connection.close()
+
     def sample(self):
         pods = self.items("", "pods", "app.kubernetes.io/instance=" + self.args.release)
         pods = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")]
-        if len(pods) != 2 or any(not any(c.get("type") == "Ready" and c.get("status") == "True"
-                for c in pod.get("status", {}).get("conditions", [])) for pod in pods):
-            raise ValueError("Continuous qualification requires two Ready replicas")
+        check_replicas(pods, self.args.image)
         context = ssl.create_default_context(cafile=str(self.args.tls / "ca.crt"))
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.load_cert_chain(self.args.tls / "tls.crt", self.args.tls / "tls.key")
         frames, names = {}, {}
         for pod in pods:
-            if any(container["image"] != self.args.image for container in pod["spec"]["containers"]):
-                raise ValueError("Measured Pod image differs from the reviewed candidate")
-            if pod["spec"].get("hostNetwork") or len(pod["spec"]["containers"]) != 1:
-                raise ValueError("Qualification requires isolated operator Pods")
             uid = pod["metadata"]["uid"]
-            def scrape(pod=pod):
-                connection = PodConnection(self.args.metrics_hostname, pod["status"]["podIP"], context)
-                try:
-                    connection.request("GET", "/metrics", headers={"Accept": "text/plain; version=0.0.4"})
-                    response = connection.getresponse()
-                    if response.status != 200:
-                        raise HTTPError("metrics", response.status, "Metrics endpoint unavailable", None, None)
-                    return response.read(2 * 1024**2 + 1).decode()
-                finally:
-                    connection.close()
-            frames[uid] = measure.metrics(self.read("metrics", scrape))
+            frames[uid] = measure.metrics(self.read("metrics", lambda pod=pod: self.scrape(pod, context)))
             names[uid] = pod["metadata"]["name"]
         leader = [uid for uid, frame in frames.items() if frame["leader"]]
         lease = self.api(f"/apis/coordination.k8s.io/v1/namespaces/{self.args.namespace}/leases/hanko-operator.hanko.sh")

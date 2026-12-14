@@ -961,32 +961,39 @@ class Installed(native.Fixture):
         self.record("no_automatic_reactivation", self.client("managed", client)["enabled"] is False and not self.ready("hankoserviceaccount", client))
         self.report["uid_hashes"] = {"before": hashlib.sha256(old_uid.encode()).hexdigest(), "after": hashlib.sha256(new_uid.encode()).hexdigest()}
 
+    def namespace_surface(self, namespace):
+        text = self.kubectl("get", "events,configmaps", "-n", namespace, "-o", "json")
+        pods = json.loads(self.kubectl("get", "pods", "-n", namespace, "-o", "json"))["items"]
+        text += json.dumps(pods)
+        for pod in pods:
+            text += self.kubectl("logs", pod["metadata"]["name"], "-n", namespace)
+        for crd in json.loads(self.kubectl("get", "crds", "-o", "json"))["items"]:
+            if crd["spec"]["group"] == "hanko.sh":
+                text += self.kubectl("get", crd["metadata"]["name"], "-n", namespace, "-o", "json")
+        return text
+
+    def reject_stored_credentials(self, item):
+        values = [base64.b64decode(value).decode(errors="replace") for value in item.get("data", {}).values()] if item["kind"] == "Secret" else list(item.get("data", {}).values())
+        values += [base64.b64decode(value).decode(errors="replace") for value in item.get("binaryData", {}).values()]
+        values += [json.dumps(item.get("metadata", {})), json.dumps(item.get("stringData", {}))]
+        if any(contains_jwt(value) for value in values):
+            raise ValueError("JWT stored in Kubernetes fixture object (withheld)")
+        if any(credential in value or base64.b64encode(credential.encode()).decode() in value
+               for credential in self.federated_secrets.values() for value in values):
+            raise ValueError("Kubernetes-mode native credential stored in fixture object (withheld)")
+
     def leak_scan(self):
         self.stop_log_capture()
         self.record("operator_logs_including_retired_pods_no_credentials", not self.operator_log_failed and self.operator_log_bytes > 0)
         for namespace in ("auth", "workload", "other"):
-            text = self.kubectl("get", "events,configmaps", "-n", namespace, "-o", "json")
-            pods = json.loads(self.kubectl("get", "pods", "-n", namespace, "-o", "json"))["items"]
-            text += json.dumps(pods)
-            for pod in pods:
-                text += self.kubectl("logs", pod["metadata"]["name"], "-n", namespace)
-            for crd in json.loads(self.kubectl("get", "crds", "-o", "json"))["items"]:
-                if crd["spec"]["group"] == "hanko.sh":
-                    text += self.kubectl("get", crd["metadata"]["name"], "-n", namespace, "-o", "json")
+            text = self.namespace_surface(namespace)
             sensitive = self.sensitive + [base64.b64encode(value.encode()).decode() for value in self.sensitive if value]
             native.safe_report({"surface": text}, sensitive)
         # Never dump Secrets. Decode only in memory, reject any workload Secret.
         self.record("no_workload_secret", not json.loads(self.kubectl("get", "secrets", "-n", "workload", "-o", "json"))["items"])
         objects = json.loads(self.kubectl("get", "secrets,configmaps", "-A", "-o", "json"))["items"]
         for item in objects:
-            values = [base64.b64decode(value).decode(errors="replace") for value in item.get("data", {}).values()] if item["kind"] == "Secret" else list(item.get("data", {}).values())
-            values += [base64.b64decode(value).decode(errors="replace") for value in item.get("binaryData", {}).values()]
-            values += [json.dumps(item.get("metadata", {})), json.dumps(item.get("stringData", {}))]
-            if any(contains_jwt(value) for value in values):
-                raise ValueError("JWT stored in Kubernetes fixture object (withheld)")
-            if any(credential in value or base64.b64encode(credential.encode()).decode() in value
-                   for credential in self.federated_secrets.values() for value in values):
-                raise ValueError("Kubernetes-mode native credential stored in fixture object (withheld)")
+            self.reject_stored_credentials(item)
         for pod in json.loads(self.kubectl("get", "pods", "-n", "workload", "-o", "json"))["items"]:
             self.record("no_workload_credential_mount", all("secret" not in volume for volume in pod["spec"]["volumes"])
                 and all(not container.get("env") and not container.get("envFrom") for container in pod["spec"]["containers"]))

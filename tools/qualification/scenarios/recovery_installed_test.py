@@ -106,6 +106,23 @@ class Recovery(scale.Scale):
         self.kubectl("delete", scale.RESOURCE[kind], *names, "-n", "auth", WAIT_FALSE)
         wait("explicit realm child cleanup", lambda: not any(self.exists(scale.RESOURCE[kind], name) for name in names), self.args.converge_timeout)
 
+    def realm_blocked(self, target):
+        current = self.get("hankorealm", target)
+        return current.get("metadata", {}).get("deletionTimestamp") and any(
+            c.get("type") == "Synced" and c.get("status") == "False" and c.get("reason") == "DependenciesRemain"
+            for c in current.get("status", {}).get("conditions", []))
+
+    def surviving_clients(self):
+        clients, first = {}, 0
+        while True:
+            page = self.api("GET", f"/admin/realms/scale-000/clients?first={first}&max=100")
+            clients.update({obj["clientId"]: obj["id"] for obj in page if obj.get("clientId", "").startswith("scale-app-")})
+            if len(page) < 100:
+                return clients
+            first += 100
+            if first > self.counts["applications"] + 100:
+                raise ValueError("Surviving realm inventory exceeds its bound")
+
     def owned_deletion(self):
         target = "scale-001"
         cohort = [obj for obj in self.objects if obj["spec"].get("realmRef") == target]
@@ -118,10 +135,7 @@ class Recovery(scale.Scale):
         self.report["owned_deletion"] = evidence
         self.kubectl("delete", "hankorealm", target, "-n", "auth", WAIT_FALSE)
         def blocked():
-            current = self.get("hankorealm", target)
-            return current.get("metadata", {}).get("deletionTimestamp") and any(
-                c.get("type") == "Synced" and c.get("status") == "False" and c.get("reason") == "DependenciesRemain"
-                for c in current.get("status", {}).get("conditions", []))
+            return self.realm_blocked(target)
         wait("owned realm waits for dependents", blocked, 90)
         self.api("GET", ADMIN_REALMS + target)
         self.delete_children([obj for obj in cohort if obj["kind"] == "HankoResourceServer"])
@@ -153,15 +167,7 @@ class Recovery(scale.Scale):
         self.record("realm_delete_commits_once_across_lost_ack_and_leader_replacement", accepted == 1)
         # Read survivor identities directly: the deleted realm is intentionally
         # absent, so the ordinary full-load inventory no longer applies.
-        clients, first = {}, 0
-        while True:
-            page = self.api("GET", f"/admin/realms/scale-000/clients?first={first}&max=100")
-            clients.update({obj["clientId"]: obj["id"] for obj in page if obj.get("clientId", "").startswith("scale-app-")})
-            if len(page) < 100:
-                break
-            first += 100
-            if first > self.counts["applications"] + 100:
-                raise ValueError("Surviving realm inventory exceeds its bound")
+        clients = self.surviving_clients()
         self.record("other_realm_client_identities_survive_owned_cleanup", clients == survivor_ids)
         evidence.update(complete=True, accepted_realm_deletes=accepted, leader_replaced=True,
             surviving_applications=len(clients))

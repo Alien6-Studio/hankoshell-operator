@@ -1482,6 +1482,17 @@ class System:
             "restart_preserves_native_identity": True, "cross_release": corpus["limitation"]}
         print("System: public contract corpus and restart passed; cross-release: " + corpus["limitation"], flush=True)
 
+    def scan_operator_surfaces(self):
+        # Verify logs, events and every stored CRD, never exposing Secret values.
+        data = ""
+        for namespace, deployment in self.scanned_operators:
+            data += self.kubectl("logs", DEPLOYMENT + deployment, "-n", namespace) + self.kubectl("get", "events", "-n", namespace, "-o", "json")
+            for crd in json.loads(self.kubectl("get", "crds", "-o", "json"))["items"]:
+                if crd["spec"]["group"] == "hanko.sh":
+                    data += self.kubectl("get", crd["metadata"]["name"], "-n", namespace, "-o", "json")
+        if any(value in data for value in self.sensitive) or contains_jwt(data):
+            raise ValueError("Credential detected in system logs/events/CRDs (withheld)")
+
     def reconcile(self):
         self.reject_wrong_ca()
         self.api("POST", "/admin/realms/managed/clients", {"clientId": "unmanaged", "enabled": True, "publicClient": True})
@@ -1567,15 +1578,7 @@ class System:
         observability = importlib.util.module_from_spec(observability_spec)
         observability_spec.loader.exec_module(observability)
         self.observability_checks = observability.qualify(self)
-        # Verify logs, events and every stored CRD, never exposing Secret values.
-        data = ""
-        for namespace, deployment in self.scanned_operators:
-            data += self.kubectl("logs", DEPLOYMENT + deployment, "-n", namespace) + self.kubectl("get", "events", "-n", namespace, "-o", "json")
-            for crd in json.loads(self.kubectl("get", "crds", "-o", "json"))["items"]:
-                if crd["spec"]["group"] == "hanko.sh":
-                    data += self.kubectl("get", crd["metadata"]["name"], "-n", namespace, "-o", "json")
-        if any(value in data for value in self.sensitive) or contains_jwt(data):
-            raise ValueError("Credential detected in system logs/events/CRDs (withheld)")
+        self.scan_operator_surfaces()
 
     def cleanup(self):
         if self.forward:

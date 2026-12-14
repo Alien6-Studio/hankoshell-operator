@@ -101,6 +101,22 @@ def stable_client_attributes(client):
             if key not in (ATTRIBUTE, HANKO_SH_RESOURCE_SERVER_OWNERSHIP)}
 
 
+def document_summary(result, label, document, current, self_reference, resource_uid):
+    result[label + "_version_supported"] = type(document.get("version")) is int and document["version"] in ((1, 2) if label == "authorization" else (1,))
+    if label == "actor":
+        result["actor_self_matches"] = document.get("actor") == self_reference
+        result["actor_owner_count"] = len(document["owners"]) if isinstance(document.get("owners"), dict) else 0
+        return
+    result[label + "_owner_matches"] = document.get("ownerUID") == resource_uid
+    if label == "delegation":
+        result["delegation_audience_matches"] = document.get("audience") == self_reference
+        result["delegation_phase"] = document.get("phase") if document.get("phase") in PHASES else "unknown"
+    else:
+        result["journal_client_matches"] = document.get("objects", {}).get("resourceServerID") == current.get("id")
+        result["journal_counts"] = {name: len(document.get("objects", {}).get(name, []))
+                                    for name in ("scopes", "resources", "policies", "permissions")}
+
+
 def ownership_summary(current, kind, uid, resource_uid):
     """Fixed booleans/counts only; no native values or private representations."""
     attrs = current.get("attributes", {})
@@ -122,19 +138,7 @@ def ownership_summary(current, kind, uid, resource_uid):
             if not isinstance(document, dict):
                 raise ValueError()
             result[label + "_json_object"] = True
-            result[label + "_version_supported"] = type(document.get("version")) is int and document["version"] in ((1, 2) if label == "authorization" else (1,))
-            if label == "actor":
-                result["actor_self_matches"] = document.get("actor") == {"id": current.get("id"), "attribute": key, "value": uid}
-                result["actor_owner_count"] = len(document["owners"]) if isinstance(document.get("owners"), dict) else 0
-            else:
-                result[label + "_owner_matches"] = document.get("ownerUID") == resource_uid
-                if label == "delegation":
-                    result["delegation_audience_matches"] = document.get("audience") == {"id": current.get("id"), "attribute": key, "value": uid}
-                    result["delegation_phase"] = document.get("phase") if document.get("phase") in PHASES else "unknown"
-                else:
-                    result["journal_client_matches"] = document.get("objects", {}).get("resourceServerID") == current.get("id")
-                    result["journal_counts"] = {name: len(document.get("objects", {}).get(name, []))
-                                                for name in ("scopes", "resources", "policies", "permissions")}
+            document_summary(result, label, document, current, {"id": current.get("id"), "attribute": key, "value": uid}, resource_uid)
         except (ValueError, TypeError, KeyError, AttributeError):
             result[label + "_json_object"] = False
     return result

@@ -91,6 +91,37 @@ def check_fixtures(root, fixtures, identifier, versions):
                 "A historical fixture must cite its report and observed release")
 
 
+def check_report(root, report, releases, kinds, today):
+    identifier = report["id"]
+    reported = date.fromisoformat(report["reported_on"])
+    require(reported <= today, "Future observations cannot be accepted")
+    versions = (report["from_version"], report["to_version"])
+    require(all(isinstance(v, str) and v in releases and releases[v] <= reported for v in versions),
+            "Development, invented or not-yet-published releases are not production evidence")
+    require(report["mode"] in ("standalone", "connected"), "Unknown installation mode")
+    for platform in ("kubernetes", "keycloak"):
+        require(match(r"[1-9][0-9]*\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", report[platform]), "Exact provider and Kubernetes versions are mandatory")
+    unique(report["resources"], kinds)
+    unique(report["scenarios"], SCENARIOS)
+    require(report["outcome"] in ("pass", "failed", "limited"), "Unknown observed outcome")
+    if versions[0] != versions[1]:
+        require(bool(set(report["scenarios"]) & {"upgrade", "rollback"}), "A version pair requires an observed upgrade or rollback scenario")
+    else:
+        require(not set(report["scenarios"]) & {"upgrade", "rollback"}, "Same-version configuration changes are not public release upgrades")
+    exact_keys(report["privacy_review"], REVIEW_CHECKS)
+    require(all(value is True for value in report["privacy_review"].values()), "Every human privacy review check is mandatory")
+    incidents = report["incidents"]
+    require(isinstance(incidents, list) and len(incidents) <= 32, "Incident budget exceeded")
+    check_incidents(incidents)
+    require(report["outcome"] == "pass" or incidents, "Failures and limitations require a tracked incident")
+    require(report["migration"] in ("not-required", "planned", "reproduced"), "Unknown migration observation")
+    fixtures = report["fixtures"]
+    require(isinstance(fixtures, list) and len(fixtures) <= 32, "Fixture budget exceeded")
+    check_fixtures(root, fixtures, identifier, versions)
+    if report["migration"] == "reproduced":
+        require("migration" in report["scenarios"] and fixtures, "Reproduced migration needs an explicit scenario and retained fixture")
+
+
 def load(root=ROOT, today=None):
     today = today or date.today()
     registry = json.loads((root / REGISTRY).read_text())
@@ -113,33 +144,7 @@ def load(root=ROOT, today=None):
         reference(report["review"], "pull")
         require(report["source_issue"] not in sources, "One source report cannot count as independent duplicate evidence")
         sources.add(report["source_issue"])
-        reported = date.fromisoformat(report["reported_on"])
-        require(reported <= today, "Future observations cannot be accepted")
-        versions = (report["from_version"], report["to_version"])
-        require(all(isinstance(v, str) and v in releases and releases[v] <= reported for v in versions),
-                "Development, invented or not-yet-published releases are not production evidence")
-        require(report["mode"] in ("standalone", "connected"), "Unknown installation mode")
-        for platform in ("kubernetes", "keycloak"):
-            require(match(r"[1-9][0-9]*\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", report[platform]), "Exact provider and Kubernetes versions are mandatory")
-        unique(report["resources"], kinds)
-        unique(report["scenarios"], SCENARIOS)
-        require(report["outcome"] in ("pass", "failed", "limited"), "Unknown observed outcome")
-        if versions[0] != versions[1]:
-            require(bool(set(report["scenarios"]) & {"upgrade", "rollback"}), "A version pair requires an observed upgrade or rollback scenario")
-        else:
-            require(not set(report["scenarios"]) & {"upgrade", "rollback"}, "Same-version configuration changes are not public release upgrades")
-        exact_keys(report["privacy_review"], REVIEW_CHECKS)
-        require(all(value is True for value in report["privacy_review"].values()), "Every human privacy review check is mandatory")
-        incidents = report["incidents"]
-        require(isinstance(incidents, list) and len(incidents) <= 32, "Incident budget exceeded")
-        check_incidents(incidents)
-        require(report["outcome"] == "pass" or incidents, "Failures and limitations require a tracked incident")
-        require(report["migration"] in ("not-required", "planned", "reproduced"), "Unknown migration observation")
-        fixtures = report["fixtures"]
-        require(isinstance(fixtures, list) and len(fixtures) <= 32, "Fixture budget exceeded")
-        check_fixtures(root, fixtures, identifier, versions)
-        if report["migration"] == "reproduced":
-            require("migration" in report["scenarios"] and fixtures, "Reproduced migration needs an explicit scenario and retained fixture")
+        check_report(root, report, releases, kinds, today)
     return releases, reports
 
 

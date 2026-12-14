@@ -34,6 +34,39 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def check_fixture_scope(fixtures):
+    seen = set()
+    for obj in fixtures:
+        metadata = obj.get("metadata", {})
+        key = obj.get("kind"), metadata.get("name")
+        if (key in seen or metadata.get("namespace") != "auth" or not str(metadata.get("name", "")).startswith("public-")
+                or obj.get("apiVersion") != HANKO_SH_V1ALPHA1
+                or obj.get("status", {}).get("phase") != "Ready" or not isinstance(obj.get("spec"), dict)):
+            raise ValueError("Historical fixture scope or applied state is invalid")
+        seen.add(key)
+
+
+def blocked(obj, pending):
+    spec = obj["spec"]
+    dependencies = set(spec.get("composites", []) + spec.get("realmRoleScopes", [])) if obj["kind"] in ("HankoRole", "HankoApplication") else set()
+    return any(other is not obj and (other["kind"] == "HankoRole" and other["spec"].get("name") in dependencies
+        or other["kind"] == "HankoApplication" and other["metadata"]["name"] == spec.get("applicationRef")) for other in pending)
+
+
+def dependency_order(fixtures):
+    pending, ordered = list(fixtures), []
+    while pending:
+        progressed = False
+        for obj in pending.copy():
+            if not blocked(obj, pending):
+                ordered.append(obj)
+                pending.remove(obj)
+                progressed = True
+        if not progressed:
+            raise ValueError("Historical fixture dependency cycle")
+    return ordered
+
+
 def predecessor(capture, reviewed, proof):
     if (proof.get("verified") is not True or proof.get("published") is not True
             or not versioning.is_predecessor(capture.get("source_release", ""), system.VERSION)
@@ -50,30 +83,8 @@ def predecessor(capture, reviewed, proof):
     if (not 1 <= len(fixtures) <= 64 or set(capture.get("schemas", {})) != {obj.get("kind") for obj in fixtures}
             or not set(capture.get("schemas", {})) <= {"HankoApplication", "HankoRole", "HankoResourceServer"}):
         raise ValueError("Historical fixture inventory is incomplete or unsupported")
-    seen = set()
-    for obj in fixtures:
-        metadata = obj.get("metadata", {})
-        key = obj.get("kind"), metadata.get("name")
-        if (key in seen or metadata.get("namespace") != "auth" or not str(metadata.get("name", "")).startswith("public-")
-                or obj.get("apiVersion") != HANKO_SH_V1ALPHA1
-                or obj.get("status", {}).get("phase") != "Ready" or not isinstance(obj.get("spec"), dict)):
-            raise ValueError("Historical fixture scope or applied state is invalid")
-        seen.add(key)
-    pending, ordered = list(fixtures), []
-    while pending:
-        progressed = False
-        for obj in pending.copy():
-            spec = obj["spec"]
-            dependencies = set(spec.get("composites", []) + spec.get("realmRoleScopes", [])) if obj["kind"] in ("HankoRole", "HankoApplication") else set()
-            blocked = any(other is not obj and (other["kind"] == "HankoRole" and other["spec"].get("name") in dependencies
-                or other["kind"] == "HankoApplication" and other["metadata"]["name"] == spec.get("applicationRef")) for other in pending)
-            if not blocked:
-                ordered.append(obj)
-                pending.remove(obj)
-                progressed = True
-        if not progressed:
-            raise ValueError("Historical fixture dependency cycle")
-    return ordered
+    check_fixture_scope(fixtures)
+    return dependency_order(fixtures)
 
 
 class Capture(dict):

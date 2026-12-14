@@ -73,7 +73,28 @@ def extension_selection():
     return list(EXTENSION_ROOTS)
 
 
-def parse_junit(path):
+def junit_case(case, suite, seen):
+    name, package = case.get("name", ""), case.get("classname", "")
+    # gotestsum represents a package build failure as TestMain with
+    # an empty classname; the containing suite supplies its identity.
+    if not package and name == "TestMain" and case.find("failure") is not None:
+        package = suite.get("name", "")
+    identity = (package, name)
+    if not name or not package or identity in seen or len(name) > 4096 or len(package) > 512:
+        raise ValueError("Missing, duplicate or oversized JUnit test identity")
+    seen.add(identity)
+    elapsed = float(case.get("time", "0"))
+    if not math.isfinite(elapsed) or elapsed < 0:
+        raise ValueError("Invalid JUnit duration")
+    outcome = "passed"
+    if case.find("failure") is not None or case.find("error") is not None:
+        outcome = "failed"
+    elif case.find("skipped") is not None:
+        outcome = "skipped"
+    return {"package": package, "name": name, "outcome": outcome, "seconds": elapsed}
+
+
+def junit_root(path):
     if path.stat().st_size > 32 * 1024 * 1024:
         raise ValueError("JUnit exceeds the report budget")
     data = path.read_bytes().decode("utf-8")
@@ -82,6 +103,11 @@ def parse_junit(path):
     root = ET.fromstring(data)
     if root.tag != "testsuites" or not list(root):
         raise ValueError("Missing JUnit test suites")
+    return root
+
+
+def parse_junit(path):
+    root = junit_root(path)
     root_errors = int(root.get("errors", "0"))
     cases, seen, suite_errors = [], set(), 0
     for suite in root:
@@ -89,24 +115,7 @@ def parse_junit(path):
             raise ValueError("Invalid JUnit suite")
         suite_errors += int(suite.get("errors", "0"))
         for case in suite.findall("testcase"):
-            name, package = case.get("name", ""), case.get("classname", "")
-            # gotestsum represents a package build failure as TestMain with
-            # an empty classname; the containing suite supplies its identity.
-            if not package and name == "TestMain" and case.find("failure") is not None:
-                package = suite.get("name", "")
-            identity = (package, name)
-            if not name or not package or identity in seen or len(name) > 4096 or len(package) > 512:
-                raise ValueError("Missing, duplicate or oversized JUnit test identity")
-            seen.add(identity)
-            elapsed = float(case.get("time", "0"))
-            if not math.isfinite(elapsed) or elapsed < 0:
-                raise ValueError("Invalid JUnit duration")
-            outcome = "passed"
-            if case.find("failure") is not None or case.find("error") is not None:
-                outcome = "failed"
-            elif case.find("skipped") is not None:
-                outcome = "skipped"
-            cases.append({"package": package, "name": name, "outcome": outcome, "seconds": elapsed})
+            cases.append(junit_case(case, suite, seen))
             if len(cases) > 50000:
                 raise ValueError("JUnit exceeds the test count budget")
     if root_errors < 0 or suite_errors < 0:
