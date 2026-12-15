@@ -1,9 +1,8 @@
 # Kubernetes and Keycloak qualification/support window
 
 The `v1alpha1` API remains in **initial development**; this policy defines its qualification window.
-It does not publish a release or grant stable API compatibility. The proposed
-public rules in [compatibility-policy.md](compatibility-policy.md) await #87's
-post-publication community review. Machine rules live in
+It does not publish a release or grant stable API compatibility; see
+[API support and compatibility](api-support.md). Machine rules live in
 [compatibility-policy.json](../tools/qualification/config/contracts/compatibility-policy.json); exact versions and immutable
 fixture checksums live only in [versions.json](../versions.json).
 

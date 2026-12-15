@@ -103,7 +103,7 @@ tests current. Review affected links when changing or renumbering a decision.
 ## Validation and release workflow
 
 Run `make check arch lint generated-check vuln` with the pinned tools.
-`make check` includes the [coverage regression gate](docs/coverage.md); use
+`make check` includes the coverage regression gate; use
 `make coverage` for the unit suite and its reviewed package/security-function
 floors. Update thresholds explicitly with supporting measurements, never by
 automatically accepting a failing run as the new baseline.
@@ -120,8 +120,8 @@ instructions. Use synthetic fixtures. Keep live cluster identifiers, endpoints,
 kubeconfigs, credentials, tenant data and raw qualification reports out of the
 repository; local evidence belongs in the ignored `.tools/` directory.
 
-Follow the [API conversion and rollback policy](docs/api-migration-policy.md).
-The [development support inventory](docs/api-support.md) covers every resource
+Follow the [API change and rollback rules](docs/api-support.md#changing-the-api).
+The [support inventory](tools/qualification/config/contracts/api-support.json) covers every resource
 and spec/status field group; update it explicitly when those groups change.
 Run `make preflight` and the relevant Go conformance/admission tests after schema changes.
 

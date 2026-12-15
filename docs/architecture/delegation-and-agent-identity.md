@@ -95,7 +95,7 @@ rolling upgrades and uninterrupted availability are not established by that proo
 
 Public status adds observed portable delegation origin and bounds, not token
 subjects or native user IDs. These experimental fields ship in v1.0.0 and are
-covered by [the Go API contract](../go-api-contract.md).
+covered by the Go API contract check.
 
 ## Installed qualification gate (#71)
 
@@ -148,9 +148,8 @@ incoming-dependency observation; unavailable or over-budget reads retain the
 finalizer. Do not force-remove the finalizer or delete foreign permissions to
 make qualification pass. Coordinate native writers during the reviewed cleanup.
 
-See the [local upstream discussion draft](keycloak-bounded-delegation-upstream.md)
-for the optional generic policy proposal. No upstream discussion or PR has been
-submitted, and no upstream acceptance or maintenance commitment is assumed.
+No upstream Keycloak acceptance or maintenance commitment is assumed for the
+extension.
 
 ## Existing identity model
 

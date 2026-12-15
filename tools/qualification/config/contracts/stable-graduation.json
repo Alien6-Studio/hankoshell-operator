@@ -14,7 +14,7 @@
     },
     "production": {
       "threshold": "At least two independent installations, two public operator releases and one real upgrade/rollback path for this resource; sanitized reports linked.",
-      "evidence": "docs/production-evidence.md"
+      "evidence": "tools/qualification/config/contracts/compatibility-evidence.json"
     },
     "ownership": {
       "threshold": "Zero unexpected foreign writes; UID recreation, cleanup, replay, restart and concurrent-writer negatives pass.",
@@ -22,7 +22,7 @@
     },
     "compatibility": {
       "threshold": "Lossless served-version round trips and upgrade/rollback from every supported public predecessor; no unresolved pending-transaction loss.",
-      "evidence": "docs/api-migration-policy.md"
+      "evidence": "docs/api-support.md"
     },
     "security": {
       "threshold": "Zero open Critical/High findings, all accepted findings reviewed, and stable-surface review at most 90 days old.",
@@ -34,7 +34,7 @@
     },
     "blockers": {
       "threshold": "Zero unresolved graduation blockers; explicit approval and community review recorded in #89/#104.",
-      "evidence": "docs/public-contract-selection.md"
+      "evidence": "tools/qualification/config/contracts/public-contract-selection.json"
     }
   },
   "resources": [

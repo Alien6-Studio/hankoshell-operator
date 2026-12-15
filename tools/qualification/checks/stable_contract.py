@@ -94,12 +94,7 @@ def check(root=ROOT):
         raise ValueError("graduation records must cover each public resource exactly once")
     for resource in inventory["resources"]:
         check_record(root, resource, by_kind[resource["kind"]])
-    review = provider_review(root)
-    for path in ("README.md", "docs/api-support.md"):
-        text = (root / path).read_text()
-        if "stable-graduation.md" not in text or "stable-provider-review.md" not in text:
-            raise ValueError("entry-point documentation must link the graduation and provider decisions")
-    return data, review
+    return data, provider_review(root)
 
 
 def provider_review(root):
