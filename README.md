@@ -62,7 +62,7 @@ helm upgrade --install hankoshell-operator \
 For a source checkout, use `./charts/hankoshell-operator` instead of the OCI reference
 and omit `--version`. The operator watches its release namespace.
 Helm installs CRDs on first installation but does not upgrade them: use the
-[API migration policy](docs/api-migration-policy.md) before applying reviewed CRD
+[upgrade guidance](docs/api-support.md#upgrading-and-rolling-back) before applying reviewed CRD
 changes to an existing installation. Metrics are off by default; [enabling them requires mTLS](docs/operations-runbooks.md#secure-metrics).
 
 Install through the [OperatorHub alpha channel](docs/operatorhub.md) for an existing
@@ -213,10 +213,8 @@ Keycloak upgrades are not tied to this exact patch list. Fleet rollout accepts
 stable `26.x`; workload federation starts at `26.7.5`, and discovery overrides at
 `26.8.0`. Native capability, permission and read-back checks still apply.
 
-See the [support window](docs/support-window.md),
-[compatibility policy](docs/compatibility-policy.md), [API contract](docs/api-support.md),
-[graduation criteria](docs/stable-graduation.md) and
-[provider review](docs/stable-provider-review.md) for exact scope and limitations.
+See the [support window](docs/support-window.md) and the
+[API support and compatibility](docs/api-support.md) page for exact scope and limitations.
 
 ## Develop and contribute
 

@@ -5,8 +5,8 @@ This runbook covers the experimental v1alpha1 API shipped in
 Release qualification covers the recorded installed, endurance and HA/recovery
 scenarios. General production HA, provider-data migrations and live connected
 installations require their own evidence. Do not infer those capabilities from
-a documented command. [Stable graduation](stable-graduation.md)
-and [lifecycle authority](architecture/decisions/ADR-011-experimental-lifecycle-authority.md)
+a documented command. The
+[lifecycle authority](architecture/decisions/ADR-011-experimental-lifecycle-authority.md)
 retain their exclusions. Nothing here authorizes publication or bypasses approval.
 
 Every procedure below identifies its executable fixture or states **UNQUALIFIED**.

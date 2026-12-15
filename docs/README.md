@@ -8,7 +8,7 @@ Start with the guide for the task you are doing:
 - [Operate, upgrade and recover](operations-runbooks.md).
 - [Configure Keycloak permissions](keycloak-permissions.md).
 - [Review security and publisher trust](secure-deployment.md).
-- [Understand the API contract](api-support.md) and [compatibility policy](compatibility-policy.md).
+- [Understand API support and compatibility](api-support.md).
 - [Read the architecture decisions](architecture/decisions/README.md).
 
 [v1.0.0](https://github.com/Alien6-Studio/hankoshell-operator/releases/tag/v1.0.0)

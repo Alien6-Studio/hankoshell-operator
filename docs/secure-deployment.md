@@ -859,7 +859,7 @@ helm template hankoshell-operator ./charts/hankoshell-operator \
 ```
 
 After reviewing the render, apply the CRDs and install as described in the
-[README](../README.md#install-from-source). Verify that the operator can reach its API
+[README](../README.md#install). Verify that the operator can reach its API
 and provider, and that unauthorized ingress/egress is denied. Test the actual
 CNI, DNS and API endpoint routing on each target cluster; Kubernetes and Cilium
 allow policies are additive when other policies select the same pods.
@@ -1395,8 +1395,8 @@ above any previously published chart revision.
 
 ## Upgrade and rollback procedure
 
-Apply the [API conversion, migration and rollback policy](api-migration-policy.md)
-and review the [per-resource support inventory](api-support.md). CRDs precede
+Apply the [API upgrade and rollback rules](api-support.md#upgrading-and-rolling-back)
+and review the per-resource support inventory. CRDs precede
 new operator fields; Helm rollback alone does not downgrade stored state.
 The Conditions topology change has a separate writer-ownership migration and
 does not establish public cross-version compatibility.

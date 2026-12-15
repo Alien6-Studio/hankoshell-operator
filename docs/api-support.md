@@ -1,23 +1,12 @@
-# API support and qualification inventory
+# API support and compatibility
 
-This inventory describes the experimental APIs shipped in
-[v1.0.0](https://github.com/Alien6-Studio/hankoshell-operator/releases/tag/v1.0.0),
-published on 2026-10-24. Operator publication does not graduate an API or ratify
-the candidate stable surface selected by #81. An experimental classification
-is not removal from the roadmap.
-
-The separate [candidate selection](public-contract-selection.md) reviews all
-resource/field groups for #81. Its [frozen semantics and corpus](public-contract-semantics.md)
-feed conformance qualification; they do not change the API maturity table or
-authorize a later publication.
-
-The reviewed [machine-readable inventory](../tools/qualification/config/contracts/api-support.json) lists every top-level
-spec/status field group for every CRD, plus explicit provider-native spec groups.
-Each classification applies to all nested fields in that group. Native groups
-remain Keycloak extensions: a typed field does not imply provider portability.
-Secret references remain references, never evidence of permission to read or
-publish their contents. Observed state, Conditions and plan hashes are evidence,
-not authorization, transactional completion or a compatibility guarantee.
+All 17 resources are served and stored as `hanko.sh/v1alpha1`, without a
+conversion webhook. Every API is experimental: no backward-compatibility promise
+has been selected, and publishing an operator release does not graduate an API.
+The [machine-readable inventory](../tools/qualification/config/contracts/api-support.json)
+classifies every top-level spec/status field group of every CRD, plus the
+provider-native groups. A typed native field does not imply provider portability.
+Conditions, observed state and plan hashes are evidence, not authorization.
 
 <!-- api-support:start -->
 All 17 `hanko.sh/v1alpha1` resources are experimental; no public API compatibility commitment has been selected. Storage uses the same `v1alpha1` version.
@@ -88,29 +77,38 @@ All 17 `hanko.sh/v1alpha1` resources are experimental; no public API compatibili
   capabilities refuse delegation. The second adapter and connected fleet retain
   their own experimental scope and installed evidence.
 
-These are fixture and installed-test boundaries, not evidence of public production
-use. The inventory links each resource to its enforcing contract or limitation.
+These are fixture and installed-test boundaries, not evidence of production use.
 
-## Change communication
+## Changing the API
 
-Experimental APIs can change between development revisions and future minor
-releases; no backward-compatibility promise has been selected. Schema, default,
-ownership, approval, journal or deletion changes still require reviewed migration
-and rollback notes in the same change. A classification does not waive those
-engineering requirements. The [migration policy](api-migration-policy.md) records
-the stored-version and rollback boundaries.
+Prefer additive optional fields. A required field, tighter validation, changed
+default, enum narrowing, list/map topology change, rename or removal needs
+explicit review, fixtures covering the new behavior, and migration and rollback
+notes in the same change. Update the inventory and CHANGELOG when a field group
+or classification changes.
 
-Update the inventory and curated CHANGELOG when a field group or classification
-changes. Go conformance and real API-server tests check the frozen public corpus,
-field admission and served-version round trips. Classification and documentation
-changes are reviewed alongside the implementation.
+`make preflight` compares the exported Go types and CRD schemas with their
+reviewed snapshots (`go_api_contract`, `compatibility_gate`, `stable_contract`).
+Review a reported difference before updating a snapshot; never regenerate a
+snapshot to silence a failure. Real API-server tests cover admission, typed
+read-back, status, field ownership and unknown-field rejection for every CRD.
 
-#81 must separately select the public field groups using completed capability
-evidence and real use. #82 still owns canonicalization/default/ownership goldens;
-#84 owns reusable cross-version and installed rollback fixtures. This inventory
-does not manufacture a predecessor release or certify downgrade compatibility.
+## Upgrading and rolling back
 
-The [1.0 graduation criteria and per-resource records](stable-graduation.md)
-and [second-provider contract review](stable-provider-review.md) remain
-unratified development inputs. Lifecycle APIs are excluded from the stable 1.0
-contract and disabled by default; see [ADR-011](architecture/decisions/ADR-011-experimental-lifecycle-authority.md).
+Helm does not update existing CRDs. Apply the reviewed CRDs before changing the
+operator image, keep a private backup of the CRDs, resources and provider
+configuration, and verify that existing resources remain readable and reconcile.
+
+Preserve object UIDs, owner references, approval bindings, provider ownership
+markers, rotation journals and recovery checkpoints. Clearing status or adding
+ownership markers to bypass a refusal is not a migration. An older image may not
+understand newer checkpoints: inspect in-flight operations first, and stop
+affected writers when their authority or pending state cannot be established.
+External Keycloak effects and runtime outputs do not roll back with the image.
+
+Security fixes target the latest patch of the latest public minor release; see
+[SECURITY.md](../SECURITY.md) and the [support window](support-window.md).
+Report real installations and upgrade paths with the
+[compatibility issue form](../.github/ISSUE_TEMPLATE/compatibility_evidence.yml),
+without credentials, hostnames or raw logs. Lifecycle APIs stay experimental and
+disabled by default; see [ADR-011](architecture/decisions/ADR-011-experimental-lifecycle-authority.md).
