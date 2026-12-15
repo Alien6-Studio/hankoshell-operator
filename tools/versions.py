@@ -208,6 +208,26 @@ def validate(data):
             raise ValueError("Missing or malformed reviewed fixture checksum")
 
 
+def check_workflow_step(step, path):
+    options = step.get("with", {})
+    if step.get("uses", "").startswith("actions/setup-go@") and (options.get("go-version-file") != "go.mod" or "go-version" in options):
+        raise ValueError("setup-go must consume go.mod in " + str(path))
+    if "build-args" in options and options["build-args"] != "VERSION=${{ steps.versions.outputs.version }}":
+        raise ValueError("OCI build version must come from versions.json")
+    if re.search(r"get\.helm\.sh/|oras/cmd/oras@v|--version\s+['\"]?\d", step.get("run", "")):
+        raise ValueError("Duplicated tool/release pin in " + str(path))
+
+
+def literal_assignment(statement, names):
+    if not (isinstance(statement, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in statement.targets)):
+        return False
+    try:
+        ast.literal_eval(statement.value)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
 def check_consumers(root):
     """Reject reintroduced literal overrides at workflow/build entry points."""
     import yaml
@@ -216,15 +236,7 @@ def check_consumers(root):
         workflow = yaml.safe_load(path.read_text())
         for job in workflow["jobs"].values():
             for step in job.get("steps", []):
-                options = step.get("with", {})
-                if step.get("uses", "").startswith("actions/setup-go@"):
-                    if options.get("go-version-file") != "go.mod" or "go-version" in options:
-                        raise ValueError("setup-go must consume go.mod in " + str(path))
-                if "build-args" in options and options["build-args"] != "VERSION=${{ steps.versions.outputs.version }}":
-                    raise ValueError("OCI build version must come from versions.json")
-                run = step.get("run", "")
-                if re.search(r"get\.helm\.sh/|oras/cmd/oras@v|--version\s+['\"]?\d", run):
-                    raise ValueError("Duplicated tool/release pin in " + str(path))
+                check_workflow_step(step, path)
     for filename in ("Dockerfile", "tools/bootstrap/install_cosign.sh"):
         contents = (root / filename).read_text()
         if "cosign_pins.sh" not in contents or re.search(r"\bgo get[^\n]*@v\d", contents):
@@ -243,13 +255,8 @@ def check_consumers(root):
         "tools/qualification/fixtures/workload_identity_probe.py": ("KEYCLOAK_IMAGES", "NODE_IMAGES", "BUILT_NODE", "NODE_BASE", "NODE_ARCHIVES"),
     }
     for filename, names in consumers.items():
-        for statement in ast.parse((root / filename).read_text()).body:
-            if isinstance(statement, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in statement.targets):
-                try:
-                    ast.literal_eval(statement.value)
-                except (ValueError, TypeError):
-                    continue
-                raise ValueError("Duplicated version/fixture literal in " + filename)
+        if any(literal_assignment(statement, names) for statement in ast.parse((root / filename).read_text()).body):
+            raise ValueError("Duplicated version/fixture literal in " + filename)
 
 
 def main():

@@ -359,6 +359,57 @@ def promote(registry, github, root, *, image_repository=IMAGE, chart_repository=
                     chart_repository=chart_repository, fresh_evidence=fresh_evidence)
 
 
+def check_release_metadata(release, tag, revision, version):
+    if (release["tag_name"] != tag or release["target_commitish"] != revision or release["name"] != "v" + version
+            or release["body"] != contract.notes(version) or release["prerelease"] is not ("-" in version)):
+        raise ValueError("Existing release metadata differs")
+
+
+def classify_release_assets(github, release, files, existing_assets, incomplete_assets):
+    for asset in github.assets(release):
+        if asset["name"] not in files or asset["name"] in existing_assets or asset["name"] in incomplete_assets:
+            raise ValueError("Unexpected release asset")
+        if release["draft"] and asset.get("state") == "starter" and asset.get("size") == 0:
+            incomplete_assets[asset["name"]] = asset
+            continue
+        if asset.get("state") != "uploaded" or asset.get("size") != files[asset["name"]].stat().st_size:
+            raise ValueError("Existing release asset is incomplete or has a conflicting size")
+        if hashlib.sha256(github.asset(asset)).hexdigest() != contract.security.sha256(files[asset["name"]]):
+            raise ValueError("Existing release asset differs")
+        existing_assets[asset["name"]] = asset
+
+
+def publish_chart(registry, chart, chart_repository, chart_tag):
+    registry.push_chart(chart, chart_repository)
+    if not matching_file(registry, chart_tag, chart):
+        raise ValueError("Chart publication was not acknowledged")
+
+
+def publish_catalog_metadata(registry, metadata_tag, path):
+    registry.push_file(metadata_tag, path,
+        "application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml",
+        "/dev/null:application/vnd.cncf.artifacthub.config.v1+yaml")
+    if not matching_file(registry, metadata_tag, path):
+        raise ValueError("Catalog metadata publication was not acknowledged")
+
+
+def upload_release_assets(github, release, files, existing_assets, incomplete_assets):
+    for name, path in sorted(files.items()):
+        if name in incomplete_assets:
+            # GitHub documents this empty starter state after a failed upload.
+            # No complete asset is ever deleted or clobbered. A lost DELETE
+            # acknowledgement is recovered by absence on the next preflight.
+            github.delete_incomplete(release, incomplete_assets[name])
+        if name not in existing_assets:
+            github.upload(release, path)
+    # Read back all assets; a lost acknowledgement is recoverable on retry.
+    assets = github.assets(release)
+    if {asset["name"] for asset in assets} != set(files) or len(assets) != len(files):
+        raise ValueError("Incomplete release assets")
+    if any(hashlib.sha256(github.asset(asset)).hexdigest() != contract.security.sha256(files[asset["name"]]) for asset in assets):
+        raise ValueError("Release asset upload changed content")
+
+
 def _promote(registry, github, root, *, image_repository, chart_repository, fresh_evidence):
     record = verify_checkpoint(root, contract.VERSION, json.loads((root / CHECKPOINT_JSON).read_text())["revision"])
     # A historical signed report is not a current security gate. Every attempt
@@ -383,20 +434,8 @@ def _promote(registry, github, root, *, image_repository, chart_repository, fres
     existing_assets = {}
     incomplete_assets = {}
     if release:
-        if (release["tag_name"] != tag or release["target_commitish"] != record["revision"] or release["name"] != "v" + version
-                or release["body"] != contract.notes(version) or release["prerelease"] is not ("-" in version)):
-            raise ValueError("Existing release metadata differs")
-        for asset in github.assets(release):
-            if asset["name"] not in files or asset["name"] in existing_assets or asset["name"] in incomplete_assets:
-                raise ValueError("Unexpected release asset")
-            if release["draft"] and asset.get("state") == "starter" and asset.get("size") == 0:
-                incomplete_assets[asset["name"]] = asset
-                continue
-            if asset.get("state") != "uploaded" or asset.get("size") != files[asset["name"]].stat().st_size:
-                raise ValueError("Existing release asset is incomplete or has a conflicting size")
-            if hashlib.sha256(github.asset(asset)).hexdigest() != contract.security.sha256(files[asset["name"]]):
-                raise ValueError("Existing release asset differs")
-            existing_assets[asset["name"]] = asset
+        check_release_metadata(release, tag, record["revision"], version)
+        classify_release_assets(github, release, files, existing_assets, incomplete_assets)
         if not release["draft"]:
             if set(existing_assets) != set(files) or not (existing_image and chart_exists and metadata_exists):
                 raise ValueError("A published release is incomplete; automatic mutation is forbidden")
@@ -406,31 +445,12 @@ def _promote(registry, github, root, *, image_repository, chart_repository, fres
     if registry.resolve(image_tag) != digest:
         raise ValueError("Image promotion did not retain the scanned digest")
     if not chart_exists:
-        registry.push_chart(chart, chart_repository)
-        if not matching_file(registry, chart_tag, chart):
-            raise ValueError("Chart publication was not acknowledged")
+        publish_chart(registry, chart, chart_repository, chart_tag)
     if not metadata_exists:
-        registry.push_file(metadata_tag, dist / ARTIFACTHUB_REPO_YML,
-            "application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml",
-            "/dev/null:application/vnd.cncf.artifacthub.config.v1+yaml")
-        if not matching_file(registry, metadata_tag, dist / ARTIFACTHUB_REPO_YML):
-            raise ValueError("Catalog metadata publication was not acknowledged")
+        publish_catalog_metadata(registry, metadata_tag, dist / ARTIFACTHUB_REPO_YML)
     if release is None:
         release = github.create(tag, record["revision"], contract.notes(version))
-    for name, path in sorted(files.items()):
-        if name in incomplete_assets:
-            # GitHub documents this empty starter state after a failed upload.
-            # No complete asset is ever deleted or clobbered. A lost DELETE
-            # acknowledgement is recovered by absence on the next preflight.
-            github.delete_incomplete(release, incomplete_assets[name])
-        if name not in existing_assets:
-            github.upload(release, path)
-    # Read back all assets; a lost acknowledgement is recoverable on retry.
-    assets = github.assets(release)
-    if {asset["name"] for asset in assets} != set(files) or len(assets) != len(files):
-        raise ValueError("Incomplete release assets")
-    if any(hashlib.sha256(github.asset(asset)).hexdigest() != contract.security.sha256(files[asset["name"]]) for asset in assets):
-        raise ValueError("Release asset upload changed content")
+    upload_release_assets(github, release, files, existing_assets, incomplete_assets)
 
 
 def restore_checkpoint(registry, reference, args):
