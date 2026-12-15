@@ -223,61 +223,77 @@ class Portable(installed.Installed):
             raise ValueError("Native fixture read-back exceeds its budget")
         return json.loads(data)
 
+    def native_realm(self, fixture, spec, value, base):
+        return self.api("GET", base)["displayName"] == spec["displayName"]
+
+    def native_profile(self, fixture, spec, value, base):
+        return bool(value["status"].get("policyHash"))
+
+    def native_client(self, fixture, spec, value, base):
+        client = self.client("portable", spec["clientID"])
+        valid = client["enabled"] is True
+        if spec.get("protocol") == "saml":
+            valid = valid and client["protocol"] == "saml" and client["attributes"].get("saml.assertion.signature") == "true"
+        else:
+            valid = valid and client["protocol"] == "openid-connect" and client["publicClient"] == (spec.get("type") == "spa")
+            if spec.get("redirectURIs"):
+                valid = valid and sorted(client["redirectUris"]) == sorted(spec["redirectURIs"])
+            if fixture["manifest"]["kind"] == "HankoServiceAccount":
+                valid = valid and client["serviceAccountsEnabled"] is True
+            if not client["publicClient"]:
+                credential = self.api("GET", base + "/clients/" + client["id"] + "/client-secret")["value"]
+                self.sensitive.append(credential)
+        if fixture["name"] == "native-extension":
+            valid = valid and client["attributes"].get("pkce.code.challenge.method") == "S256"
+        return valid
+
+    def native_role(self, fixture, spec, value, base):
+        role = self.api("GET", base + "/roles/" + spec["name"])
+        valid = role["name"] == spec["name"] and role.get("description", "") == spec.get("description", "")
+        if spec.get("composites"):
+            valid = valid and sorted(r["name"] for r in self.api("GET", base + "/roles/" + spec["name"] + "/composites")) == sorted(spec["composites"])
+        return valid
+
+    def native_organization(self, fixture, spec, value, base):
+        group = self.api("GET", base + "/groups/" + value["status"]["groupID"])
+        return bool(group["id"]) and spec["roles"] == [r["name"] for r in self.api("GET", base + "/groups/" + group["id"] + "/role-mappings/realm")]
+
+    def native_resource_server(self, fixture, spec, value, base):
+        client = self.client("portable", "portable-m2m")
+        authz = base + "/clients/" + client["id"] + "/authz/resource-server"
+        return (client["authorizationServicesEnabled"] is True
+            and "read" in [item["name"] for item in self.api("GET", authz + "/scope")]
+            and "document" in [item["name"] for item in self.api("GET", authz + "/resource")]
+            and "read-document" in [item["name"] for item in self.api("GET", authz + "/permission")])
+
+    def native_workload_trust(self, fixture, spec, value, base):
+        trust = self.api("GET", base + "/identity-provider/instances/" + spec["keycloakAlias"])
+        return (trust["providerId"] == "kubernetes" and trust["config"]["fedClientAssertionMaxExp"] == "600"
+            and trust["config"]["hanko.sh/workload-trust-owner"] == value["metadata"]["uid"]
+            and value["status"].get("observationComplete") is True)
+
+    NATIVE_OBSERVATIONS = {"HankoRealm": native_realm, "HankoIAMProfile": native_profile, "HankoApplication": native_client,
+                           "HankoServiceAccount": native_client, "HankoRole": native_role, "HankoOrganization": native_organization,
+                           "HankoResourceServer": native_resource_server, "HankoWorkloadTrust": native_workload_trust}
+
+    def authentik_observation(self, fixture, spec, value):
+        providers = self.auth_api("/api/v3/providers/oauth2/?client_id=" + spec["clientID"])["results"]
+        self.record("authentik_" + fixture["name"] + "_native_readback", len(providers) == 1 and providers[0]["client_id"] == spec["clientID"]
+            and providers[0]["client_type"] == ("public" if spec["type"] == "spa" else "confidential")
+            and sorted(entry["url"] for entry in providers[0]["redirect_uris"]) == sorted(spec["redirectURIs"]))
+        self.record("authentik_" + fixture["name"] + "_explicit_capability_limits", all(value["status"].get("capabilities", {}).get(key) is False
+            for key in ("saml", "samlACS", "samlAssertionSigning", "samlResponseSigning", "samlMetadata", "clientRoles", "protocolMappers"))
+            and any(c.get("type") == "Operational" and c.get("status") == "False" and c.get("reason") == "CredentialBindingUnsupported"
+                    for c in value["status"].get("conditions", [])))
+
     def native_observation(self, fixture, provider, value):
         spec, kind = fixture["manifest"]["spec"], fixture["manifest"]["kind"]
         if provider == "authentik":
-            providers = self.auth_api("/api/v3/providers/oauth2/?client_id=" + spec["clientID"])["results"]
-            self.record("authentik_" + fixture["name"] + "_native_readback", len(providers) == 1 and providers[0]["client_id"] == spec["clientID"]
-                and providers[0]["client_type"] == ("public" if spec["type"] == "spa" else "confidential")
-                and sorted(entry["url"] for entry in providers[0]["redirect_uris"]) == sorted(spec["redirectURIs"]))
-            self.record("authentik_" + fixture["name"] + "_explicit_capability_limits", all(value["status"].get("capabilities", {}).get(key) is False
-                for key in ("saml", "samlACS", "samlAssertionSigning", "samlResponseSigning", "samlMetadata", "clientRoles", "protocolMappers"))
-                and any(c.get("type") == "Operational" and c.get("status") == "False" and c.get("reason") == "CredentialBindingUnsupported"
-                        for c in value["status"].get("conditions", [])))
+            self.authentik_observation(fixture, spec, value)
             return
-        base = "/admin/realms/portable"
-        if kind == "HankoRealm":
-            valid = self.api("GET", base)["displayName"] == spec["displayName"]
-        elif kind == "HankoIAMProfile":
-            valid = bool(value["status"].get("policyHash"))
-        elif kind in ("HankoApplication", "HankoServiceAccount"):
-            client = self.client("portable", spec["clientID"])
-            valid = client["enabled"] is True
-            if spec.get("protocol") == "saml":
-                valid = valid and client["protocol"] == "saml" and client["attributes"].get("saml.assertion.signature") == "true"
-            else:
-                valid = valid and client["protocol"] == "openid-connect" and client["publicClient"] == (spec.get("type") == "spa")
-                if spec.get("redirectURIs"):
-                    valid = valid and sorted(client["redirectUris"]) == sorted(spec["redirectURIs"])
-                if kind == "HankoServiceAccount":
-                    valid = valid and client["serviceAccountsEnabled"] is True
-                if not client["publicClient"]:
-                    credential = self.api("GET", base + "/clients/" + client["id"] + "/client-secret")["value"]
-                    self.sensitive.append(credential)
-            if fixture["name"] == "native-extension":
-                valid = valid and client["attributes"].get("pkce.code.challenge.method") == "S256"
-        elif kind == "HankoRole":
-            role = self.api("GET", base + "/roles/" + spec["name"])
-            valid = role["name"] == spec["name"] and role.get("description", "") == spec.get("description", "")
-            if spec.get("composites"):
-                valid = valid and sorted(r["name"] for r in self.api("GET", base + "/roles/" + spec["name"] + "/composites")) == sorted(spec["composites"])
-        elif kind == "HankoOrganization":
-            group = self.api("GET", base + "/groups/" + value["status"]["groupID"])
-            valid = bool(group["id"]) and spec["roles"] == [r["name"] for r in self.api("GET", base + "/groups/" + group["id"] + "/role-mappings/realm")]
-        elif kind == "HankoResourceServer":
-            client = self.client("portable", "portable-m2m")
-            authz = base + "/clients/" + client["id"] + "/authz/resource-server"
-            valid = (client["authorizationServicesEnabled"] is True
-                and "read" in [item["name"] for item in self.api("GET", authz + "/scope")]
-                and "document" in [item["name"] for item in self.api("GET", authz + "/resource")]
-                and "read-document" in [item["name"] for item in self.api("GET", authz + "/permission")])
-        elif kind == "HankoWorkloadTrust":
-            trust = self.api("GET", base + "/identity-provider/instances/" + spec["keycloakAlias"])
-            valid = (trust["providerId"] == "kubernetes" and trust["config"]["fedClientAssertionMaxExp"] == "600"
-                and trust["config"]["hanko.sh/workload-trust-owner"] == value["metadata"]["uid"]
-                and value["status"].get("observationComplete") is True)
-        else:
+        if kind not in self.NATIVE_OBSERVATIONS:
             raise ValueError("Unassigned native portable observation")
+        valid = self.NATIVE_OBSERVATIONS[kind](self, fixture, spec, value, "/admin/realms/portable")
         suffix = "_local_validation" if kind == "HankoIAMProfile" else "_native_readback"
         self.record("keycloak_" + fixture["name"] + suffix, valid)
 
