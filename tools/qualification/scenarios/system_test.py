@@ -812,8 +812,8 @@ class System:
         if self.api("GET", "/admin/realms/managed/clients?" + urlencode({"clientId": entity})):
             raise ValueError("SAML finalizer left owned client behind")
 
-    def ownership_adoption(self):
-        """Qualify import, acquisition, explicit Manage, repair and cleanup."""
+    def adoption_fixtures(self):
+        """Seed a read-only inventory source plus unmanaged leaves, then import them."""
         self.approve_sensitive_writes([{"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoServiceAccount", "metadata": {"namespace": "auth"}, "spec": {"clientID": "system-adopt-m2m"}}])
         reader_secret = secrets.token_hex(32)
         credential = secrets.token_hex(32)
@@ -864,113 +864,151 @@ class System:
         self.kubectl("label", "hankorealm", "managed", "-n", "auth", "hanko.sh/imported-by=leaf-inventory", "--overwrite")
         wait("external realm Observe boundary", lambda: not self.get("hankorealm", "managed")["metadata"].get("finalizers") and any(
             c.get("reason") == "Observed" for c in self.get("hankorealm", "managed").get("status", {}).get("conditions", [])))
-        realm_before = self.api("GET", base)
+        return {"base": base, "path": path, "credential": credential, "before": before,
+                "role_before": role_before, "role_composites_before": role_composites_before,
+                "foreign_composite": foreign_composite, "realm_before": self.api("GET", base)}
 
-        def imported(kind, field, value):
-            items = json.loads(self.kubectl("get", kind, "-n", "auth", "-o", "json"))["items"]
-            matches = [item for item in items if item["spec"].get(field) == value
-                       and item["metadata"].get("labels", {}).get(HANKO_SH_IMPORTED_BY) == "leaf-inventory"]
-            return matches[0] if len(matches) == 1 else None
+    def imported_leaf(self, kind, field, value):
+        items = json.loads(self.kubectl("get", kind, "-n", "auth", "-o", "json"))["items"]
+        matches = [item for item in items if item["spec"].get(field) == value
+                   and item["metadata"].get("labels", {}).get(HANKO_SH_IMPORTED_BY) == "leaf-inventory"]
+        return matches[0] if len(matches) == 1 else None
 
-        pairs = (("hankoserviceaccount", "clientID", "system-adopt-m2m", before),
-                 ("hankorole", "name", "system-adopt-role", role_before))
+    def adoption_candidate(self, kind, field, value):
+        imported = self.imported_leaf
+        wait("imported lossless leaf candidate", lambda: imported(kind, field, value) is not None and
+             imported(kind, field, value).get("status", {}).get("adoptionCandidate", {}).get("approvable") is True)
+        target = imported(kind, field, value)
+        name = target["metadata"]["name"]
+        previous_observation = target.get("status", {}).get("lastReconciled")
+        self.kubectl("annotate", kind, name, "-n", "auth", "hanko.sh/reconcile-request=" + str(time.time_ns()))
+        wait("fresh installed leaf observation", lambda: self.get(kind, name).get("status", {}).get("lastReconciled") not in (None, previous_observation)
+             and self.get(kind, name).get("status", {}).get("adoptionCandidate", {}).get("approvable") is True)
+        target = self.get(kind, name)
+        if target["spec"].get("mode") != "Observe" or target["metadata"].get("finalizers"):
+            raise ValueError("Import acquired semantic or destructive authority")
+        return target
+
+    def await_adoption_receipt(self, kind, name, candidate):
+        try:
+            wait("installed ownership receipt", lambda: self.get(kind, name).get("status", {}).get("adoptionReceipt", {}).get("state") == "Verified")
+        except RuntimeError:
+            status = self.get(kind, name).get("status", {})
+            observed = status.get("adoptionCandidate", {})
+            print(json.dumps({"kind": kind, "name": name, "approvedHash": candidate["candidateHash"],
+                              "currentHash": observed.get("candidateHash"), "complete": observed.get("complete"),
+                              "approvable": observed.get("approvable"), "receiptState": status.get("adoptionReceipt", {}).get("state"),
+                              "conditions": [{"type": c.get("type"), "reason": c.get("reason")} for c in status.get("conditions", [])][:32],
+                              "findings": [f.get("code") for f in observed.get("findings", [])][:32]}), flush=True)
+            raise
+
+    def adopted_native(self, kind, value, base):
+        return self.client("managed", value) if kind == "hankoserviceaccount" else self.api("GET", base + ROLES_2 + value)
+
+    def check_adoption_envelope(self, kind, current, adopted, uid, candidate):
+        attrs = current.get("attributes", {})
+        receipt_value = attrs.pop(HANKO_SH_ADOPTION_RECEIPT, None)
+        if kind == "hankorole":
+            if attrs.pop(HANKO_SH_ROLE_OWNER, None) != [uid] or not isinstance(receipt_value, list) or len(receipt_value) != 1:
+                raise ValueError("Installed role ownership envelope differs")
+            receipt_value = receipt_value[0]
+        elif attrs.pop("hanko.sh/client-owner-kind", None) != "HankoServiceAccount" or attrs.pop("hanko.sh/client-owner-uid", None) != uid:
+            raise ValueError("Installed M2M ownership envelope differs")
+        if json.loads(receipt_value) != {"contractVersion": "hanko.sh/adoption-contract/v1alpha1",
+                                       "targetKind": adopted["kind"], "targetUID": uid, "candidateHash": candidate["candidateHash"]}:
+            raise ValueError("Installed receipt does not bind the reviewed candidate")
+
+    def check_lossless_acquisition(self, kind, current, original, adopted, uid, ctx):
+        for document in (current, original):
+            document.pop("access", None)
+            document.pop("secret", None)
+            if not document.get("attributes"):
+                document.pop("attributes", None)
+        if current != original or adopted["metadata"].get("finalizers") or adopted["status"].get("secretRef"):
+            raise ValueError("Ownership acquisition changed leaf semantics or acquired a Secret/finalizer")
+        for secret in json.loads(self.kubectl("get", "secrets", "-n", "auth", "-o", "json"))["items"]:
+            if any(ref.get("uid") == uid for ref in secret.get("metadata", {}).get("ownerReferences", [])):
+                raise ValueError("Observe ownership acquisition projected credentials")
+        if kind == "hankoserviceaccount" and self.api("GET", ctx["path"] + "/client-secret")["value"] != ctx["credential"]:
+            raise ValueError("Installed acquisition rotated the provider credential")
+
+    def explicit_adopted_manage(self, kind, name, value, original, base):
+        self.kubectl("patch", kind, name, "-n", "auth", TYPE_MERGE, "-p", '{"spec":{"mode":"Manage"}}')
+        # The import latch retains Observe even when spec says Manage.
+        time.sleep(2)
+        if self.get(kind, name)["metadata"].get("finalizers"):
+            raise ValueError("Imported latch allowed destructive authority")
+        self.kubectl("label", kind, name, "-n", "auth", "hanko.sh/imported-by-")
+        self.kubectl("annotate", kind, name, "-n", "auth", "hanko.sh/adoption-source-", "hanko.sh/adoption-contract-", "hanko.sh/adoption-candidate-")
+        wait("explicit adopted Manage", lambda: self.get(kind, name)["metadata"].get("finalizers") and self.ready(kind, name))
+        current = self.adopted_native(kind, value, base)
+        if current["id"] != original["id"] or current.get("attributes", {}).get("locale") != ("en" if kind == "hankoserviceaccount" else ["fr"]):
+            raise ValueError("Adopted Manage lost native metadata or replaced UUID")
+        return current
+
+    def adopted_service_recovery(self, kind, name, value, ctx):
+        base = ctx["base"]
+        wait("adopted service native-field repair", lambda: self.client("managed", value).get("attributes", {}).get("locale") == "fr" and self.ready(kind, name))
+        reference = self.get(kind, name)["status"]["secretRef"]["secretRef"]
+        if base64.b64decode(self.get("secret", reference["name"])["data"][reference["key"]]).decode() != ctx["credential"]:
+            raise ValueError("Post-Manage recovery changed the service credential")
+        self.kubectl("delete", kind, name, "-n", "auth", WAIT_TRUE, TIMEOUT_120S)
+        if self.api("GET", base + "/clients?" + urlencode({"clientId": value})):
+            raise ValueError("Safe adopted client cleanup left its owned node")
+
+    def adopted_role_recovery(self, kind, name, value, original, ctx):
+        base = ctx["base"]
+        wait("adopted role drift repair", lambda: self.api("GET", base + ROLES_2 + value).get("description") == "Reviewed leaf" and self.role_reconciled(name))
+        if (self.api("GET", base + ROLES_2 + value + "/composites") != ctx["role_composites_before"] or
+                self.api("GET", base + "/roles/system-foreign-composite") != ctx["foreign_composite"]):
+            raise ValueError("Adopted role lost its foreign composite")
+        self.kubectl("delete", kind, name, "-n", "auth", WAIT_FALSE)
+        wait("adopted role unproven cleanup refusal", lambda: self.cleanup_conflict(kind, name))
+        self.api("GET", base + ROLES_2 + value)
+        # Explicit Observe withdraws provider deletion consent.
+        self.kubectl("patch", kind, name, "-n", "auth", TYPE_MERGE, "-p", '{"spec":{"mode":"Observe"}}')
+        wait("Observe releases adopted role finalizer", lambda: not self.exists(kind, name))
+        if self.api("GET", base + ROLES_2 + value)["id"] != original["id"]:
+            raise ValueError("Observe removed or replaced the adopted role")
+
+    def adopt_leaf(self, ctx, kind, field, value, original):
+        base = ctx["base"]
+        target = self.adoption_candidate(kind, field, value)
+        name, uid = target["metadata"]["name"], target["metadata"]["uid"]
+        candidate = target["status"]["adoptionCandidate"]
+        self.kubectl("annotate", kind, name, "-n", "auth",
+                     "hanko.sh/adoption-source=inventory-source",
+                     "hanko.sh/adoption-contract=hanko.sh/adoption-contract/v1alpha1",
+                     "hanko.sh/adoption-candidate=" + candidate["candidateHash"])
+        self.await_adoption_receipt(kind, name, candidate)
+        adopted = self.get(kind, name)
+        current = self.adopted_native(kind, value, base)
+        self.check_adoption_envelope(kind, current, adopted, uid, candidate)
+        self.check_lossless_acquisition(kind, current, original, adopted, uid, ctx)
+        current = self.explicit_adopted_manage(kind, name, value, original, base)
+        # Lose status, then restart the real manager. The provider receipt
+        # must remain the only ownership checkpoint.
+        self.kubectl("patch", kind, name, "-n", "auth", SUBRESOURCE_STATUS, TYPE_MERGE, "-p", NULL_STATUS)
+        if kind == "hankorole":
+            current["description"] = "Drift"
+            self.api("PUT", base + ROLES_2 + value, current)
+        else:
+            self.kubectl("patch", kind, name, "-n", "auth", TYPE_MERGE, "-p", '{"spec":{"attributes":{"locale":"fr"}}}')
+        self.kubectl("rollout", "restart", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth")
+        self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_120S)
+        if kind == "hankoserviceaccount":
+            self.adopted_service_recovery(kind, name, value, ctx)
+        else:
+            self.adopted_role_recovery(kind, name, value, original, ctx)
+
+    def ownership_adoption(self):
+        """Qualify import, acquisition, explicit Manage, repair and cleanup."""
+        ctx = self.adoption_fixtures()
+        pairs = (("hankoserviceaccount", "clientID", "system-adopt-m2m", ctx["before"]),
+                 ("hankorole", "name", "system-adopt-role", ctx["role_before"]))
         for kind, field, value, original in pairs:
-            wait("imported lossless leaf candidate", lambda kind=kind, field=field, value=value: imported(kind, field, value) is not None and
-                 imported(kind, field, value).get("status", {}).get("adoptionCandidate", {}).get("approvable") is True)
-            target = imported(kind, field, value)
-            name, uid = target["metadata"]["name"], target["metadata"]["uid"]
-            previous_observation = target.get("status", {}).get("lastReconciled")
-            self.kubectl("annotate", kind, name, "-n", "auth", "hanko.sh/reconcile-request=" + str(time.time_ns()))
-            wait("fresh installed leaf observation", lambda kind=kind, name=name, previous_observation=previous_observation: self.get(kind, name).get("status", {}).get("lastReconciled") not in (None, previous_observation)
-                 and self.get(kind, name).get("status", {}).get("adoptionCandidate", {}).get("approvable") is True)
-            target = self.get(kind, name)
-            candidate = target["status"]["adoptionCandidate"]
-            if target["spec"].get("mode") != "Observe" or target["metadata"].get("finalizers"):
-                raise ValueError("Import acquired semantic or destructive authority")
-            self.kubectl("annotate", kind, name, "-n", "auth",
-                         "hanko.sh/adoption-source=inventory-source",
-                         "hanko.sh/adoption-contract=hanko.sh/adoption-contract/v1alpha1",
-                         "hanko.sh/adoption-candidate=" + candidate["candidateHash"])
-            try:
-                wait("installed ownership receipt", lambda kind=kind, name=name: self.get(kind, name).get("status", {}).get("adoptionReceipt", {}).get("state") == "Verified")
-            except RuntimeError:
-                status = self.get(kind, name).get("status", {})
-                observed = status.get("adoptionCandidate", {})
-                print(json.dumps({"kind": kind, "name": name, "approvedHash": candidate["candidateHash"],
-                                  "currentHash": observed.get("candidateHash"), "complete": observed.get("complete"),
-                                  "approvable": observed.get("approvable"), "receiptState": status.get("adoptionReceipt", {}).get("state"),
-                                  "conditions": [{"type": c.get("type"), "reason": c.get("reason")} for c in status.get("conditions", [])][:32],
-                                  "findings": [f.get("code") for f in observed.get("findings", [])][:32]}), flush=True)
-                raise
-            adopted = self.get(kind, name)
-            current = self.client("managed", value) if kind == "hankoserviceaccount" else self.api("GET", base + ROLES_2 + value)
-            attrs = current.get("attributes", {})
-            receipt_value = attrs.pop(HANKO_SH_ADOPTION_RECEIPT, None)
-            if kind == "hankorole":
-                if attrs.pop(HANKO_SH_ROLE_OWNER, None) != [uid] or not isinstance(receipt_value, list) or len(receipt_value) != 1:
-                    raise ValueError("Installed role ownership envelope differs")
-                receipt_value = receipt_value[0]
-            elif attrs.pop("hanko.sh/client-owner-kind", None) != "HankoServiceAccount" or attrs.pop("hanko.sh/client-owner-uid", None) != uid:
-                raise ValueError("Installed M2M ownership envelope differs")
-            if json.loads(receipt_value) != {"contractVersion": "hanko.sh/adoption-contract/v1alpha1",
-                                           "targetKind": adopted["kind"], "targetUID": uid, "candidateHash": candidate["candidateHash"]}:
-                raise ValueError("Installed receipt does not bind the reviewed candidate")
-            for document in (current, original):
-                document.pop("access", None)
-                document.pop("secret", None)
-                if not document.get("attributes"):
-                    document.pop("attributes", None)
-            if current != original or adopted["metadata"].get("finalizers") or adopted["status"].get("secretRef"):
-                raise ValueError("Ownership acquisition changed leaf semantics or acquired a Secret/finalizer")
-            for secret in json.loads(self.kubectl("get", "secrets", "-n", "auth", "-o", "json"))["items"]:
-                if any(ref.get("uid") == uid for ref in secret.get("metadata", {}).get("ownerReferences", [])):
-                    raise ValueError("Observe ownership acquisition projected credentials")
-            if kind == "hankoserviceaccount":
-                if self.api("GET", path + "/client-secret")["value"] != credential:
-                    raise ValueError("Installed acquisition rotated the provider credential")
-            self.kubectl("patch", kind, name, "-n", "auth", TYPE_MERGE, "-p", '{"spec":{"mode":"Manage"}}')
-            # The import latch retains Observe even when spec says Manage.
-            time.sleep(2)
-            if self.get(kind, name)["metadata"].get("finalizers"):
-                raise ValueError("Imported latch allowed destructive authority")
-            self.kubectl("label", kind, name, "-n", "auth", "hanko.sh/imported-by-")
-            self.kubectl("annotate", kind, name, "-n", "auth", "hanko.sh/adoption-source-", "hanko.sh/adoption-contract-", "hanko.sh/adoption-candidate-")
-            wait("explicit adopted Manage", lambda kind=kind, name=name: self.get(kind, name)["metadata"].get("finalizers") and self.ready(kind, name))
-            current = self.client("managed", value) if kind == "hankoserviceaccount" else self.api("GET", base + ROLES_2 + value)
-            if current["id"] != original["id"] or current.get("attributes", {}).get("locale") != ("en" if kind == "hankoserviceaccount" else ["fr"]):
-                raise ValueError("Adopted Manage lost native metadata or replaced UUID")
-            # Lose status, then restart the real manager. The provider receipt
-            # must remain the only ownership checkpoint.
-            self.kubectl("patch", kind, name, "-n", "auth", SUBRESOURCE_STATUS, TYPE_MERGE, "-p", NULL_STATUS)
-            if kind == "hankorole":
-                current["description"] = "Drift"
-                self.api("PUT", base + ROLES_2 + value, current)
-            else:
-                self.kubectl("patch", kind, name, "-n", "auth", TYPE_MERGE, "-p", '{"spec":{"attributes":{"locale":"fr"}}}')
-            self.kubectl("rollout", "restart", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth")
-            self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_120S)
-            if kind == "hankoserviceaccount":
-                wait("adopted service native-field repair", lambda value=value, kind=kind, name=name: self.client("managed", value).get("attributes", {}).get("locale") == "fr" and self.ready(kind, name))
-                reference = self.get(kind, name)["status"]["secretRef"]["secretRef"]
-                if base64.b64decode(self.get("secret", reference["name"])["data"][reference["key"]]).decode() != credential:
-                    raise ValueError("Post-Manage recovery changed the service credential")
-                self.kubectl("delete", kind, name, "-n", "auth", WAIT_TRUE, TIMEOUT_120S)
-                if self.api("GET", base + "/clients?" + urlencode({"clientId": value})):
-                    raise ValueError("Safe adopted client cleanup left its owned node")
-            else:
-                wait("adopted role drift repair", lambda value=value, name=name: self.api("GET", base + ROLES_2 + value).get("description") == "Reviewed leaf" and self.role_reconciled(name))
-                if (self.api("GET", base + ROLES_2 + value + "/composites") != role_composites_before or
-                        self.api("GET", base + "/roles/system-foreign-composite") != foreign_composite):
-                    raise ValueError("Adopted role lost its foreign composite")
-                self.kubectl("delete", kind, name, "-n", "auth", WAIT_FALSE)
-                wait("adopted role unproven cleanup refusal", lambda kind=kind, name=name: self.cleanup_conflict(kind, name))
-                self.api("GET", base + ROLES_2 + value)
-                # Explicit Observe withdraws provider deletion consent.
-                self.kubectl("patch", kind, name, "-n", "auth", TYPE_MERGE, "-p", '{"spec":{"mode":"Observe"}}')
-                wait("Observe releases adopted role finalizer", lambda kind=kind, name=name: not self.exists(kind, name))
-                if self.api("GET", base + ROLES_2 + value)["id"] != original["id"]:
-                    raise ValueError("Observe removed or replaced the adopted role")
-        if self.api("GET", base) != realm_before or self.get("hankorealm", "managed")["metadata"].get("finalizers"):
+            self.adopt_leaf(ctx, kind, field, value, original)
+        if self.api("GET", ctx["base"]) != ctx["realm_before"] or self.get("hankorealm", "managed")["metadata"].get("finalizers"):
             raise ValueError("Child Manage acquired or changed the external realm")
         self.kubectl("label", "hankorealm", "managed", "-n", "auth", "hanko.sh/imported-by-")
         self.kubectl("delete", "hankoimport", "leaf-inventory", "-n", "auth", WAIT_TRUE, TIMEOUT_30S)

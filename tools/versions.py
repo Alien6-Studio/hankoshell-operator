@@ -228,8 +228,7 @@ def literal_assignment(statement, names):
     return True
 
 
-def check_consumers(root):
-    """Reject reintroduced literal overrides at workflow/build entry points."""
+def check_workflows(root):
     import yaml
 
     for path in (root / ".github/workflows").glob("*.yml"):
@@ -237,6 +236,11 @@ def check_consumers(root):
         for job in workflow["jobs"].values():
             for step in job.get("steps", []):
                 check_workflow_step(step, path)
+
+
+def check_consumers(root):
+    """Reject reintroduced literal overrides at workflow/build entry points."""
+    check_workflows(root)
     for filename in ("Dockerfile", "tools/bootstrap/install_cosign.sh"):
         contents = (root / filename).read_text()
         if "cosign_pins.sh" not in contents or re.search(r"\bgo get[^\n]*@v\d", contents):
