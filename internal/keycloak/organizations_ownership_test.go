@@ -11,7 +11,7 @@ import (
 const (
 	ozList = "GET /admin/realms/acme/organizations?first=0&max=100"
 	ozOrg  = "/admin/realms/acme/organizations/org-1"
-	ozIdPs = ozOrg + "/identity-providers"
+	ozIDPs = ozOrg + "/identity-providers"
 )
 
 var ozMarker = map[string][]string{"hanko.sh/organization-uid": {"uid-1"}}
@@ -109,25 +109,25 @@ func TestDeleteOrganizationRefusal(t *testing.T) {
 
 func TestOrganizationIdentityProviderAdditiveAndRefusals(t *testing.T) {
 	fake, client := newRouteFake(t, map[string]routeReply{
-		"GET " + ozIdPs:  {body: `[{"alias":"foreign"}]`},
-		"POST " + ozIdPs: {status: http.StatusNoContent},
+		"GET " + ozIDPs:  {body: `[{"alias":"foreign"}]`},
+		"POST " + ozIDPs: {status: http.StatusNoContent},
 	})
 	ctx := context.Background()
 	if err := client.EnsureOrganizationIdentityProviderAdditive(ctx, "acme", "org-1", "corp"); err != nil {
 		t.Fatal(err)
 	}
-	if fake.called("DELETE "+ozIdPs+"/foreign") || fake.bodies["POST "+ozIdPs] != "corp" {
+	if fake.called("DELETE "+ozIDPs+"/foreign") || fake.bodies["POST "+ozIDPs] != "corp" {
 		t.Fatalf("calls = %v", fake.calls)
 	}
-	fake.routes["POST "+ozIdPs] = routeReply{status: http.StatusConflict}
+	fake.routes["POST "+ozIDPs] = routeReply{status: http.StatusConflict}
 	if err := client.EnsureOrganizationIdentityProviderAdditive(ctx, "acme", "org-1", "corp"); err == nil {
 		t.Fatal("refused link accepted")
 	}
-	fake.routes["DELETE "+ozIdPs+"/foreign"] = routeReply{status: http.StatusForbidden}
+	fake.routes["DELETE "+ozIDPs+"/foreign"] = routeReply{status: http.StatusForbidden}
 	if err := client.EnsureOrganizationIdentityProvider(ctx, "acme", "org-1", "corp"); err == nil {
 		t.Fatal("refused unlink accepted")
 	}
-	delete(fake.routes, "GET "+ozIdPs)
+	delete(fake.routes, "GET "+ozIDPs)
 	if err := client.EnsureOrganizationIdentityProvider(ctx, "acme", "org-1", "corp"); err == nil {
 		t.Fatal("unreadable links accepted")
 	}

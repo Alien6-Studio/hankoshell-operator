@@ -23,7 +23,7 @@ func TestProtocolMapperObservation(t *testing.T) {
 	if o.Complete || len(o.Mappers) != 2 || o.Mappers[0].Name != "opaque" {
 		t.Fatalf("observed = %+v", o)
 	}
-	if o.Mappers[0].Config != nil && len(o.Mappers[0].Config) != 0 {
+	if len(o.Mappers[0].Config) != 0 {
 		t.Fatalf("opaque config kept: %v", o.Mappers[0].Config)
 	}
 	owned := o.Mappers[1]
