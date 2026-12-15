@@ -34,12 +34,12 @@ func TestTokenClaimSourceCount(t *testing.T) {
 
 func TestProtocolMapperForClientRealmRoles(t *testing.T) {
 	claim := hankoshv1alpha1.ApplicationTokenClaim{
-		Name:            "trunx-roles",
-		Claim:           "trunx_roles",
+		Name:            "demo-roles",
+		Claim:           "demo_roles",
 		RealmRoles:      true,
-		RealmRolePrefix: "trunx-",
+		RealmRolePrefix: "demo-",
 	}
-	mapper, err := protocolMapperForClient("trunx", "trunx-dashboard", claim)
+	mapper, err := protocolMapperForClient("demo", "demo-dashboard", claim)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -49,16 +49,16 @@ func TestProtocolMapperForClientRealmRoles(t *testing.T) {
 	if mapper.Protocol != "openid-connect" {
 		t.Errorf("protocol = %q, want openid-connect", mapper.Protocol)
 	}
-	if mapper.Config["claim.name"] != "trunx_roles" {
-		t.Errorf("claim.name = %q, want trunx_roles", mapper.Config["claim.name"])
+	if mapper.Config["claim.name"] != "demo_roles" {
+		t.Errorf("claim.name = %q, want demo_roles", mapper.Config["claim.name"])
 	}
 	if mapper.Config["multivalued"] != "true" {
 		t.Errorf("multivalued = %q, want true", mapper.Config["multivalued"])
 	}
-	if mapper.Config["usermodel.realmRoleMapping.rolePrefix"] != "trunx-" {
-		t.Errorf("rolePrefix = %q, want trunx-", mapper.Config["usermodel.realmRoleMapping.rolePrefix"])
+	if mapper.Config["usermodel.realmRoleMapping.rolePrefix"] != "demo-" {
+		t.Errorf("rolePrefix = %q, want demo-", mapper.Config["usermodel.realmRoleMapping.rolePrefix"])
 	}
-	// The claim must reach the userinfo endpoint: Trunx reads roles from userinfo.
+	// The claim must reach the userinfo endpoint: The consuming application reads roles from userinfo.
 	if mapper.Config["userinfo.token.claim"] != "true" {
 		t.Errorf("userinfo.token.claim = %q, want true", mapper.Config["userinfo.token.claim"])
 	}
@@ -67,11 +67,11 @@ func TestProtocolMapperForClientRealmRoles(t *testing.T) {
 func TestProtocolMapperForClientRejectsMultipleSources(t *testing.T) {
 	claim := hankoshv1alpha1.ApplicationTokenClaim{
 		Name:       "bad",
-		Claim:      "trunx_roles",
+		Claim:      "demo_roles",
 		RealmRoles: true,
 		Value:      strPtr("x"),
 	}
-	if _, err := protocolMapperForClient("trunx", "trunx-dashboard", claim); err == nil {
+	if _, err := protocolMapperForClient("demo", "demo-dashboard", claim); err == nil {
 		t.Fatal("expected error for multiple value sources, got nil")
 	}
 }

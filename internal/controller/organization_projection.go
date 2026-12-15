@@ -116,32 +116,48 @@ func (r *HankoOrganizationReconciler) resolveProjectionParent(ctx context.Contex
 func (r *HankoOrganizationReconciler) discoverOrganizationDeletionReferences(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client) error {
 	owner := organizationGroupOwnershipAttributes(org)
 	if org.Status.GroupID == "" {
-		_, path, err := r.resolveProviderParent(ctx, org)
-		if err != nil {
+		if err := r.discoverOrganizationGroupReference(ctx, org, kc, owner); err != nil {
 			return err
-		}
-		group, err := kc.GetGroupByPath(ctx, org.Spec.RealmRef, organizationGroupPath(path, org.Spec.Name))
-		if err != nil && !keycloak.IsNotFound(err) {
-			return err
-		}
-		if err == nil {
-			if !keycloak.GroupMatchesOwnership(group, owner, "") {
-				return errOrganizationGroupOwnership
-			}
-			org.Status.GroupID, org.Status.GroupPath = group.ID, group.Path
 		}
 	}
 	if org.Spec.ParentRef == "" && org.Status.OrgID == "" {
-		native, err := kc.GetOrganizationByAlias(ctx, org.Spec.RealmRef, orgSlug(org))
-		if err != nil {
-			return err
+		return discoverRootOrganizationReference(ctx, org, kc, owner)
+	}
+	return nil
+}
+
+// discoverOrganizationGroupReference records the owned lifecycle group when
+// the status lost its identifier.
+func (r *HankoOrganizationReconciler) discoverOrganizationGroupReference(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, owner map[string][]string) error {
+	_, path, err := r.resolveProviderParent(ctx, org)
+	if err != nil {
+		return err
+	}
+	group, err := kc.GetGroupByPath(ctx, org.Spec.RealmRef, organizationGroupPath(path, org.Spec.Name))
+	if err != nil && !keycloak.IsNotFound(err) {
+		return err
+	}
+	if err == nil {
+		if !keycloak.GroupMatchesOwnership(group, owner, "") {
+			return errOrganizationGroupOwnership
 		}
-		if native != nil {
-			if !keycloak.OrganizationMatchesOwnership(native, owner, "") {
-				return errRootOrganizationOwnership
-			}
-			org.Status.OrgID = native.ID
+		org.Status.GroupID, org.Status.GroupPath = group.ID, group.Path
+	}
+	return nil
+}
+
+// discoverRootOrganizationReference records the owned native root organization
+// when the status lost its identifier.
+func discoverRootOrganizationReference(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, owner map[string][]string) error {
+	native, err := kc.GetOrganizationByAlias(ctx, org.Spec.RealmRef, orgSlug(org))
+	if err != nil {
+		return err
+	}
+	if native != nil {
+		if !keycloak.OrganizationMatchesOwnership(native, owner, "") {
+			return errRootOrganizationOwnership
 		}
+		org.Status.OrgID = native.ID
 	}
 	return nil
 }
@@ -162,24 +178,8 @@ func (r *HankoOrganizationReconciler) reconcileOrgDeletion(ctx context.Context, 
 	}
 	setCondition(&org.Status.Conditions, "Synced", metav1.ConditionTrue, "Deleted", "owned Keycloak resources are absent")
 	r.initializeProjectionCondition(org)
-	if r.ProjectionMode == hankoapi.ProjectionDisabled {
-		if org.Status.PositionID != "" {
-			log.FromContext(ctx).Info("organization projection disabled; external cleanup requires administrator review", "organization", org.Name)
-			if r.Recorder != nil {
-				r.Recorder.Eventf(org, nil, corev1.EventTypeWarning, "ProjectionCleanupSkipped", "Finalize", "Projection is disabled; external position cleanup requires administrator review")
-			}
-		}
-	} else {
-		if r.ProjectionMode != hankoapi.ProjectionEnabled || r.Positions == nil {
-			return r.projectionFailure(ctx, org, patch, "ProjectorUnavailable")
-		}
-		if org.Status.PositionID != "" {
-			if err := r.Positions.DeletePosition(ctx, org.Spec.RealmRef, org.Status.PositionID); err != nil {
-				return r.projectionFailure(ctx, org, patch, "ProjectionFailed")
-			}
-			org.Status.PositionID = ""
-		}
-		setCondition(&org.Status.Conditions, "Projection", metav1.ConditionTrue, "Deleted", "configured platform projection cleanup completed")
+	if reason := r.cleanupOrganizationProjection(ctx, org); reason != "" {
+		return r.projectionFailure(ctx, org, patch, reason)
 	}
 	org.Status.Phase = "Pending"
 	if err := r.patchOrganizationStatus(ctx, org, patch); err != nil {
@@ -192,57 +192,100 @@ func (r *HankoOrganizationReconciler) reconcileOrgDeletion(ctx context.Context, 
 	return ctrl.Result{}, nil
 }
 
+// cleanupOrganizationProjection removes the external position of a deleted
+// organization. A non-empty reason reports a projection failure.
+func (r *HankoOrganizationReconciler) cleanupOrganizationProjection(ctx context.Context, org *api.HankoOrganization) string {
+	if r.ProjectionMode == hankoapi.ProjectionDisabled {
+		if org.Status.PositionID != "" {
+			log.FromContext(ctx).Info("organization projection disabled; external cleanup requires administrator review", "organization", org.Name)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(org, nil, corev1.EventTypeWarning, "ProjectionCleanupSkipped", "Finalize", "Projection is disabled; external position cleanup requires administrator review")
+			}
+		}
+		return ""
+	}
+	if r.ProjectionMode != hankoapi.ProjectionEnabled || r.Positions == nil {
+		return "ProjectorUnavailable"
+	}
+	if org.Status.PositionID != "" {
+		if err := r.Positions.DeletePosition(ctx, org.Spec.RealmRef, org.Status.PositionID); err != nil {
+			return "ProjectionFailed"
+		}
+		org.Status.PositionID = ""
+	}
+	setCondition(&org.Status.Conditions, "Projection", metav1.ConditionTrue, "Deleted", "configured platform projection cleanup completed")
+	return ""
+}
+
 func (r *HankoOrganizationReconciler) deleteOrganizationProvider(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client) error {
 	if err := r.validateAdoptedOrganizationCleanup(ctx, org, kc); err != nil {
 		return err
 	}
 	owner := organizationGroupOwnershipAttributes(org)
 	if org.Status.GroupID != "" {
-		group, err := kc.GetGroup(ctx, org.Spec.RealmRef, org.Status.GroupID)
-		if err != nil && !keycloak.IsNotFound(err) {
+		if err := r.deleteOwnedOrganizationGroup(ctx, org, kc, owner); err != nil {
 			return err
-		}
-		if err == nil {
-			if !keycloak.GroupMatchesOwnership(group, owner, "") {
-				return errOrganizationGroupOwnership
-			}
-			children, err := kc.HasGroupChildren(ctx, org.Spec.RealmRef, group.ID)
-			if err != nil {
-				return err
-			}
-			if children {
-				return errors.New("child groups must be cleaned before organization deletion")
-			}
-			if err := r.validateAdoptedOrganizationCleanup(ctx, org, kc); err != nil {
-				return err
-			}
-			if err := kc.DeleteGroup(ctx, org.Spec.RealmRef, group.ID); err != nil {
-				return err
-			}
-			if _, err := kc.GetGroup(ctx, org.Spec.RealmRef, group.ID); !keycloak.IsNotFound(err) {
-				return errors.New("group deletion read-back did not prove absence")
-			}
 		}
 	}
 	if org.Status.OrgID != "" {
-		native, err := kc.GetOrganization(ctx, org.Spec.RealmRef, org.Status.OrgID)
-		if err != nil && !keycloak.IsNotFound(err) {
-			return err
-		}
-		if err == nil {
-			if !keycloak.OrganizationMatchesOwnership(native, owner, "") {
-				return errRootOrganizationOwnership
-			}
-			if err := r.validateAdoptedOrganizationCleanup(ctx, org, kc); err != nil {
-				return err
-			}
-			if err := kc.DeleteOrganization(ctx, org.Spec.RealmRef, native.ID); err != nil {
-				return err
-			}
-			if _, err := kc.GetOrganization(ctx, org.Spec.RealmRef, native.ID); !keycloak.IsNotFound(err) {
-				return errors.New("organization deletion read-back did not prove absence")
-			}
-		}
+		return r.deleteOwnedNativeOrganization(ctx, org, kc, owner)
+	}
+	return nil
+}
+
+// deleteOwnedOrganizationGroup deletes the lifecycle group and proves its
+// absence by reading it back.
+func (r *HankoOrganizationReconciler) deleteOwnedOrganizationGroup(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, owner map[string][]string) error {
+	group, err := kc.GetGroup(ctx, org.Spec.RealmRef, org.Status.GroupID)
+	if err != nil && !keycloak.IsNotFound(err) {
+		return err
+	}
+	if err != nil {
+		return nil //nolint:nilerr // NotFound was the only error that passed the check above: already absent.
+	}
+	if !keycloak.GroupMatchesOwnership(group, owner, "") {
+		return errOrganizationGroupOwnership
+	}
+	children, err := kc.HasGroupChildren(ctx, org.Spec.RealmRef, group.ID)
+	if err != nil {
+		return err
+	}
+	if children {
+		return errors.New("child groups must be cleaned before organization deletion")
+	}
+	if err := r.validateAdoptedOrganizationCleanup(ctx, org, kc); err != nil {
+		return err
+	}
+	if err := kc.DeleteGroup(ctx, org.Spec.RealmRef, group.ID); err != nil {
+		return err
+	}
+	if _, err := kc.GetGroup(ctx, org.Spec.RealmRef, group.ID); !keycloak.IsNotFound(err) {
+		return errors.New("group deletion read-back did not prove absence")
+	}
+	return nil
+}
+
+// deleteOwnedNativeOrganization deletes the native organization and proves its
+// absence by reading it back.
+func (r *HankoOrganizationReconciler) deleteOwnedNativeOrganization(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, owner map[string][]string) error {
+	native, err := kc.GetOrganization(ctx, org.Spec.RealmRef, org.Status.OrgID)
+	if err != nil && !keycloak.IsNotFound(err) {
+		return err
+	}
+	if err != nil {
+		return nil //nolint:nilerr // NotFound was the only error that passed the check above: already absent.
+	}
+	if !keycloak.OrganizationMatchesOwnership(native, owner, "") {
+		return errRootOrganizationOwnership
+	}
+	if err := r.validateAdoptedOrganizationCleanup(ctx, org, kc); err != nil {
+		return err
+	}
+	if err := kc.DeleteOrganization(ctx, org.Spec.RealmRef, native.ID); err != nil {
+		return err
+	}
+	if _, err := kc.GetOrganization(ctx, org.Spec.RealmRef, native.ID); !keycloak.IsNotFound(err) {
+		return errors.New("organization deletion read-back did not prove absence")
 	}
 	return nil
 }

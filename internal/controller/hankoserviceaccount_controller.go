@@ -63,29 +63,11 @@ func (r *HankoServiceAccountReconciler) Reconcile(ctx context.Context, req ctrl.
 	if r.APIReader == nil {
 		r.APIReader = r.Client
 	}
-	if authenticationTransitionAuthorityMissing(&sa) {
-		return r.authenticationTransitionResult(ctx, &sa, nil, nil, "AuthenticationAuthorityRequired")
+	if handled, result, err := r.routeServiceAccountAuthentication(ctx, &sa); handled {
+		return result, err
 	}
-	if sa.Spec.Authentication != nil && sa.Spec.Authentication.Mode == "Secret" && sa.Spec.Authentication.FallbackBinding != nil {
-		return r.reconcileServiceAccountFallback(ctx, &sa)
-	}
-	if workloadbinding.KubernetesMode(&sa) {
-		return r.reconcileWorkloadServiceAccount(ctx, &sa)
-	}
-	if sa.Annotations[workloadbinding.JournalKey] != "" || controllerutil.ContainsFinalizer(&sa, workloadbinding.RuntimeFinalizer) {
-		if effectiveServiceAccountMode(&sa) == ModeObserve {
-			return r.workloadAccountStatus(ctx, &sa, nil, nil, "ObserveOnly")
-		}
-		if err := r.workloadDelivery(nil).Cleanup(ctx, &sa); err != nil {
-			return r.workloadAccountStatus(ctx, &sa, nil, nil, workloadbinding.Reason(err))
-		}
-		if err := r.APIReader.Get(ctx, req.NamespacedName, &sa); err != nil {
-			return ctrl.Result{}, err
-		}
-		controllerutil.RemoveFinalizer(&sa, workloadbinding.RuntimeFinalizer)
-		if err := r.Update(ctx, &sa); err != nil {
-			return ctrl.Result{}, err
-		}
+	if handled, result, err := r.releaseWorkloadRuntime(ctx, &sa, req); handled {
+		return result, err
 	}
 
 	kc := kcForObject(r.Pool, sa.Namespace, sa.Labels)
@@ -94,15 +76,8 @@ func (r *HankoServiceAccountReconciler) Reconcile(ctx context.Context, req ctrl.
 	}
 	observe := effectiveServiceAccountMode(&sa) == ModeObserve
 	if !observe {
-		ownershipConflict, err := r.serviceAccountOwnershipConflict(ctx, &sa, kc)
-		if err != nil {
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("check M2M client ownership for %q: %w", sa.Spec.ClientID, err)
-		}
-		if ownershipConflict != "" {
-			if !sa.DeletionTimestamp.IsZero() {
-				return r.releaseConflictingServiceAccount(ctx, &sa, ownershipConflict)
-			}
-			return r.recordServiceAccountOwnershipConflict(ctx, &sa, ownershipConflict)
+		if handled, result, err := r.gateServiceAccountOwnership(ctx, &sa, kc); handled {
+			return result, err
 		}
 	}
 
@@ -122,15 +97,8 @@ func (r *HankoServiceAccountReconciler) Reconcile(ctx context.Context, req ctrl.
 		return r.prepareServiceAccountObserve(ctx, &sa, kc)
 	}
 
-	existing, err := kc.GetApplication(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
-	if err != nil {
-		return ctrl.Result{RequeueAfter: requeueOnError}, err
-	}
-	if existing != nil && !keycloak.ServiceAccountOwned(existing, string(sa.UID)) {
-		return r.recordServiceAccountOwnershipConflict(ctx, &sa, "existing unmarked or foreign M2M client requires explicit reviewed acquisition")
-	}
-	if existing != nil && existing.ClientAuthenticatorType != "" && existing.ClientAuthenticatorType != "client-secret" {
-		return r.recordServiceAccountOwnershipConflict(ctx, &sa, "native authentication method requires a separately reviewed transition before Secret reconciliation")
+	if handled, result, err := r.guardExistingServiceAccountClient(ctx, &sa, kc); handled {
+		return result, err
 	}
 	if !controllerutil.ContainsFinalizer(&sa, saFinalizerName) {
 		controllerutil.AddFinalizer(&sa, saFinalizerName)
@@ -142,21 +110,119 @@ func (r *HankoServiceAccountReconciler) Reconcile(ctx context.Context, req ctrl.
 	return r.reconcileManagedServiceAccount(ctx, &sa, kc)
 }
 
+// guardExistingServiceAccountClient refuses to manage a native client that is
+// foreign or uses another authentication method.
+func (r *HankoServiceAccountReconciler) guardExistingServiceAccountClient(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount, kc *keycloak.Client) (bool, ctrl.Result, error) {
+	existing, err := kc.GetApplication(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
+	if err != nil {
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, err
+	}
+	if existing != nil && !keycloak.ServiceAccountOwned(existing, string(sa.UID)) {
+		result, err := r.recordServiceAccountOwnershipConflict(ctx, sa, "existing unmarked or foreign M2M client requires explicit reviewed acquisition")
+		return true, result, err
+	}
+	if existing != nil && existing.ClientAuthenticatorType != "" && existing.ClientAuthenticatorType != "client-secret" {
+		result, err := r.recordServiceAccountOwnershipConflict(ctx, sa, "native authentication method requires a separately reviewed transition before Secret reconciliation")
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// routeServiceAccountAuthentication hands accounts with a transition or a
+// workload binding to their dedicated reconcilers.
+func (r *HankoServiceAccountReconciler) routeServiceAccountAuthentication(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount) (bool, ctrl.Result, error) {
+	if authenticationTransitionAuthorityMissing(sa) {
+		result, err := r.authenticationTransitionResult(ctx, sa, nil, nil, "AuthenticationAuthorityRequired")
+		return true, result, err
+	}
+	if sa.Spec.Authentication != nil && sa.Spec.Authentication.Mode == "Secret" && sa.Spec.Authentication.FallbackBinding != nil {
+		result, err := r.reconcileServiceAccountFallback(ctx, sa)
+		return true, result, err
+	}
+	if workloadbinding.KubernetesMode(sa) {
+		result, err := r.reconcileWorkloadServiceAccount(ctx, sa)
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// releaseWorkloadRuntime removes leftover workload runtime state from an
+// account that no longer uses Kubernetes authentication.
+func (r *HankoServiceAccountReconciler) releaseWorkloadRuntime(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount, req ctrl.Request) (bool, ctrl.Result, error) {
+	if sa.Annotations[workloadbinding.JournalKey] == "" && !controllerutil.ContainsFinalizer(sa, workloadbinding.RuntimeFinalizer) {
+		return false, ctrl.Result{}, nil
+	}
+	if effectiveServiceAccountMode(sa) == ModeObserve {
+		result, err := r.workloadAccountStatus(ctx, sa, nil, nil, "ObserveOnly")
+		return true, result, err
+	}
+	if err := r.workloadDelivery(nil).Cleanup(ctx, sa); err != nil {
+		result, err := r.workloadAccountStatus(ctx, sa, nil, nil, workloadbinding.Reason(err))
+		return true, result, err
+	}
+	if err := r.APIReader.Get(ctx, req.NamespacedName, sa); err != nil {
+		return true, ctrl.Result{}, err
+	}
+	controllerutil.RemoveFinalizer(sa, workloadbinding.RuntimeFinalizer)
+	if err := r.Update(ctx, sa); err != nil {
+		return true, ctrl.Result{}, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// gateServiceAccountOwnership stops reconciliation when another resource
+// deterministically owns the client.
+func (r *HankoServiceAccountReconciler) gateServiceAccountOwnership(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount, kc *keycloak.Client) (bool, ctrl.Result, error) {
+	ownershipConflict, err := r.serviceAccountOwnershipConflict(ctx, sa, kc)
+	if err != nil {
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("check M2M client ownership for %q: %w", sa.Spec.ClientID, err)
+	}
+	if ownershipConflict == "" {
+		return false, ctrl.Result{}, nil
+	}
+	if !sa.DeletionTimestamp.IsZero() {
+		result, err := r.releaseConflictingServiceAccount(ctx, sa, ownershipConflict)
+		return true, result, err
+	}
+	result, err := r.recordServiceAccountOwnershipConflict(ctx, sa, ownershipConflict)
+	return true, result, err
+}
+
 func (r *HankoServiceAccountReconciler) serviceAccountOwnershipConflict(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount, kc *keycloak.Client) (string, error) {
 	clientID := strings.TrimSpace(sa.Spec.ClientID)
+	if message := r.protectedClientConflict(sa, kc, clientID); message != "" {
+		return message, nil
+	}
+	candidates, err := r.serviceAccountOwnershipCandidates(ctx, sa, clientID)
+	if err != nil {
+		return "", err
+	}
+	winner := clientOwnershipWinner(candidates)
+	if winner.kind != "HankoServiceAccount" || winner.name != sa.Name {
+		return fmt.Sprintf("%s %q is the deterministic owner of realm %q client %q", winner.kind, winner.name, sa.Spec.RealmRef, sa.Spec.ClientID), nil
+	}
+	return "", nil
+}
+
+// protectedClientConflict reports a client that is reserved for the platform
+// or for this operator's own credentials.
+func (r *HankoServiceAccountReconciler) protectedClientConflict(sa *hankoshv1alpha1.HankoServiceAccount, kc *keycloak.Client, clientID string) string {
 	if isStaticallyProtectedServiceAccountClient(clientID) {
-		return fmt.Sprintf("client %q is a built-in Keycloak client and cannot be governed by HankoServiceAccount", sa.Spec.ClientID), nil
+		return fmt.Sprintf("client %q is a built-in Keycloak client and cannot be governed by HankoServiceAccount", sa.Spec.ClientID)
 	}
 	if isProtectedControlPlaneClient(r.ProtectedRealm, r.ProtectedClientIDs, sa.Spec.RealmRef, clientID) {
-		return fmt.Sprintf("client %q is authorized in fleet authority realm %q and cannot be governed by HankoServiceAccount", sa.Spec.ClientID, sa.Spec.RealmRef), nil
+		return fmt.Sprintf("client %q is authorized in fleet authority realm %q and cannot be governed by HankoServiceAccount", sa.Spec.ClientID, sa.Spec.RealmRef)
 	}
 	if kc != nil {
 		credentialClientID := strings.TrimSpace(kc.CredentialClientID())
 		if credentialClientID != "" && clientID == credentialClientID {
-			return fmt.Sprintf("client %q authorizes this operator and cannot be governed by HankoServiceAccount", sa.Spec.ClientID), nil
+			return fmt.Sprintf("client %q authorizes this operator and cannot be governed by HankoServiceAccount", sa.Spec.ClientID)
 		}
 	}
+	return ""
+}
 
+func (r *HankoServiceAccountReconciler) serviceAccountOwnershipCandidates(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount, clientID string) ([]clientOwnershipCandidate, error) {
 	reader := client.Reader(r.Client)
 	if r.OwnershipReader != nil {
 		reader = r.OwnershipReader
@@ -164,7 +230,7 @@ func (r *HankoServiceAccountReconciler) serviceAccountOwnershipConflict(ctx cont
 	candidates := []clientOwnershipCandidate{newClientOwnershipCandidate("HankoServiceAccount", sa)}
 	var accounts hankoshv1alpha1.HankoServiceAccountList
 	if err := reader.List(ctx, &accounts, ownershipCandidatesInRealm(sa.Namespace, sa.Spec.RealmRef)); err != nil {
-		return "", fmt.Errorf("list HankoServiceAccount ownership candidates: %w", err)
+		return nil, fmt.Errorf("list HankoServiceAccount ownership candidates: %w", err)
 	}
 	for i := range accounts.Items {
 		account := &accounts.Items[i]
@@ -176,7 +242,7 @@ func (r *HankoServiceAccountReconciler) serviceAccountOwnershipConflict(ctx cont
 
 	var applications hankoshv1alpha1.HankoApplicationList
 	if err := reader.List(ctx, &applications, ownershipCandidatesInRealm(sa.Namespace, sa.Spec.RealmRef)); err != nil {
-		return "", fmt.Errorf("list HankoApplication ownership candidates: %w", err)
+		return nil, fmt.Errorf("list HankoApplication ownership candidates: %w", err)
 	}
 	for i := range applications.Items {
 		application := &applications.Items[i]
@@ -185,11 +251,7 @@ func (r *HankoServiceAccountReconciler) serviceAccountOwnershipConflict(ctx cont
 		}
 	}
 
-	winner := clientOwnershipWinner(candidates)
-	if winner.kind != "HankoServiceAccount" || winner.name != sa.Name {
-		return fmt.Sprintf("%s %q is the deterministic owner of realm %q client %q", winner.kind, winner.name, sa.Spec.RealmRef, sa.Spec.ClientID), nil
-	}
-	return "", nil
+	return candidates, nil
 }
 
 func isStaticallyProtectedServiceAccountClient(clientID string) bool {
@@ -236,21 +298,11 @@ func (r *HankoServiceAccountReconciler) reconcileServiceAccountDeletion(ctx cont
 		return ctrl.Result{RequeueAfter: requeueImmediately}, nil
 	}
 	if !observe {
-		current, err := kc.GetApplication(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		receipt := false
-		if current != nil {
-			_, receipt = current.Attributes["hanko.sh/adoption-receipt"]
-		}
-		observe = !keycloak.ServiceAccountOwned(current, string(sa.UID))
-		if receipt && !observe {
-			if !explicitLeafManage(sa) {
-				observe = true
-			} else if err := kc.CheckAdoptedClientCleanup(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, "HankoServiceAccount", string(sa.UID)); err != nil {
-				return adoptedCleanupConflict(ctx, r.Client, sa)
-			}
+		var handled bool
+		var result ctrl.Result
+		var err error
+		if observe, handled, result, err = r.resolveDeletionObserve(ctx, sa, kc); handled {
+			return result, err
 		}
 	}
 	logger := log.FromContext(ctx)
@@ -270,6 +322,31 @@ func (r *HankoServiceAccountReconciler) reconcileServiceAccountDeletion(ctx cont
 	}
 	logger.Info("service account finalizer removed", "clientID", sa.Spec.ClientID, "observe", observe)
 	return ctrl.Result{}, nil
+}
+
+// resolveDeletionObserve decides whether deletion must leave the native client
+// in place because the account does not own it or it was adopted without an
+// explicit cleanup approval.
+func (r *HankoServiceAccountReconciler) resolveDeletionObserve(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount, kc *keycloak.Client) (bool, bool, ctrl.Result, error) {
+	current, err := kc.GetApplication(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
+	if err != nil {
+		return false, true, ctrl.Result{}, err
+	}
+	receipt := false
+	if current != nil {
+		_, receipt = current.Attributes["hanko.sh/adoption-receipt"]
+	}
+	observe := !keycloak.ServiceAccountOwned(current, string(sa.UID))
+	if receipt && !observe {
+		if !explicitLeafManage(sa) {
+			return true, false, ctrl.Result{}, nil
+		}
+		if err := kc.CheckAdoptedClientCleanup(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, "HankoServiceAccount", string(sa.UID)); err != nil {
+			result, err := adoptedCleanupConflict(ctx, r.Client, sa)
+			return false, true, result, err
+		}
+	}
+	return observe, false, ctrl.Result{}, nil
 }
 
 func (r *HankoServiceAccountReconciler) prepareServiceAccountObserve(ctx context.Context, sa *hankoshv1alpha1.HankoServiceAccount, kc *keycloak.Client) (ctrl.Result, error) {

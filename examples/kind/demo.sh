@@ -192,7 +192,7 @@ up() {
   k create secret generic keycloak-bootstrap --from-file="password=$STATE/admin-password"
   k create secret tls keycloak-tls --cert "$STATE/ca.crt" --key "$STATE/tls.key"
   k create secret generic operator-ca --from-file="ca.crt=$STATE/ca.crt"
-  sed "s|KEYCLOAK_IMAGE|$keycloak_image|" "$ROOT/examples/kind/keycloak.yaml" | k apply -f -
+  sed -E "s|image: quay.io/keycloak/keycloak:[^ ]+|image: $keycloak_image|" "$ROOT/examples/kind/keycloak.yaml" | k apply -f -
   k rollout status deployment/keycloak --timeout=240s
   forward
   login

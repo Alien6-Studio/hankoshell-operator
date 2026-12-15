@@ -14,7 +14,7 @@ LOCK = threading.Lock()
 
 class Hub(BaseHTTPRequestHandler):
     def log_message(self, *_):
-        pass
+        pass  # Keep request logs out of the qualification output.
 
     def reply(self, status, value):
         body = value.encode() if isinstance(value, str) else json.dumps(value).encode()
@@ -30,48 +30,43 @@ class Hub(BaseHTTPRequestHandler):
             raise ValueError("fixture body size")
         return json.loads(self.rfile.read(size))
 
-    def handle_request(self):
-        settings = self.server.settings
-        if self.path == "/__fixture/control":
-            if self.headers.get("Authorization") != "Bearer " + settings["control"]:
-                self.reply(403, {})
-                return
-            with LOCK:
-                if self.command == "POST":
-                    data = self.read_json()
-                    tenant = self.server.tenants[data["tenant"]]
-                    for key in ("envelope", "status", "ack"):
-                        if key in data:
-                            tenant[key] = data[key]
-                    if "hold" in data:
-                        previous = tenant.get("_gate")
-                        if previous is not None:
-                            previous.set()
-                        tenant["_gate"] = threading.Event() if data["hold"] else None
-                public = {name: {**{key: t[key] for key in ("fetches", "reports", "confirmations", "reports_safe")},
-                                 "waiting": t.get("waiting", False)}
-                          for name, t in self.server.tenants.items()}
-            self.reply(200, public)
+    def control(self, settings):
+        if self.headers.get("Authorization") != "Bearer " + settings["control"]:
+            self.reply(403, {})
             return
-        name = self.headers.get("X-Tenant-ID", "")
-        if name not in settings["tokens"] or self.headers.get("Authorization") != "Bearer " + settings["tokens"][name]:
-            self.reply(401, {})
-            return
-        if self.path == "/api/v1/bundles/latest" and self.command == "GET":
-            with LOCK:
-                tenant = self.server.tenants[name]
-                tenant["fetches"] += 1
-                status, envelope, gate = tenant["status"], tenant["envelope"], tenant.get("_gate")
-                tenant["waiting"] = gate is not None
-            if gate is not None:
-                gate.wait(8)  # Below the operator's ten-second HTTP deadline.
-            with LOCK:
-                tenant["waiting"] = False
-            if self.headers.get("Accept") != "application/vnd.hanko.fleet-plan+json":
-                self.reply(406, {})
-            else:
-                self.reply(status, envelope)
-            return
+        with LOCK:
+            if self.command == "POST":
+                data = self.read_json()
+                tenant = self.server.tenants[data["tenant"]]
+                for key in ("envelope", "status", "ack"):
+                    if key in data:
+                        tenant[key] = data[key]
+                if "hold" in data:
+                    previous = tenant.get("_gate")
+                    if previous is not None:
+                        previous.set()
+                    tenant["_gate"] = threading.Event() if data["hold"] else None
+            public = {name: {**{key: t[key] for key in ("fetches", "reports", "confirmations", "reports_safe")},
+                             "waiting": t.get("waiting", False)}
+                      for name, t in self.server.tenants.items()}
+        self.reply(200, public)
+
+    def latest_bundle(self, name):
+        with LOCK:
+            tenant = self.server.tenants[name]
+            tenant["fetches"] += 1
+            status, envelope, gate = tenant["status"], tenant["envelope"], tenant.get("_gate")
+            tenant["waiting"] = gate is not None
+        if gate is not None:
+            gate.wait(8)  # Below the operator's ten-second HTTP deadline.
+        with LOCK:
+            tenant["waiting"] = False
+        if self.headers.get("Accept") != "application/vnd.hanko.fleet-plan+json":
+            self.reply(406, {})
+        else:
+            self.reply(status, envelope)
+
+    def operator_report(self, settings, name):
         with LOCK:
             tenant = self.server.tenants[name]
             if self.path == "/api/v1/operators/status" and self.command == "POST":
@@ -87,6 +82,19 @@ class Hub(BaseHTTPRequestHandler):
                 self.reply(503, {})
             else:
                 self.reply(404, {})
+
+    def handle_request(self):
+        settings = self.server.settings
+        if self.path == "/__fixture/control":
+            self.control(settings)
+            return
+        name = self.headers.get("X-Tenant-ID", "")
+        if name not in settings["tokens"] or self.headers.get("Authorization") != "Bearer " + settings["tokens"][name]:
+            self.reply(401, {})
+        elif self.path == "/api/v1/bundles/latest" and self.command == "GET":
+            self.latest_bundle(name)
+        else:
+            self.operator_report(settings, name)
 
     def do_GET(self):
         try:

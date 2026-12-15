@@ -29,30 +29,36 @@ def failure_kind(error):
     return "unknown"
 
 
+def http_request(context, timeout, url, fields=None, bearer=None, body=None, headers=None, method=None):
+    headers = dict(headers or {})
+    if bearer:
+        headers["Authorization"] = "Bearer " + bearer
+    data = None
+    if fields is not None:
+        data = urlencode(fields, doseq=True).encode()
+    elif body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    started = time.monotonic()
+    try:
+        with urlopen(Request(url, data=data, headers=headers, method=method), context=context,
+                     timeout=timeout) as response:
+            status, raw = response.status, response.read(65537)
+    except HTTPError as error:
+        status, raw = error.code, error.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("response limit")
+    return status, json.loads(raw) if raw else {}, round((time.monotonic() - started) * 1000, 3)
+
+
 def execute(settings):
     context = ssl.create_default_context(cafile="/ca/ca.crt")
     context.minimum_version = ssl.TLSVersion.TLSv1_3
 
+    timeout = 5 if settings["action"] == "ready" else 45
+
     def request(url, fields=None, bearer=None, body=None, headers=None, method=None):
-        headers = dict(headers or {})
-        if bearer:
-            headers["Authorization"] = "Bearer " + bearer
-        data = None
-        if fields is not None:
-            data = urlencode(fields, doseq=True).encode()
-        elif body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
-        started = time.monotonic()
-        try:
-            with urlopen(Request(url, data=data, headers=headers, method=method), context=context,
-                         timeout=5 if settings["action"] == "ready" else 45) as response:
-                status, raw = response.status, response.read(65537)
-        except HTTPError as error:
-            status, raw = error.code, error.read(65537)
-        if len(raw) > 65536:
-            raise ValueError("response limit")
-        return status, json.loads(raw) if raw else {}, round((time.monotonic() - started) * 1000, 3)
+        return http_request(context, timeout, url, fields, bearer, body, headers, method)
 
     if settings["action"] == "ready":
         status, body, _ = request(settings["endpoint"] + "/.well-known/oauth-protected-resource/mcp", method="GET")

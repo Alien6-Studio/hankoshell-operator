@@ -17,6 +17,11 @@ import secrets
 import tempfile
 from urllib.request import Request, urlopen
 
+TLS_CRT = "tls.crt"
+DEPLOYMENT_AUTHENTIK_UPSTREAM = "deployment/authentik-upstream"
+HANKO_SH_RECONCILE_REQUEST = "hanko.sh/reconcile-request"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -35,6 +40,15 @@ SELECTOR = "hanko.sh/provider-connection"
 CORPUS = ROOT / "internal/iamconformance/testdata/portable-v1/corpus.json"
 
 
+def check_expectation(expected):
+    supported = expected["classification"] == "lossless"
+    if (expected["classification"] not in ("lossless", "unsupported") or not expected["evidence"]
+            or expected["phase"] != ("Ready" if supported else "Error")
+            or bool(expected["reason"]) == supported or bool(expected["statusReason"]) == supported
+            or (not supported and expected["planEvidence"])):
+        raise ValueError("Unreviewed semantic loss or observation")
+
+
 def read_corpus():
     data = CORPUS.read_bytes()
     if len(data) > 262144:
@@ -48,12 +62,7 @@ def read_corpus():
             raise ValueError("Missing portable fixture classification")
         names.add(fixture["name"])
         for expected in fixture["expected"].values():
-            supported = expected["classification"] == "lossless"
-            if (expected["classification"] not in ("lossless", "unsupported") or not expected["evidence"]
-                    or expected["phase"] != ("Ready" if supported else "Error")
-                    or bool(expected["reason"]) == supported or bool(expected["statusReason"]) == supported
-                    or (not supported and expected["planEvidence"])):
-                raise ValueError("Unreviewed semantic loss or observation")
+            check_expectation(expected)
     return corpus
 
 
@@ -120,10 +129,10 @@ class Portable(installed.Installed):
         self.patch("pod", pod["metadata"]["name"], {"metadata": {"labels": {"hanko-fixture": "keycloak-upstream"}}})
         self.apply({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "keycloak-upstream", "namespace": "auth"}, "spec": {
             "selector": {"app": "keycloak", "hanko-fixture": "keycloak-upstream"}, "ports": [{"port": 8443, "targetPort": 8443}]}})
-        self.keycloak_proxy = self.setup_proxy("fault-keycloak", "https://keycloak-upstream.auth.svc:8443", (self.private / "tls.crt").read_text(), 8443)
+        self.keycloak_proxy = self.setup_proxy("fault-keycloak", "https://keycloak-upstream.auth.svc:8443", (self.private / TLS_CRT).read_text(), 8443)
         credential = self.authority("portable-operator", ["manage-realm", "manage-clients", "manage-events", "manage-users", "manage-authorization"])
         self.apply(self.secret("operator-credentials", {"client-id": "portable-operator", "client-secret": credential}),
-                   self.secret("operator-ca", {"ca.crt": (self.private / "tls.crt").read_text()}))
+                   self.secret("operator-ca", {"ca.crt": (self.private / TLS_CRT).read_text()}))
         self.install_values = {"keycloak": {"url": "https://fault-keycloak.auth.svc:8443", "credentialsSecret": "operator-credentials", "caSecret": "operator-ca"}}
         for name, roles in (("source", ["view-realm", "view-identity-providers", "manage-identity-providers"]),
                             ("dependent-reader", ["view-clients"])):
@@ -165,12 +174,12 @@ class Portable(installed.Installed):
                 {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": "auth"}, "spec": {
                     "selector": {"app": name}, "ports": [{"port": port, "targetPort": port}]}})
             self.kubectl("rollout", "status", "deployment/" + name, "-n", "auth", "--timeout=300s")
-        seeded = self.kubectl("exec", "-i", "-n", "auth", "deployment/authentik-upstream", "--", "ak", "shell",
+        seeded = self.kubectl("exec", "-i", "-n", "auth", DEPLOYMENT_AUTHENTIK_UPSTREAM, "--", "ak", "shell",
                               input=(ROOT / "tools/qualification/fixtures/authentik_seed.py").read_bytes())
         configs = [line.split("=", 1)[1] for line in seeded.splitlines() if line.startswith("HANKO_FIXTURE_CONFIG=")]
         if len(configs) != 1:
             raise ValueError("Private authentik bootstrap did not produce its typed connection")
-        self.authentik_proxy = self.setup_proxy("authentik", "http://authentik-upstream.auth.svc:9000", (self.private / "tls.crt").read_text(), 9443)
+        self.authentik_proxy = self.setup_proxy("authentik", "http://authentik-upstream.auth.svc:9000", (self.private / TLS_CRT).read_text(), 9443)
         connection = json.loads(configs[0])
         connection.update(endpoint="https://authentik.auth.svc:9443", caSecret="operator-ca")
         self.apply(self.secret("provider-token", {"token": token}), {"apiVersion": "v1", "kind": "ConfigMap",
@@ -214,61 +223,77 @@ class Portable(installed.Installed):
             raise ValueError("Native fixture read-back exceeds its budget")
         return json.loads(data)
 
+    def native_realm(self, fixture, spec, value, base):
+        return self.api("GET", base)["displayName"] == spec["displayName"]
+
+    def native_profile(self, fixture, spec, value, base):
+        return bool(value["status"].get("policyHash"))
+
+    def native_client(self, fixture, spec, value, base):
+        client = self.client("portable", spec["clientID"])
+        valid = client["enabled"] is True
+        if spec.get("protocol") == "saml":
+            valid = valid and client["protocol"] == "saml" and client["attributes"].get("saml.assertion.signature") == "true"
+        else:
+            valid = valid and client["protocol"] == "openid-connect" and client["publicClient"] == (spec.get("type") == "spa")
+            if spec.get("redirectURIs"):
+                valid = valid and sorted(client["redirectUris"]) == sorted(spec["redirectURIs"])
+            if fixture["manifest"]["kind"] == "HankoServiceAccount":
+                valid = valid and client["serviceAccountsEnabled"] is True
+            if not client["publicClient"]:
+                credential = self.api("GET", base + "/clients/" + client["id"] + "/client-secret")["value"]
+                self.sensitive.append(credential)
+        if fixture["name"] == "native-extension":
+            valid = valid and client["attributes"].get("pkce.code.challenge.method") == "S256"
+        return valid
+
+    def native_role(self, fixture, spec, value, base):
+        role = self.api("GET", base + "/roles/" + spec["name"])
+        valid = role["name"] == spec["name"] and role.get("description", "") == spec.get("description", "")
+        if spec.get("composites"):
+            valid = valid and sorted(r["name"] for r in self.api("GET", base + "/roles/" + spec["name"] + "/composites")) == sorted(spec["composites"])
+        return valid
+
+    def native_organization(self, fixture, spec, value, base):
+        group = self.api("GET", base + "/groups/" + value["status"]["groupID"])
+        return bool(group["id"]) and spec["roles"] == [r["name"] for r in self.api("GET", base + "/groups/" + group["id"] + "/role-mappings/realm")]
+
+    def native_resource_server(self, fixture, spec, value, base):
+        client = self.client("portable", "portable-m2m")
+        authz = base + "/clients/" + client["id"] + "/authz/resource-server"
+        return (client["authorizationServicesEnabled"] is True
+            and "read" in [item["name"] for item in self.api("GET", authz + "/scope")]
+            and "document" in [item["name"] for item in self.api("GET", authz + "/resource")]
+            and "read-document" in [item["name"] for item in self.api("GET", authz + "/permission")])
+
+    def native_workload_trust(self, fixture, spec, value, base):
+        trust = self.api("GET", base + "/identity-provider/instances/" + spec["keycloakAlias"])
+        return (trust["providerId"] == "kubernetes" and trust["config"]["fedClientAssertionMaxExp"] == "600"
+            and trust["config"]["hanko.sh/workload-trust-owner"] == value["metadata"]["uid"]
+            and value["status"].get("observationComplete") is True)
+
+    NATIVE_OBSERVATIONS = {"HankoRealm": native_realm, "HankoIAMProfile": native_profile, "HankoApplication": native_client,
+                           "HankoServiceAccount": native_client, "HankoRole": native_role, "HankoOrganization": native_organization,
+                           "HankoResourceServer": native_resource_server, "HankoWorkloadTrust": native_workload_trust}
+
+    def authentik_observation(self, fixture, spec, value):
+        providers = self.auth_api("/api/v3/providers/oauth2/?client_id=" + spec["clientID"])["results"]
+        self.record("authentik_" + fixture["name"] + "_native_readback", len(providers) == 1 and providers[0]["client_id"] == spec["clientID"]
+            and providers[0]["client_type"] == ("public" if spec["type"] == "spa" else "confidential")
+            and sorted(entry["url"] for entry in providers[0]["redirect_uris"]) == sorted(spec["redirectURIs"]))
+        self.record("authentik_" + fixture["name"] + "_explicit_capability_limits", all(value["status"].get("capabilities", {}).get(key) is False
+            for key in ("saml", "samlACS", "samlAssertionSigning", "samlResponseSigning", "samlMetadata", "clientRoles", "protocolMappers"))
+            and any(c.get("type") == "Operational" and c.get("status") == "False" and c.get("reason") == "CredentialBindingUnsupported"
+                    for c in value["status"].get("conditions", [])))
+
     def native_observation(self, fixture, provider, value):
         spec, kind = fixture["manifest"]["spec"], fixture["manifest"]["kind"]
         if provider == "authentik":
-            providers = self.auth_api("/api/v3/providers/oauth2/?client_id=" + spec["clientID"])["results"]
-            self.record("authentik_" + fixture["name"] + "_native_readback", len(providers) == 1 and providers[0]["client_id"] == spec["clientID"]
-                and providers[0]["client_type"] == ("public" if spec["type"] == "spa" else "confidential")
-                and sorted(entry["url"] for entry in providers[0]["redirect_uris"]) == sorted(spec["redirectURIs"]))
-            self.record("authentik_" + fixture["name"] + "_explicit_capability_limits", all(value["status"].get("capabilities", {}).get(key) is False
-                for key in ("saml", "samlACS", "samlAssertionSigning", "samlResponseSigning", "samlMetadata", "clientRoles", "protocolMappers"))
-                and any(c.get("type") == "Operational" and c.get("status") == "False" and c.get("reason") == "CredentialBindingUnsupported"
-                        for c in value["status"].get("conditions", [])))
+            self.authentik_observation(fixture, spec, value)
             return
-        base = "/admin/realms/portable"
-        if kind == "HankoRealm":
-            valid = self.api("GET", base)["displayName"] == spec["displayName"]
-        elif kind == "HankoIAMProfile":
-            valid = bool(value["status"].get("policyHash"))
-        elif kind in ("HankoApplication", "HankoServiceAccount"):
-            client = self.client("portable", spec["clientID"])
-            valid = client["enabled"] is True
-            if spec.get("protocol") == "saml":
-                valid = valid and client["protocol"] == "saml" and client["attributes"].get("saml.assertion.signature") == "true"
-            else:
-                valid = valid and client["protocol"] == "openid-connect" and client["publicClient"] == (spec.get("type") == "spa")
-                if spec.get("redirectURIs"):
-                    valid = valid and sorted(client["redirectUris"]) == sorted(spec["redirectURIs"])
-                if kind == "HankoServiceAccount":
-                    valid = valid and client["serviceAccountsEnabled"] is True
-                if not client["publicClient"]:
-                    credential = self.api("GET", base + "/clients/" + client["id"] + "/client-secret")["value"]
-                    self.sensitive.append(credential)
-            if fixture["name"] == "native-extension":
-                valid = valid and client["attributes"].get("pkce.code.challenge.method") == "S256"
-        elif kind == "HankoRole":
-            role = self.api("GET", base + "/roles/" + spec["name"])
-            valid = role["name"] == spec["name"] and role.get("description", "") == spec.get("description", "")
-            if spec.get("composites"):
-                valid = valid and sorted(r["name"] for r in self.api("GET", base + "/roles/" + spec["name"] + "/composites")) == sorted(spec["composites"])
-        elif kind == "HankoOrganization":
-            group = self.api("GET", base + "/groups/" + value["status"]["groupID"])
-            valid = bool(group["id"]) and spec["roles"] == [r["name"] for r in self.api("GET", base + "/groups/" + group["id"] + "/role-mappings/realm")]
-        elif kind == "HankoResourceServer":
-            client = self.client("portable", "portable-m2m")
-            authz = base + "/clients/" + client["id"] + "/authz/resource-server"
-            valid = (client["authorizationServicesEnabled"] is True
-                and "read" in [item["name"] for item in self.api("GET", authz + "/scope")]
-                and "document" in [item["name"] for item in self.api("GET", authz + "/resource")]
-                and "read-document" in [item["name"] for item in self.api("GET", authz + "/permission")])
-        elif kind == "HankoWorkloadTrust":
-            trust = self.api("GET", base + "/identity-provider/instances/" + spec["keycloakAlias"])
-            valid = (trust["providerId"] == "kubernetes" and trust["config"]["fedClientAssertionMaxExp"] == "600"
-                and trust["config"]["hanko.sh/workload-trust-owner"] == value["metadata"]["uid"]
-                and value["status"].get("observationComplete") is True)
-        else:
+        if kind not in self.NATIVE_OBSERVATIONS:
             raise ValueError("Unassigned native portable observation")
+        valid = self.NATIVE_OBSERVATIONS[kind](self, fixture, spec, value, "/admin/realms/portable")
         suffix = "_local_validation" if kind == "HankoIAMProfile" else "_native_readback"
         self.record("keycloak_" + fixture["name"] + suffix, valid)
 
@@ -289,7 +314,7 @@ class Portable(installed.Installed):
         fixture = next(f for f in self.corpus["fixtures"] if f["name"] == "spa")
         before = self.writes("authentik")
         self.control("authentik", {"method": "GET", "path": "/api/v3/providers/oauth2/", "action": "deny"})
-        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {"hanko.sh/reconcile-request": secrets.token_hex(8)}}})
+        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {HANKO_SH_RECONCILE_REQUEST: secrets.token_hex(8)}}})
         self.await_fault("authentik")
         wait("provider outage clears applied proof", lambda: self.get("HankoApplication", "spa").get("status", {}).get("phase") == "Error"
              and not self.get("HankoApplication", "spa").get("status", {}).get("appliedPlanHash"), 90)
@@ -306,7 +331,7 @@ class Portable(installed.Installed):
         # The native UNIQUE constraint rejects duplicate client IDs. Prove its
         # rollback, then corrupt only a provider's owner marker via bootstrap.
         # Runtime authority must neither adopt nor repair that foreign marker.
-        result = self.kubectl("exec", "-i", "-n", "auth", "deployment/authentik-upstream", "--", "ak", "shell", input=b'''
+        result = self.kubectl("exec", "-i", "-n", "auth", DEPLOYMENT_AUTHENTIK_UPSTREAM, "--", "ak", "shell", input=b'''
 from django.db import IntegrityError, transaction
 from authentik.providers.oauth2.models import OAuth2Provider
 p = OAuth2Provider.objects.get(client_id="portable-spa")
@@ -327,19 +352,19 @@ p.name = "foreign-portable-marker"
 p.save(update_fields=["name"])
 ''')
         self.record("authentik_native_duplicate_identity_refused", "HANKO_NATIVE_DUPLICATE_REFUSED" in result)
-        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {"hanko.sh/reconcile-request": secrets.token_hex(8)}}})
+        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {HANKO_SH_RECONCILE_REQUEST: secrets.token_hex(8)}}})
         wait("foreign native marker refused", lambda: any(c.get("reason") == "ExperimentalOwnershipConflict" for c in
              self.get("HankoApplication", "spa").get("status", {}).get("conditions", [])), 90)
         self.record("authentik_foreign_marker_no_mutation", before == self.writes("authentik")
             and not self.get("HankoApplication", "spa").get("status", {}).get("appliedPlanHash"))
-        self.kubectl("exec", "-i", "-n", "auth", "deployment/authentik-upstream", "--", "ak", "shell", input=b'''
+        self.kubectl("exec", "-i", "-n", "auth", DEPLOYMENT_AUTHENTIK_UPSTREAM, "--", "ak", "shell", input=b'''
 from authentik.providers.oauth2.models import OAuth2Provider
 from authentik.core.models import Application
 p = OAuth2Provider.objects.get(client_id="portable-spa")
 p.name = Application.objects.get(provider=p).meta_description
 p.save(update_fields=["name"])
 ''')
-        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {"hanko.sh/reconcile-request": secrets.token_hex(8)}}})
+        self.patch("HankoApplication", "spa", {"metadata": {"annotations": {HANKO_SH_RECONCILE_REQUEST: secrets.token_hex(8)}}})
         self.await_observation(fixture, "authentik")
         # Removing selection cannot reuse the authentik journal as native authority.
         keycloak_before = self.writes("keycloak")

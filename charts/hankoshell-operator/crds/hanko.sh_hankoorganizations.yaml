@@ -40,8 +40,8 @@ spec:
         description: |-
           HankoOrganization represents one hierarchical organization node, reconciled
           into Keycloak as a realm group whose realm-role mappings become the members'
-          effective roles. It is the authoritative source Trunx consumes via claims
-          (HKX-09): the organization is declared here, not in Trunx's database.
+          effective roles. It is the authoritative source consuming applications read
+          via claims: the organization is declared here, not in an application database.
         properties:
           apiVersion:
             description: |-
@@ -67,9 +67,9 @@ spec:
               clientRoles:
                 description: |-
                   ClientRoles maps client-scoped roles onto this organization's group, one
-                  entry per client. This is the per-application half of the node model
-                  (HKX-09): members of the node inherit each client's listed roles in
-                  tokens issued for that client. Referenced clients and roles must already
+                  entry per client. This is the per-application half of the node model:
+                  members of the node inherit each client's listed roles in tokens issued
+                  for that client. Referenced clients and roles must already
                   exist (typically declared by a HankoApplication).
                 items:
                   description: |-
@@ -78,7 +78,7 @@ spec:
                   properties:
                     client:
                       description: Client is the Keycloak clientID owning the roles,
-                        e.g. "trunx-dashboard".
+                        e.g. "app-dashboard".
                       maxLength: 255
                       minLength: 1
                       pattern: ^[^\x00-\x1F\x7F]+$
@@ -168,7 +168,7 @@ spec:
                 type: array
               slug:
                 description: |-
-                  Slug is the stable, URL-safe identifier surfaced to Trunx. When empty it
+                  Slug is the stable, URL-safe identifier surfaced to consumers. When empty it
                   is derived from Name by the consumer.
                 maxLength: 253
                 pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$

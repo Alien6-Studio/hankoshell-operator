@@ -12,6 +12,10 @@ import json
 from pathlib import Path
 import re
 
+CHARTS_HANKOSHELL_OPERATOR_README_MD = "charts/hankoshell-operator/README.md"
+README_MD = "README.md"
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 DATA = json.loads((ROOT / "versions.json").read_text())
@@ -61,6 +65,13 @@ def crd_inventory(root=ROOT, data=None):
     return {"version": api["version"], "crd_count": len(kinds), "kinds": sorted(kinds)}
 
 
+def support_window(data):
+    window = ["| Component | Exact qualification versions | Default |", "| --- | --- | --- |"]
+    for family in ("kubernetes", "keycloak"):
+        window.append("| " + family + " | " + ", ".join("`" + value + "`" for value in sorted(data[family]["versions"], key=lambda v: tuple(map(int, v.split("."))))) + " | `" + data[family]["default"] + "` |")
+    return "<!-- support-window:start -->\n" + "\n".join(window) + "\n<!-- support-window:end -->"
+
+
 def generated(root=ROOT, data=None):
     """Render only owned literals; never rewrite actions, base images or gates."""
     data = DATA if data is None else data
@@ -82,11 +93,11 @@ def generated(root=ROOT, data=None):
     chart = "charts/hankoshell-operator/Chart.yaml"
     replace(chart, r"^(version: ).+$", json.dumps(chart_version(data)))
     replace(chart, r"^(appVersion: ).+$", json.dumps(release))
-    for filename in ("README.md", "charts/hankoshell-operator/README.md"):
+    for filename in (README_MD, CHARTS_HANKOSHELL_OPERATOR_README_MD):
         replace(filename, r"^(  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version )\S+", chart_version(data))
-    replace("README.md", r"^(Operator \*\*)[^*]+(?=\*\* applies)", release)
-    replace("charts/hankoshell-operator/README.md", r"^(Chart \*\*)[^*]+(?=\*\* uses)", chart_version(data))
-    replace("charts/hankoshell-operator/README.md", r"^(Chart \*\*[^*]+\*\* uses the published operator \*\*)[^*]+(?=\*\*)", release)
+    replace(README_MD, r"^(Operator \*\*)[^*]+(?=\*\* applies)", release)
+    replace(CHARTS_HANKOSHELL_OPERATOR_README_MD, r"^(Chart \*\*)[^*]+(?=\*\* uses)", chart_version(data))
+    replace(CHARTS_HANKOSHELL_OPERATOR_README_MD, r"^(Chart \*\*[^*]+\*\* uses the published operator \*\*)[^*]+(?=\*\*)", release)
     replace(chart, r"^(kubeVersion: ).+$", json.dumps(data["kubernetes"]["chart_range"]))
     replace(chart, r'^(  artifacthub.io/prerelease: ).+$', json.dumps(str("-" in chart_version(data)).lower()))
     replace(chart, r"^(      image: ghcr.io/alien6-studio/hankoshell-operator:).+$", release)
@@ -97,7 +108,7 @@ def generated(root=ROOT, data=None):
                 "keycloak": data["keycloak"]["versions"],
                 "workload-keycloak": sorted(data["keycloak"]["versions"])}
     for name, values in matrices.items():
-        count = 7 if name == "workload-keycloak" else (8 if name == "kubernetes" else 3)
+        count = {"workload-keycloak": 7, "kubernetes": 8}.get(name, 3)
         replace(ci, rf"^(        (?:version|keycloak|kubernetes): ).+(?= # versions:{name}$)",
                 json.dumps(values), count)
     for family in ("kubernetes",):
@@ -109,11 +120,8 @@ def generated(root=ROOT, data=None):
         marker = "workload-keycloak" if name == "keycloak" else "kubernetes"
         replace(scale_workflow, rf"^(        {name}: ).+(?= # versions:{marker}$)", json.dumps(values))
 
-    window = ["| Component | Exact qualification versions | Default |", "| --- | --- | --- |"]
-    for family in ("kubernetes", "keycloak"):
-        window.append("| " + family + " | " + ", ".join("`" + value + "`" for value in sorted(data[family]["versions"], key=lambda v: tuple(map(int, v.split("."))))) + " | `" + data[family]["default"] + "` |")
-    block = "<!-- support-window:start -->\n" + "\n".join(window) + "\n<!-- support-window:end -->"
-    for filename in ("README.md", "SECURITY.md", "charts/hankoshell-operator/README.md", "docs/support-window.md", "docs/secure-deployment.md"):
+    block = support_window(data)
+    for filename in (README_MD, "SECURITY.md", CHARTS_HANKOSHELL_OPERATOR_README_MD, "docs/support-window.md", "docs/secure-deployment.md"):
         original = output.get(filename, (root / filename).read_text())
         if original.count("<!-- support-window:start -->") != 1 or original.count("<!-- support-window:end -->") != 1:
             raise ValueError("Missing unique generated support window in " + filename)
@@ -121,29 +129,32 @@ def generated(root=ROOT, data=None):
 
     minor_values = sorted(tuple(map(int, value.split(".")))[:2] for value in data["kubernetes"]["versions"])
     badge = ".".join(map(str, minor_values[0])) + "%E2%80%93" + ".".join(map(str, minor_values[-1]))
-    replace("README.md", r"^(\[!\[Kubernetes\]\(https://img.shields.io/badge/kubernetes-).*?(?=-326CE5\.svg)", badge)
-    replace("README.md", r"^(\[!\[Go\]\(https://img.shields.io/badge/go-).*?(?=-00ADD8\.svg)", data["go"]["toolchain"])
-    replace("README.md", r"^(Use Go )\S+(?=, Python)", data["go"]["toolchain"])
+    replace(README_MD, r"^(\[!\[Kubernetes\]\(https://img.shields.io/badge/kubernetes-).*?(?=-326CE5\.svg)", badge)
+    replace(README_MD, r"^(\[!\[Go\]\(https://img.shields.io/badge/go-).*?(?=-00ADD8\.svg)", data["go"]["toolchain"])
+    replace(README_MD, r"^(Use Go )\S+(?=, Python)", data["go"]["toolchain"])
 
-    cosign = data["tools"]["cosign"]
+    output["tools/bootstrap/cosign_pins.sh"] = cosign_pins(data["tools"]["cosign"])
+    return output
+
+
+def cosign_pins(cosign):
     # One generated shell fragment is sourced by both native and image builds.
     dependencies = " ".join(module + "@" + version for module, version in cosign["dependencies"].items())
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", cosign["version"]):
+    if not re.fullmatch(r"(?a)v\d+\.\d+\.\d+", cosign["version"]):
         raise ValueError("Expected a pinned cosign release version")
     for pin in cosign["dependencies"].values():
         # Go publishes security fixes as checksum-verified pseudo-versions
         # before the next stable module release. Keep the timestamp and commit
         # exact; branches, ranges and arbitrary shell fragments remain invalid.
-        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-0\.[0-9]{14}-[0-9a-f]{12})?", pin):
+        if not re.fullmatch(r"(?a)v\d+\.\d+\.\d+(?:-0\.\d{14}-[0-9a-f]{12})?", pin):
             raise ValueError("Expected a pinned cosign dependency version")
     for module in cosign["dependencies"]:
         if not re.fullmatch(r"[a-zA-Z0-9./_-]+", module):
             raise ValueError("Invalid cosign dependency module")
-    output["tools/bootstrap/cosign_pins.sh"] = (
+    return (
         "# Generated from versions.json by tools.versions sync; do not edit.\n"
         f"COSIGN_VERSION='{cosign['version']}'\n"
         f"COSIGN_DEPENDENCIES='{dependencies}'\n")
-    return output
 
 
 def check(root=ROOT, data=None):
@@ -161,18 +172,22 @@ def check(root=ROOT, data=None):
     return crd_inventory(root, data)
 
 
+def validate_family(versions, family, count):
+    values = versions["versions"]
+    if (len(values) != count or len(values) != len(set(values)) or versions["default"] not in values
+            or any(not re.fullmatch(r"(?a)\d+\.\d+\.\d+", value) for value in values)):
+        raise ValueError("Invalid qualification versions for " + family)
+    ordered = sorted(tuple(map(int, value.split("."))) for value in values)
+    if (versions["default"] != ".".join(map(str, ordered[-1]))
+            or any(b[:2] != (a[0], a[1] + 1) for a, b in zip(ordered, ordered[1:]))):
+        raise ValueError("Qualification requires consecutive minors and the newest default: " + family)
+
+
 def validate(data):
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", chart_version(data)):
+    if not re.fullmatch(r"(?a)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", chart_version(data)):
         raise ValueError("Expected a pinned chart version")
     for family, count in (("kubernetes", 3), ("keycloak", 2)):
-        values = data[family]["versions"]
-        if (len(values) != count or len(values) != len(set(values)) or data[family]["default"] not in values
-                or any(not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) for value in values)):
-            raise ValueError("Invalid qualification versions for " + family)
-        ordered = sorted(tuple(map(int, value.split("."))) for value in values)
-        if (data[family]["default"] != ".".join(map(str, ordered[-1]))
-                or any(b[:2] != (a[0], a[1] + 1) for a, b in zip(ordered, ordered[1:]))):
-            raise ValueError("Qualification requires consecutive minors and the newest default: " + family)
+        validate_family(data[family], family, count)
     kubernetes = data["kubernetes"]
     if (kubernetes["deep_migration"] not in kubernetes["versions"]
             or set(kubernetes["node_images"]) | {kubernetes["built_node"]["version"]} != set(kubernetes["versions"])
@@ -193,23 +208,39 @@ def validate(data):
             raise ValueError("Missing or malformed reviewed fixture checksum")
 
 
-def check_consumers(root):
-    """Reject reintroduced literal overrides at workflow/build entry points."""
+def check_workflow_step(step, path):
+    options = step.get("with", {})
+    if step.get("uses", "").startswith("actions/setup-go@") and (options.get("go-version-file") != "go.mod" or "go-version" in options):
+        raise ValueError("setup-go must consume go.mod in " + str(path))
+    if "build-args" in options and options["build-args"] != "VERSION=${{ steps.versions.outputs.version }}":
+        raise ValueError("OCI build version must come from versions.json")
+    if re.search(r"get\.helm\.sh/|oras/cmd/oras@v|--version\s+['\"]?\d", step.get("run", "")):
+        raise ValueError("Duplicated tool/release pin in " + str(path))
+
+
+def literal_assignment(statement, names):
+    if not (isinstance(statement, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in statement.targets)):
+        return False
+    try:
+        ast.literal_eval(statement.value)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def check_workflows(root):
     import yaml
 
     for path in (root / ".github/workflows").glob("*.yml"):
         workflow = yaml.safe_load(path.read_text())
         for job in workflow["jobs"].values():
             for step in job.get("steps", []):
-                options = step.get("with", {})
-                if step.get("uses", "").startswith("actions/setup-go@"):
-                    if options.get("go-version-file") != "go.mod" or "go-version" in options:
-                        raise ValueError("setup-go must consume go.mod in " + str(path))
-                if "build-args" in options and options["build-args"] != "VERSION=${{ steps.versions.outputs.version }}":
-                    raise ValueError("OCI build version must come from versions.json")
-                run = step.get("run", "")
-                if re.search(r"get\.helm\.sh/|oras/cmd/oras@v|--version\s+['\"]?\d", run):
-                    raise ValueError("Duplicated tool/release pin in " + str(path))
+                check_workflow_step(step, path)
+
+
+def check_consumers(root):
+    """Reject reintroduced literal overrides at workflow/build entry points."""
+    check_workflows(root)
     for filename in ("Dockerfile", "tools/bootstrap/install_cosign.sh"):
         contents = (root / filename).read_text()
         if "cosign_pins.sh" not in contents or re.search(r"\bgo get[^\n]*@v\d", contents):
@@ -228,13 +259,8 @@ def check_consumers(root):
         "tools/qualification/fixtures/workload_identity_probe.py": ("KEYCLOAK_IMAGES", "NODE_IMAGES", "BUILT_NODE", "NODE_BASE", "NODE_ARCHIVES"),
     }
     for filename, names in consumers.items():
-        for statement in ast.parse((root / filename).read_text()).body:
-            if isinstance(statement, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in statement.targets):
-                try:
-                    ast.literal_eval(statement.value)
-                except (ValueError, TypeError):
-                    continue
-                raise ValueError("Duplicated version/fixture literal in " + filename)
+        if any(literal_assignment(statement, names) for statement in ast.parse((root / filename).read_text()).body):
+            raise ValueError("Duplicated version/fixture literal in " + filename)
 
 
 def main():

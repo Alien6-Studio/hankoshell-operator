@@ -33,37 +33,60 @@ func realmDependentKinds() []string {
 func (r *HankoRealmReconciler) realmDeletionBlockers(ctx context.Context, realm *api.HankoRealm) (map[string]int, error) {
 	counts := map[string]int{}
 	for _, kind := range realmDependentKinds() {
-		continuation := ""
-		seen := map[string]bool{}
-		for {
-			page := &unstructured.UnstructuredList{}
-			page.SetGroupVersionKind(api.GroupVersion.WithKind(kind + "List"))
-			if err := r.realmReader().List(ctx, page, client.InNamespace(realm.Namespace), client.Limit(200), client.Continue(continuation)); err != nil {
-				return nil, fmt.Errorf("read %s realm dependency inventory: %w", kind, err)
-			}
-			for _, object := range page.Items {
-				reference, _, err := unstructured.NestedString(object.Object, "spec", "realmRef")
-				if err != nil || object.GetNamespace() != realm.Namespace {
-					return nil, fmt.Errorf("invalid %s realm dependency inventory", kind)
-				}
-				if strings.TrimSpace(reference) == realm.Name {
-					counts[kind]++
-				}
-			}
-			continuation = page.GetContinue()
-			if continuation == "" {
-				if remaining := page.GetRemainingItemCount(); remaining != nil && *remaining != 0 {
-					return nil, fmt.Errorf("incomplete %s realm dependency inventory", kind)
-				}
-				break
-			}
-			if seen[continuation] {
-				return nil, fmt.Errorf("repeated %s realm dependency continuation", kind)
-			}
-			seen[continuation] = true
+		count, err := r.countRealmDependents(ctx, realm, kind)
+		if err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			counts[kind] = count
 		}
 	}
 	return counts, nil
+}
+
+// countRealmDependents pages through every object of kind in the realm
+// namespace and counts those whose realmRef names the realm.
+func (r *HankoRealmReconciler) countRealmDependents(ctx context.Context, realm *api.HankoRealm, kind string) (int, error) {
+	count := 0
+	continuation := ""
+	seen := map[string]bool{}
+	for {
+		page := &unstructured.UnstructuredList{}
+		page.SetGroupVersionKind(api.GroupVersion.WithKind(kind + "List"))
+		if err := r.realmReader().List(ctx, page, client.InNamespace(realm.Namespace), client.Limit(200), client.Continue(continuation)); err != nil {
+			return 0, fmt.Errorf("read %s realm dependency inventory: %w", kind, err)
+		}
+		pageCount, err := countRealmReferences(page.Items, realm, kind)
+		if err != nil {
+			return 0, err
+		}
+		count += pageCount
+		continuation = page.GetContinue()
+		if continuation == "" {
+			if remaining := page.GetRemainingItemCount(); remaining != nil && *remaining != 0 {
+				return 0, fmt.Errorf("incomplete %s realm dependency inventory", kind)
+			}
+			return count, nil
+		}
+		if seen[continuation] {
+			return 0, fmt.Errorf("repeated %s realm dependency continuation", kind)
+		}
+		seen[continuation] = true
+	}
+}
+
+func countRealmReferences(items []unstructured.Unstructured, realm *api.HankoRealm, kind string) (int, error) {
+	count := 0
+	for _, object := range items {
+		reference, _, err := unstructured.NestedString(object.Object, "spec", "realmRef")
+		if err != nil || object.GetNamespace() != realm.Namespace {
+			return 0, fmt.Errorf("invalid %s realm dependency inventory", kind)
+		}
+		if strings.TrimSpace(reference) == realm.Name {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (r *HankoRealmReconciler) waitForRealmDependents(ctx context.Context, realm *api.HankoRealm, counts map[string]int) (ctrl.Result, error) {

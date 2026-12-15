@@ -21,6 +21,16 @@ from urllib.request import Request, urlopen
 from tools.qualification.lib import keycloak_extension_source as extension
 from tools.qualification.scenarios import agentic_installed
 
+TIMEOUT_180S = "--timeout=180s"
+DEPLOYMENT_SYSTEM_OPERATOR = "deployment/system-operator"
+TIMEOUT_90S = "--timeout=90s"
+HANKO_OPERATOR_HANKO_SH = "hanko-operator.hanko.sh"
+HANKO_SH_RESOURCE_SERVER_OWNERSHIP = "hanko.sh/resource-server-ownership"
+STANDARD_TOKEN_EXCHANGE_ENABLED = "standard.token.exchange.enabled"
+ADMIN_REALMS_MANAGED_CLIENTS = "/admin/realms/managed/clients/"
+PERMISSION_RESOURCE = "permission/resource/"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 spec = importlib.util.spec_from_file_location("delegation_installed_base", ROOT / "tools/qualification/scenarios/workload_installed_test.py")
@@ -88,7 +98,38 @@ def validate_handoff(state, old_peer, new_peer, phase):
 
 def stable_client_attributes(client):
     return {key: value for key, value in client.get("attributes", {}).items()
-            if key not in (ATTRIBUTE, "hanko.sh/resource-server-ownership")}
+            if key not in (ATTRIBUTE, HANKO_SH_RESOURCE_SERVER_OWNERSHIP)}
+
+
+def document_summary(result, label, document, current, self_reference, resource_uid):
+    result[label + "_version_supported"] = type(document.get("version")) is int and document["version"] in ((1, 2) if label == "authorization" else (1,))
+    if label == "actor":
+        result["actor_self_matches"] = document.get("actor") == self_reference
+        result["actor_owner_count"] = len(document["owners"]) if isinstance(document.get("owners"), dict) else 0
+        return
+    result[label + "_owner_matches"] = document.get("ownerUID") == resource_uid
+    if label == "delegation":
+        result["delegation_audience_matches"] = document.get("audience") == self_reference
+        result["delegation_phase"] = document.get("phase") if document.get("phase") in PHASES else "unknown"
+    else:
+        result["journal_client_matches"] = document.get("objects", {}).get("resourceServerID") == current.get("id")
+        result["journal_counts"] = {name: len(document.get("objects", {}).get(name, []))
+                                    for name in ("scopes", "resources", "policies", "permissions")}
+
+
+def journal_objects(current, fallback):
+    try:
+        journal = json.loads(current.get("attributes", {}).get(HANKO_SH_RESOURCE_SERVER_OWNERSHIP, "{}"))
+        return journal.get("objects", {})
+    except (ValueError, TypeError, AttributeError):
+        return fallback
+
+
+def journal_coverage(recorded, values):
+    owned = {value.get("id") for value in recorded if isinstance(value, dict) and isinstance(value.get("id"), str)}
+    live = {value.get("id") or value.get("_id") for value in values if isinstance(value, dict)
+            and isinstance(value.get("id") or value.get("_id"), str)}
+    return {"recorded": len(owned), "recorded_missing_live": len(owned - live), "live_unrecorded": len(live - owned)}
 
 
 def ownership_summary(current, kind, uid, resource_uid):
@@ -101,9 +142,9 @@ def ownership_summary(current, kind, uid, resource_uid):
               "client_enabled": current.get("enabled") is True,
               "service_accounts_enabled": current.get("serviceAccountsEnabled") is True,
               "authorization_enabled": current.get("authorizationServicesEnabled") is True,
-              "exchange_enabled": attrs.get("standard.token.exchange.enabled") == "true"}
+              "exchange_enabled": attrs.get(STANDARD_TOKEN_EXCHANGE_ENABLED) == "true"}
     for label, attribute in (("delegation", ATTRIBUTE), ("actor", "oauth.bounded-delegation.actor.v1"),
-                             ("authorization", "hanko.sh/resource-server-ownership")):
+                             ("authorization", HANKO_SH_RESOURCE_SERVER_OWNERSHIP)):
         result[label + "_present"] = attribute in attrs
         if attribute not in attrs:
             continue
@@ -112,19 +153,7 @@ def ownership_summary(current, kind, uid, resource_uid):
             if not isinstance(document, dict):
                 raise ValueError()
             result[label + "_json_object"] = True
-            result[label + "_version_supported"] = type(document.get("version")) is int and document["version"] in ((1, 2) if label == "authorization" else (1,))
-            if label == "actor":
-                result["actor_self_matches"] = document.get("actor") == {"id": current.get("id"), "attribute": key, "value": uid}
-                result["actor_owner_count"] = len(document["owners"]) if isinstance(document.get("owners"), dict) else 0
-            else:
-                result[label + "_owner_matches"] = document.get("ownerUID") == resource_uid
-                if label == "delegation":
-                    result["delegation_audience_matches"] = document.get("audience") == {"id": current.get("id"), "attribute": key, "value": uid}
-                    result["delegation_phase"] = document.get("phase") if document.get("phase") in PHASES else "unknown"
-                else:
-                    result["journal_client_matches"] = document.get("objects", {}).get("resourceServerID") == current.get("id")
-                    result["journal_counts"] = {name: len(document.get("objects", {}).get(name, []))
-                                                for name in ("scopes", "resources", "policies", "permissions")}
+            document_summary(result, label, document, current, {"id": current.get("id"), "attribute": key, "value": uid}, resource_uid)
         except (ValueError, TypeError, KeyError, AttributeError):
             result[label + "_json_object"] = False
     return result
@@ -205,7 +234,7 @@ class Delegation(installed.Installed):
                 "volumes": [{"name": "settings", "configMap": {"name": "delegation-resource"}}, {"name": "tls", "secret": {"secretName": "keycloak-tls", "defaultMode": 288}}]}},
             {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "delegation-resource", "namespace": "auth"},
              "spec": {"selector": {"app": "delegation-resource"}, "ports": [{"port": 8445, "targetPort": 8445}]}})
-        self.kubectl("wait", "--for=condition=Ready", "pod/delegation-resource", "-n", "auth", "--timeout=180s")
+        self.kubectl("wait", "--for=condition=Ready", "pod/delegation-resource", "-n", "auth", TIMEOUT_180S)
 
     def probe(self, action, client="delegation-actor", **private):
         anchor = self.workload_anchors[client]
@@ -326,25 +355,25 @@ class Delegation(installed.Installed):
 
     def stop_operator(self):
         self.stop_log_capture()
-        self.kubectl("scale", "deployment/system-operator", "-n", "auth", "--replicas=0")
-        self.kubectl("wait", "--for=delete", "pods", "-n", "auth", "-l", "app.kubernetes.io/instance=system", "--timeout=90s")
+        self.kubectl("scale", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", "--replicas=0")
+        self.kubectl("wait", "--for=delete", "pods", "-n", "auth", "-l", "app.kubernetes.io/instance=system", TIMEOUT_90S)
 
     def start_operator(self):
-        self.kubectl("scale", "deployment/system-operator", "-n", "auth", "--replicas=" + ("2" if self.ha_only else "1"))
-        self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
+        self.kubectl("scale", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", "--replicas=" + ("2" if self.ha_only else "1"))
+        self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_180S)
         self.start_log_capture()
 
     def agentic_leader_turnover(self):
         if not self.ha_only:
             raise ValueError("Agent leader turnover requires the two-replica fixture")
         scale.Scale.await_leader(self)
-        holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+        holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
         self.stop_log_capture()
-        self.kubectl("delete", "pod", holder.rsplit("_", 1)[0], "-n", "auth", "--wait=true", "--timeout=90s")
+        self.kubectl("delete", "pod", holder.rsplit("_", 1)[0], "-n", "auth", "--wait=true", TIMEOUT_90S)
         self.scraper.close()
-        self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
+        self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_180S)
         scale.Scale.await_leader(self)
-        current = self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity")
+        current = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity")
         self.record("agentic_actual_lease_holder_replaced", bool(current) and current != holder)
         self.start_log_capture()
 
@@ -355,7 +384,7 @@ class Delegation(installed.Installed):
 
     def phase_recovery(self):
         baseline = self.native_inventory()
-        path = "/admin/realms/managed/clients/" + self.client("managed", "installed-api")["id"]
+        path = ADMIN_REALMS_MANAGED_CLIENTS + self.client("managed", "installed-api")["id"]
         status_path = "/apis/hanko.sh/v1alpha1/namespaces/auth/hankoresourceservers/installed-server/status"
         for index, phase in enumerate(PHASES):
             self.report["active_phase"] = "recovery_" + phase
@@ -384,15 +413,21 @@ class Delegation(installed.Installed):
             self.report["recovery"].append({"phase": phase, "accepted_write_status": accepted["upstream_status"],
                 "lost_acknowledgement": True, "status_lost": True, "status_failure": "post_commit_after_native_recovery", "inventory_preserved": same, "methods_preserved": methods})
 
+    def client_preserved(self, name, original):
+        client = self.client("managed", name)
+        if client["id"] != original["id"] or stable_client_attributes(client) != stable_client_attributes(original):
+            return False
+        return name not in IDENTITIES or client["clientAuthenticatorType"] == "federated-jwt"
+
     def ha_phase_recovery(self):
         baseline, original = self.native_inventory(), self.document()
         clients = {name: self.client("managed", name) for name in ("installed-api", *IDENTITIES)}
         identities = {name: client["id"] for name, client in clients.items()}
-        path = "/admin/realms/managed/clients/" + identities["installed-api"]
+        path = ADMIN_REALMS_MANAGED_CLIENTS + identities["installed-api"]
         for index, phase in enumerate(PHASES):
             self.report["active_phase"] = "ha_recovery_" + phase
             scale.Scale.await_leader(self)
-            holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+            holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
             pod = holder.rsplit("_", 1)[0]
             peer = self.get("pod", pod)["status"].get("podIP")
             if not peer:
@@ -405,18 +440,18 @@ class Delegation(installed.Installed):
             accepted = self.await_fault("keycloak")
             checkpoint = self.document()
             if (accepted.get("upstream_status") not in (200, 204) or checkpoint.get("phase") != phase
-                    or self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity") != holder):
+                    or self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") != holder):
                 raise ValueError("Delegation checkpoint was not accepted under the selected holder")
             # Keep provider writes blocked until this exact old process is gone.
             # The standby retains its API/lease access throughout; no status,
             # journal, approval or replica-count rewrite completes the handoff.
             self.stop_log_capture()
-            self.kubectl("delete", "pod", pod, "-n", "auth", "--wait=true", "--timeout=90s")
+            self.kubectl("delete", "pod", pod, "-n", "auth", "--wait=true", TIMEOUT_90S)
             self.control("keycloak", None)
             self.scraper.close()
-            self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
+            self.kubectl("rollout", "status", DEPLOYMENT_SYSTEM_OPERATOR, "-n", "auth", TIMEOUT_180S)
             scale.Scale.await_leader(self)
-            current = self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity")
+            current = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity")
             if not current or current == holder:
                 raise ValueError("Delegation did not replace the actual lease holder")
             self.start_log_capture()
@@ -427,13 +462,8 @@ class Delegation(installed.Installed):
             expected = copy.deepcopy(original)
             expected["revision"] = checkpoint["revision"]
             expected["grants"][0]["maxTTLSeconds"] = 23 - index
-            same = self.native_inventory() == baseline and self.document() == expected
-            for name, identity in identities.items():
-                client = self.client("managed", name)
-                same = same and client["id"] == identity and stable_client_attributes(client) == stable_client_attributes(clients[name])
-                if name in IDENTITIES:
-                    same = same and client["clientAuthenticatorType"] == "federated-jwt"
-            if not same:
+            if not (self.native_inventory() == baseline and self.document() == expected
+                    and all(self.client_preserved(name, clients[name]) for name in identities)):
                 raise ValueError("Delegation handoff changed native identity, authority or authentication")
             self.positive()
             self.report["ha_recovery"].append({"phase": phase, "complete": True, "leader_replaced": True,
@@ -443,7 +473,7 @@ class Delegation(installed.Installed):
             self.record("delegation_ha_recovers_" + phase)
 
     def drift_and_outage(self):
-        path = "/admin/realms/managed/clients/" + self.client("managed", "installed-api")["id"]
+        path = ADMIN_REALMS_MANAGED_CLIENTS + self.client("managed", "installed-api")["id"]
         self.control("keycloak", {"method": "PUT", "path": path, "document_attribute": ATTRIBUTE, "phase": "Prepared", "action": "deny"}, reset=True)
         self.set_spec(24)
         self.await_fault("keycloak")
@@ -464,11 +494,11 @@ class Delegation(installed.Installed):
         subject = self.input("delegation-subject")
         self.stop_operator()
         current = self.client("managed", "delegation-actor")
-        current["attributes"]["standard.token.exchange.enabled"] = "false"
-        self.api("PUT", "/admin/realms/managed/clients/" + current["id"], current)
+        current["attributes"][STANDARD_TOKEN_EXCHANGE_ENABLED] = "false"
+        self.api("PUT", ADMIN_REALMS_MANAGED_CLIENTS + current["id"], current)
         self.refused("disabled_exchange_refused", self.exchange(subject, actor))
-        current["attributes"]["standard.token.exchange.enabled"] = "true"
-        self.api("PUT", "/admin/realms/managed/clients/" + current["id"], current)
+        current["attributes"][STANDARD_TOKEN_EXCHANGE_ENABLED] = "true"
+        self.api("PUT", ADMIN_REALMS_MANAGED_CLIENTS + current["id"], current)
         self.start_operator()
         self.server_ready()
 
@@ -502,7 +532,7 @@ class Delegation(installed.Installed):
     def deletion_recovery(self):
         self.stop_operator()
         client = self.client("managed", "installed-api")
-        prefix = "/admin/realms/managed/clients/" + client["id"] + "/authz/resource-server/"
+        prefix = ADMIN_REALMS_MANAGED_CLIENTS + client["id"] + "/authz/resource-server/"
         self.api("POST", prefix + "scope", {"name": "foreign-scope"})
         scope = next(v for v in self.api("GET", prefix + "scope") if v["name"] == "foreign-scope")
         self.api("POST", prefix + "resource", {"name": "foreign-resource", "uris": ["https://foreign.invalid/private"], "scopes": [{"id": scope["id"], "name": scope["name"]}]})
@@ -514,7 +544,7 @@ class Delegation(installed.Installed):
         self.api("POST", prefix + "permission/resource", {"name": "foreign-dependency", "type": "resource", "logic": "POSITIVE", "decisionStrategy": "UNANIMOUS",
                  "resources": [self.resource_ids["allowed"]], "policies": [policy["id"]]})
         permission = next(v for v in self.api("GET", prefix + "permission/resource?fields=*") if v["name"] == "foreign-dependency")
-        original = self.api("GET", prefix + "permission/resource/" + permission["id"])
+        original = self.api("GET", prefix + PERMISSION_RESOURCE + permission["id"])
         owned = [value["id"] for value in self.get("hankoresourceserver", "installed-server")["status"]["managedObjects"]["permissions"]]
         actor, subject = self.input(), self.input("delegation-subject")
         self.kubectl("delete", "hankoresourceserver", "installed-server", "-n", "auth", "--wait=false")
@@ -524,10 +554,10 @@ class Delegation(installed.Installed):
             return bool(value["metadata"].get("deletionTimestamp") and value["metadata"].get("finalizers")) and any(
                 c.get("reason") == "CleanupConflict" and c.get("status") == "False" for c in value.get("status", {}).get("conditions", []))
         wait("foreign incoming dependency retains the finalizer", blocked, 180)
-        self.record("foreign_dependency_preserved_on_cleanup_refusal", self.api("GET", prefix + "permission/resource/" + permission["id"]) == original)
+        self.record("foreign_dependency_preserved_on_cleanup_refusal", self.api("GET", prefix + PERMISSION_RESOURCE + permission["id"]) == original)
         self.refused("blocked_deletion_already_stops_issuance", self.exchange(subject, actor))
         self.control("keycloak", {"method": "DELETE", "path": prefix + "permission/" + owned[0], "action": "lost-ack"}, reset=True)
-        self.api("DELETE", prefix + "permission/resource/" + permission["id"])
+        self.api("DELETE", prefix + PERMISSION_RESOURCE + permission["id"])
         accepted = self.await_fault("keycloak")
         self.record("accepted_cleanup_delete_acknowledgement_lost", accepted["upstream_status"] in (200, 204))
         self.stop_operator()
@@ -605,76 +635,74 @@ class Delegation(installed.Installed):
                 "keycloak_version", "kubernetes_version", "complete", "publishable", "started_at", "completed_at", "checks", "recovery", "ha_recovery", "initial_convergence_seconds", "revocation_seconds", "keycloak_profiles", "hub_payloads_inspected", "limits", "active_phase", "failure_ownership")
         return {key: self.report[key] for key in (*keys, "agentic", "child_execution_coverage") if key in self.report}
 
+    def diagnostic_kube(self, state, kind, name):
+        if time.monotonic() >= state["deadline"]:
+            raise ValueError()
+        raw = system.diagnostics.bounded_command([str(self.args.kubectl), "--kubeconfig", str(self.config),
+            "--request-timeout=2s", "get", kind, name, "-n", "auth", "-o", "json"], 2)
+        return json.loads(raw)["metadata"]["uid"]
+
+    def diagnostic_token(self):
+        fields = {"client_id": "admin-cli", "grant_type": "password", "username": "fixture-admin", "password": self.password}
+        request = Request(self.endpoint + "/realms/master/protocol/openid-connect/token", data=urlencode(fields).encode())
+        with urlopen(request, context=self.http, timeout=2) as response:
+            raw = response.read(65_537)
+        if len(raw) > 65_536:
+            raise ValueError()
+        token = json.loads(raw)["access_token"]
+        if not isinstance(token, str) or not token:
+            raise ValueError()
+        self.sensitive.append(token)
+        return token
+
+    def diagnostic_get(self, state, path):
+        if time.monotonic() >= state["deadline"]:
+            raise ValueError()
+        if state["token"] is None:
+            state["token"] = self.diagnostic_token()
+        request = Request(self.endpoint + path, headers={"Authorization": "Bearer " + state["token"]})
+        with urlopen(request, context=self.http, timeout=2) as response:
+            raw = response.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise ValueError()
+        return json.loads(raw)
+
+    def diagnostic_clients(self, state, snapshot, resource_uid, by_name):
+        audience_objects = {}
+        for name, kind, resource in [("installed-api", "HankoApplication", "hankoapplication"),
+                                      *((name, "HankoServiceAccount", "hankoserviceaccount") for name in IDENTITIES)]:
+            uid = self.diagnostic_kube(state, resource, name)
+            identifier = by_name[name]
+            if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", identifier):
+                raise ValueError()
+            current = self.diagnostic_get(state, ADMIN_REALMS_MANAGED_CLIENTS + quote(identifier, safe=""))
+            summary = ownership_summary(current, kind, uid, resource_uid)
+            summary["native_id_matches"] = current.get("id") == identifier
+            snapshot["clients"].append(summary)
+            if name == "installed-api":
+                audience_objects = journal_objects(current, audience_objects)
+        return audience_objects
+
     def capture_ownership_failure(self):
         # Best effort, read-only, <=25 seconds plus a final token/read pair
         # (<=4 seconds). Diagnostic failures never replace the original error.
         snapshot = {"complete": False, "clients": [], "native_counts": {}, "journal_coverage": {}}
         self.report["failure_ownership"] = snapshot
-        deadline = time.monotonic() + 25
-        diagnostic_token = None
-
-        def kube(kind, name):
-            if time.monotonic() >= deadline:
-                raise ValueError()
-            raw = system.diagnostics.bounded_command([str(self.args.kubectl), "--kubeconfig", str(self.config),
-                "--request-timeout=2s", "get", kind, name, "-n", "auth", "-o", "json"], 2)
-            return json.loads(raw)["metadata"]["uid"]
-
-        def get(path):
-            nonlocal diagnostic_token
-            if time.monotonic() >= deadline:
-                raise ValueError()
-            if diagnostic_token is None:
-                fields = {"client_id": "admin-cli", "grant_type": "password", "username": "fixture-admin", "password": self.password}
-                request = Request(self.endpoint + "/realms/master/protocol/openid-connect/token", data=urlencode(fields).encode())
-                with urlopen(request, context=self.http, timeout=2) as response:
-                    raw = response.read(65_537)
-                if len(raw) > 65_536:
-                    raise ValueError()
-                diagnostic_token = json.loads(raw)["access_token"]
-                if not isinstance(diagnostic_token, str) or not diagnostic_token:
-                    raise ValueError()
-                self.sensitive.append(diagnostic_token)
-            request = Request(self.endpoint + path, headers={"Authorization": "Bearer " + diagnostic_token})
-            with urlopen(request, context=self.http, timeout=2) as response:
-                raw = response.read(1_048_577)
-            if len(raw) > 1_048_576:
-                raise ValueError()
-            return json.loads(raw)
-
+        state = {"deadline": time.monotonic() + 25, "token": None}
         try:
-            resource_uid = kube("hankoresourceserver", "installed-server")
-            clients = get("/admin/realms/managed/clients?first=0&max=100")
+            resource_uid = self.diagnostic_kube(state, "hankoresourceserver", "installed-server")
+            clients = self.diagnostic_get(state, "/admin/realms/managed/clients?first=0&max=100")
             if not isinstance(clients, list) or len(clients) >= 100:
                 raise ValueError()
             by_name = {value["clientId"]: value["id"] for value in clients}
-            audience_objects = {}
-            for name, kind, resource in [("installed-api", "HankoApplication", "hankoapplication"),
-                                          *((name, "HankoServiceAccount", "hankoserviceaccount") for name in IDENTITIES)]:
-                uid = kube(resource, name)
-                identifier = by_name[name]
-                if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", identifier):
-                    raise ValueError()
-                current = get("/admin/realms/managed/clients/" + quote(identifier, safe=""))
-                summary = ownership_summary(current, kind, uid, resource_uid)
-                summary["native_id_matches"] = current.get("id") == identifier
-                snapshot["clients"].append(summary)
-                if name == "installed-api":
-                    try:
-                        journal = json.loads(current.get("attributes", {}).get("hanko.sh/resource-server-ownership", "{}"))
-                        audience_objects = journal.get("objects", {})
-                    except (ValueError, TypeError, AttributeError):
-                        pass
+            audience_objects = self.diagnostic_clients(state, snapshot, resource_uid, by_name)
             audience = quote(by_name["installed-api"], safe="")
             for name, key in (("scope", "scopes"), ("resource", "resources"), ("policy", "policies"), ("permission", "permissions")):
-                values = get(f"/admin/realms/managed/clients/{audience}/authz/resource-server/{name}?first=0&max=100")
+                values = self.diagnostic_get(state, f"/admin/realms/managed/clients/{audience}/authz/resource-server/{name}?first=0&max=100")
                 if not isinstance(values, list) or len(values) >= 100:
                     raise ValueError()
                 snapshot["native_counts"][name] = len(values)
-                owned = {value.get("id") for value in audience_objects.get(key, []) if isinstance(value, dict) and isinstance(value.get("id"), str)}
-                live = {value.get("id") or value.get("_id") for value in values if isinstance(value, dict)
-                        and isinstance(value.get("id") or value.get("_id"), str)}
-                snapshot["journal_coverage"][name] = {"recorded": len(owned), "recorded_missing_live": len(owned - live), "live_unrecorded": len(live - owned)}
+                snapshot["journal_coverage"][name] = journal_coverage(audience_objects.get(key, []), values)
             snapshot["complete"] = True
         except Exception:
             pass

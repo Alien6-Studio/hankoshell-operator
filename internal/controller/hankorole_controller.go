@@ -46,17 +46,7 @@ func (r *HankoRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return result, err
 	}
 	if err := validateStandaloneAuthorityRole(&role, r.ProtectedRealm); err != nil {
-		if !role.DeletionTimestamp.IsZero() {
-			return r.releaseInvalidRole(ctx, &role, err.Error())
-		}
-		patch := client.MergeFrom(role.DeepCopy())
-		role.Status.Phase = "Error"
-		roleEvidence(&role.Status).process(role.Generation, effectiveRoleMode(&role) == ModeObserve)
-		iamCondition(&role.Status.Conditions, role.Generation, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", err.Error())
-		if patchErr := r.Status().Patch(ctx, &role, patch); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+		return r.rejectReservedStandaloneRole(ctx, &role, err)
 	}
 
 	if handled, result, err := reconcileOwnershipAcquisition(ctx, r.Client, r.APIReader, &role, kcForObject(r.Pool, role.Namespace, role.Labels), r.roleAcquisitionGuard); handled {
@@ -64,27 +54,7 @@ func (r *HankoRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	driver := r.roleDriver(&role)
 	if err := r.validateRoleAuthority(ctx, &role, driver); err != nil {
-		if !role.DeletionTimestamp.IsZero() {
-			if isReservedAuthorityRoleViolation(err) {
-				return r.releaseInvalidRole(ctx, &role, err.Error())
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify role authority before deletion: %w", err)
-		}
-		patch := client.MergeFrom(role.DeepCopy())
-		role.Status.Phase = "Error"
-		roleEvidence(&role.Status).process(role.Generation, effectiveRoleMode(&role) == ModeObserve)
-		reason := "AuthorityRoleLookupFailed"
-		if isReservedAuthorityRoleViolation(err) {
-			reason = "ReservedAuthorityRole"
-		}
-		iamCondition(&role.Status.Conditions, role.Generation, "Synced", metav1.ConditionFalse, reason, err.Error())
-		if patchErr := r.Status().Patch(ctx, &role, patch); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		if isReservedAuthorityRoleViolation(err) {
-			return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
-		}
-		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify role authority: %w", err)
+		return r.rejectRoleAuthority(ctx, &role, err)
 	}
 
 	// ── Deletion path ─────────────────────────────────────────────────────────
@@ -97,32 +67,78 @@ func (r *HankoRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return r.rolePlanError(ctx, &role, nil, "PlanRejected", err, nil)
 	}
 	if effectiveRoleMode(&role) == ModeObserve {
-		if controllerutil.ContainsFinalizer(&role, roleFinalizerName) {
-			controllerutil.RemoveFinalizer(&role, roleFinalizerName)
-			if err := r.Update(ctx, &role); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		if err := r.validateRoleExecution(ctx, &role, driver, plan); err != nil {
-			return r.rolePlanError(ctx, &role, &plan, "StalePlan", err, nil)
-		}
-		state, err := driver.Observe(ctx, plan)
-		if err != nil {
-			return r.rolePlanError(ctx, &role, &plan, "ObserveFailed", err, nil)
-		}
-		if err := r.validateRoleAuthority(ctx, &role, driver); err != nil {
-			return r.rolePlanError(ctx, &role, &plan, "ReservedAuthorityRole", err, &state)
-		}
-		return r.roleObservation(ctx, &role, plan, state, true)
+		return r.reconcileRoleObserve(ctx, &role, driver, plan)
 	}
-	if err := r.ensureRoleFinalizer(ctx, &role); err != nil {
+	return r.reconcileRoleManage(ctx, &role, driver, plan)
+}
+
+func (r *HankoRoleReconciler) rejectReservedStandaloneRole(ctx context.Context, role *hankoshv1alpha1.HankoRole, cause error) (ctrl.Result, error) {
+	if !role.DeletionTimestamp.IsZero() {
+		return r.releaseInvalidRole(ctx, role, cause.Error())
+	}
+	patch := client.MergeFrom(role.DeepCopy())
+	role.Status.Phase = "Error"
+	roleEvidence(&role.Status).process(role.Generation, effectiveRoleMode(role) == ModeObserve)
+	iamCondition(&role.Status.Conditions, role.Generation, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", cause.Error())
+	if patchErr := r.Status().Patch(ctx, role, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+}
+
+func (r *HankoRoleReconciler) rejectRoleAuthority(ctx context.Context, role *hankoshv1alpha1.HankoRole, cause error) (ctrl.Result, error) {
+	if !role.DeletionTimestamp.IsZero() {
+		if isReservedAuthorityRoleViolation(cause) {
+			return r.releaseInvalidRole(ctx, role, cause.Error())
+		}
+		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify role authority before deletion: %w", cause)
+	}
+	patch := client.MergeFrom(role.DeepCopy())
+	role.Status.Phase = "Error"
+	roleEvidence(&role.Status).process(role.Generation, effectiveRoleMode(role) == ModeObserve)
+	reason := "AuthorityRoleLookupFailed"
+	if isReservedAuthorityRoleViolation(cause) {
+		reason = "ReservedAuthorityRole"
+	}
+	iamCondition(&role.Status.Conditions, role.Generation, "Synced", metav1.ConditionFalse, reason, cause.Error())
+	if patchErr := r.Status().Patch(ctx, role, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	if isReservedAuthorityRoleViolation(cause) {
+		return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+	}
+	return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify role authority: %w", cause)
+}
+
+func (r *HankoRoleReconciler) reconcileRoleObserve(ctx context.Context, role *hankoshv1alpha1.HankoRole, driver roles.Driver, plan roles.Plan) (ctrl.Result, error) {
+	if controllerutil.ContainsFinalizer(role, roleFinalizerName) {
+		controllerutil.RemoveFinalizer(role, roleFinalizerName)
+		if err := r.Update(ctx, role); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if err := r.validateRoleExecution(ctx, role, driver, plan); err != nil {
+		return r.rolePlanError(ctx, role, &plan, "StalePlan", err, nil)
+	}
+	state, err := driver.Observe(ctx, plan)
+	if err != nil {
+		return r.rolePlanError(ctx, role, &plan, "ObserveFailed", err, nil)
+	}
+	if err := r.validateRoleAuthority(ctx, role, driver); err != nil {
+		return r.rolePlanError(ctx, role, &plan, "ReservedAuthorityRole", err, &state)
+	}
+	return r.roleObservation(ctx, role, plan, state, true)
+}
+
+func (r *HankoRoleReconciler) reconcileRoleManage(ctx context.Context, role *hankoshv1alpha1.HankoRole, driver roles.Driver, plan roles.Plan) (ctrl.Result, error) {
+	if err := r.ensureRoleFinalizer(ctx, role); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.validateRoleExecution(ctx, &role, driver, plan); err != nil {
-		return r.rolePlanError(ctx, &role, &plan, "StalePlan", err, nil)
+	if err := r.validateRoleExecution(ctx, role, driver, plan); err != nil {
+		return r.rolePlanError(ctx, role, &plan, "StalePlan", err, nil)
 	}
-	if err := r.validateRoleAuthority(ctx, &role, driver); err != nil {
-		return r.rolePlanError(ctx, &role, &plan, "AuthorityRoleLookupFailed", err, nil)
+	if err := r.validateRoleAuthority(ctx, role, driver); err != nil {
+		return r.rolePlanError(ctx, role, &plan, "AuthorityRoleLookupFailed", err, nil)
 	}
 	state, err := driver.Reconcile(ctx, plan)
 	if err != nil {
@@ -130,16 +146,17 @@ func (r *HankoRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if errors.Is(err, roles.ErrOwnershipConflict) {
 			reason = "OwnershipConflict"
 		}
-		return r.rolePlanError(ctx, &role, &plan, reason, err, &state)
+		return r.rolePlanError(ctx, role, &plan, reason, err, &state)
 	}
-	if err := r.validateRoleExecution(ctx, &role, driver, plan); err != nil {
-		return r.rolePlanError(ctx, &role, &plan, "StalePlan", err, &state)
+	if err := r.validateRoleExecution(ctx, role, driver, plan); err != nil {
+		return r.rolePlanError(ctx, role, &plan, "StalePlan", err, &state)
 	}
-	if err := r.validateRoleAuthority(ctx, &role, driver); err != nil {
-		return r.rolePlanError(ctx, &role, &plan, "ReservedAuthorityRole", err, &state)
+	if err := r.validateRoleAuthority(ctx, role, driver); err != nil {
+		return r.rolePlanError(ctx, role, &plan, "ReservedAuthorityRole", err, &state)
 	}
-	return r.roleObservation(ctx, &role, plan, state, false)
+	return r.roleObservation(ctx, role, plan, state, false)
 }
+
 func (r *HankoRoleReconciler) roleDriver(role *hankoshv1alpha1.HankoRole) roles.Driver {
 	if r.DriverFactory != nil {
 		return r.DriverFactory(role.Namespace, role.Labels)

@@ -15,8 +15,8 @@ import (
 
 // HankoOrganization represents one hierarchical organization node, reconciled
 // into Keycloak as a realm group whose realm-role mappings become the members'
-// effective roles. It is the authoritative source Trunx consumes via claims
-// (HKX-09): the organization is declared here, not in Trunx's database.
+// effective roles. It is the authoritative source consuming applications read
+// via claims: the organization is declared here, not in an application database.
 type HankoOrganization struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -49,7 +49,7 @@ type HankoOrganizationSpec struct {
 	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]+$`
 	Name string `json:"name"`
 
-	// Slug is the stable, URL-safe identifier surfaced to Trunx. When empty it
+	// Slug is the stable, URL-safe identifier surfaced to consumers. When empty it
 	// is derived from Name by the consumer.
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
 	// +kubebuilder:validation:MaxLength=253
@@ -69,9 +69,9 @@ type HankoOrganizationSpec struct {
 	Roles []string `json:"roles,omitempty"`
 
 	// ClientRoles maps client-scoped roles onto this organization's group, one
-	// entry per client. This is the per-application half of the node model
-	// (HKX-09): members of the node inherit each client's listed roles in
-	// tokens issued for that client. Referenced clients and roles must already
+	// entry per client. This is the per-application half of the node model:
+	// members of the node inherit each client's listed roles in tokens issued
+	// for that client. Referenced clients and roles must already
 	// exist (typically declared by a HankoApplication).
 	// +kubebuilder:validation:MaxItems=64
 	ClientRoles []OrganizationClientRoles `json:"clientRoles,omitempty"`
@@ -101,7 +101,7 @@ type HankoOrganizationSpec struct {
 // OrganizationClientRoles lists the client-scoped roles granted to an
 // organization node for a single Keycloak client.
 type OrganizationClientRoles struct {
-	// Client is the Keycloak clientID owning the roles, e.g. "trunx-dashboard".
+	// Client is the Keycloak clientID owning the roles, e.g. "app-dashboard".
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=255

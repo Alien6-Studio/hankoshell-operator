@@ -61,7 +61,7 @@ func (f *agentFixture) taskRequest(ctx context.Context, method, path string, bod
 	if err != nil {
 		return nil, errors.New("fixture task request refused")
 	}
-	request.Header.Set("Authorization", "Bearer "+bearer)
+	request.Header.Set("Authorization", bearerPrefix+bearer)
 	request.Header.Set("Content-Type", "application/json")
 	response, err := f.client.Do(request)
 	if err != nil {

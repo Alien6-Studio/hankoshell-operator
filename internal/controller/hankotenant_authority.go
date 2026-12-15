@@ -34,7 +34,7 @@ func (r *HankoTenantReconciler) fleetHubAuthority(ctx context.Context, tenant *a
 	if tenant.Status.FleetPlan != nil {
 		accepted = tenant.Status.FleetPlan.HubEndpointHash
 	}
-	return fleetplan.ApproveHub([]byte(cm.Data["rollout.json"]), fleetTenantTarget(tenant), tenant.Spec.HubEndpoint, accepted)
+	return fleetplan.ApproveHub([]byte(cm.Data[fleetRolloutKey]), fleetTenantTarget(tenant), tenant.Spec.HubEndpoint, accepted)
 }
 
 func (r *HankoTenantReconciler) tenantHubClient(tenant *api.HankoTenant, tenantID, token string) *hub.Client {
@@ -53,7 +53,7 @@ func (r *HankoTenantReconciler) fleetDecommissionAuthority(ctx context.Context, 
 		return fleetplan.Refusal("FleetTrustUnavailable")
 	}
 	target := fleetTenantTarget(tenant)
-	return fleetplan.ApproveDecommission([]byte(cm.Data["rollout.json"]), target, fleetplan.DecommissionIdentity(target, command.RequestedAt, command.Deadline))
+	return fleetplan.ApproveDecommission([]byte(cm.Data[fleetRolloutKey]), target, fleetplan.DecommissionIdentity(target, command.RequestedAt, command.Deadline))
 }
 
 func setTenantSyncedCondition(tenant *api.HankoTenant, status metav1.ConditionStatus, reason, message string) {

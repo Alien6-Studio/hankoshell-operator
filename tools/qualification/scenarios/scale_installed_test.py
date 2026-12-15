@@ -21,6 +21,11 @@ from urllib.request import Request, urlopen
 
 import yaml
 
+CA_CRT = "ca.crt"
+HANKO_OPERATOR_HANKO_SH = "hanko-operator.hanko.sh"
+ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000 = "/admin/realms/scale-000/roles/scale-role-000000"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -45,16 +50,25 @@ STATUS_REASONS = {"Reconciled", "Observed", "ReconcileFailed", "OwnershipConflic
                   "ParentPending", "ParentNotReady", "ReadBackFailed", "CapabilityUnsupported", "ConfigurationInvalid"}
 
 
+PROFILE_SECONDS = {"smoke": 90, "scale": 300}
+
+
+def bucket(value, known):
+    if value in known:
+        return value
+    return "Other" if value else "Missing"
+
+
 def status_counts(objects):
     """Fixed buckets only: never retain remote reasons, messages or identities."""
     phases, reasons = {}, {}
     for obj in objects:
         status = obj.get("status", {})
         phase = status.get("phase")
-        phase = phase if phase in STATUS_PHASES else "Other" if phase else "Missing"
+        phase = bucket(phase, STATUS_PHASES)
         phases[phase] = phases.get(phase, 0) + 1
         reason = next((c.get("reason") for c in status.get("conditions", []) if c.get("type") == "Synced"), None)
-        reason = reason if reason in STATUS_REASONS else "Other" if reason else "Missing"
+        reason = bucket(reason, STATUS_REASONS)
         reasons[reason] = reasons.get(reason, 0) + 1
     return {"phases": phases, "synced_reasons": reasons}
 
@@ -84,7 +98,7 @@ def parameters(args):
         raise ValueError("Fixture counts exceed reviewed realm/object bounds")
     if counts["grants"] > counts["applications"] or not 1 <= args.workers <= 8:
         raise ValueError("Grants need distinct applications and workers must be 1..8")
-    seconds = args.seconds if args.seconds is not None else (90 if args.profile == "smoke" else 300 if args.profile == "scale" else 86400)
+    seconds = args.seconds if args.seconds is not None else PROFILE_SECONDS.get(args.profile, 86400)
     if not 60 <= seconds <= 604800 or args.profile == "soak" and seconds < 86400:
         raise ValueError("Soak requires at least 86400 measured seconds; short runs remain smoke/scale")
     return counts, seconds
@@ -127,13 +141,45 @@ def checkout(revision):
         raise ValueError("Scale qualification requires the exact clean source; use an isolated worktree for soak")
 
 
+def interrupt(*_):
+    raise KeyboardInterrupt()
+
+
+def dispose(fixture, report_path):
+    """Clean up the disposable environment and always write the redacted report."""
+    try:
+        fixture.cleanup()
+        fixture.report["cleanup_complete"] = True
+    except Exception:
+        fixture.report.update(complete=False, cleanup_complete=False)
+    report_path.write_text(native.safe_report(fixture.public_evidence(), fixture.sensitive))
+    return fixture.report["cleanup_complete"]
+
+
+def qualify_disposable(fixture, revision, report_path, cleanup_failure):
+    """Qualify, then dispose; the qualification failure wins over a cleanup failure."""
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        fixture.qualify()
+        checkout(revision)
+    except BaseException as caught:
+        fixture.report.update(complete=False, failure_type=type(caught).__name__)
+        if isinstance(caught, Exception):
+            system.diagnostics.capture(fixture, caught)
+        raise
+    finally:
+        cleaned = dispose(fixture, report_path)
+    if not cleaned:
+        raise RuntimeError(cleanup_failure)
+
+
 class Metrics:
     def __init__(self, fixture):
         self.fixture, self.forwards = fixture, {}
         self.pod_names = {}
         self.directory = fixture.private / "scale-metrics"
         self.directory.mkdir(mode=0o700)
-        ca, key = self.directory / "ca.crt", self.directory / "ca.key"
+        ca, key = self.directory / CA_CRT, self.directory / "ca.key"
         run([fixture.args.openssl, "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
              "-keyout", key, "-out", ca, "-days", str(fixture.certificate_days), "-subj", "/CN=scale-fixture", "-addext", "basicConstraints=critical,CA:true"])
         identity = "spiffe://qualification.example/scale/observer"
@@ -152,9 +198,10 @@ class Metrics:
         client, client_key = issue("client", "URI:" + identity, "clientAuth")
         fixture.sensitive.append(key.read_text().strip())
         fixture.apply(fixture.secret("scale-metrics-server", {"tls.crt": server.read_text(), "tls.key": server_key.read_text()}),
-                      fixture.secret("scale-metrics-ca", {"ca.crt": ca.read_text()}))
-        self.context = ssl.create_default_context(cafile=str(ca))
-        self.context.minimum_version = ssl.TLSVersion.TLSv1_3
+                      fixture.secret("scale-metrics-ca", {CA_CRT: ca.read_text()}))
+        context = ssl.create_default_context(cafile=str(ca))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.context = context
         self.context.load_cert_chain(client, client_key)
         fixture.install_values["metrics"] = {"enabled": True,
             "tls": {"serverSecret": "scale-metrics-server", "clientCASecret": "scale-metrics-ca", "allowedClientURIs": [identity]},
@@ -189,7 +236,7 @@ class Metrics:
                 process = subprocess.Popen([str(fixture.args.kubectl), "--kubeconfig", str(fixture.config), "port-forward", "-n", "auth", "pod/" + name,
                                             ":8080", "--address", "127.0.0.1"], stdout=stream, stderr=subprocess.STDOUT)
                 self.forwards[uid] = (process, stream, log)
-                wait("scale metrics forwarding", lambda: re.search(r"Forwarding from 127.0.0.1:(\d+)", log.read_text()), 30)
+                wait("scale metrics forwarding", lambda log=log: re.search(r"Forwarding from 127.0.0.1:(\d+)", log.read_text()), 30)
             process, _, log = self.forwards[uid]
             port = re.search(r"Forwarding from 127.0.0.1:(\d+)", log.read_text())[1]
             if process.poll() is not None:
@@ -255,7 +302,7 @@ class Scale(installed.Installed):
             if len(leaders) > 1:
                 raise ValueError("Multiple observed leaders during fixture startup or replacement")
             if leaders:
-                holder = self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity", "").rsplit("_", 1)[0]
+                holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity", "").rsplit("_", 1)[0]
                 if self.scraper.pod_names[leaders[0]] != holder:
                     raise ValueError("Observed metrics leader differs from the current lease holder")
                 return
@@ -292,7 +339,7 @@ class Scale(installed.Installed):
             self.api("POST", f'/admin/realms/master/users/{user["id"]}/role-mappings/clients/{proxy["id"]}', roles)
             self.api("POST", f'/admin/realms/master/clients/{identity["id"]}/scope-mappings/clients/{proxy["id"]}', roles)
         self.apply(self.secret("operator-credentials", {"client-id": "system-operator", "client-secret": self.credential}),
-                   self.secret("operator-ca", {"ca.crt": (self.private / "tls.crt").read_text()}))
+                   self.secret("operator-ca", {CA_CRT: (self.private / "tls.crt").read_text()}))
         token = self.access_token({"client_id": "system-operator", "client_secret": self.credential, "grant_type": "client_credentials"})
         self.api("GET", "/admin/realms/master/clients", token=token, expected=(403,))
         self.api("POST", "/admin/realms", {"realm": "forbidden-scale"}, token=token, expected=(403,))
@@ -345,23 +392,27 @@ class Scale(installed.Installed):
             measurement["seconds"] = round(time.monotonic() - started, 3)
             self.persist_progress()
 
+    def realm_clients(self, realm):
+        first = 0
+        while True:
+            page = self.api("GET", f"/admin/realms/{realm}/clients?first={first}&max=100")
+            yield from page
+            if len(page) < 100:
+                return
+            first += 100
+            if first > 2200:
+                raise ValueError("Native client inventory exceeds fixture budget")
+
     def snapshot_clients(self):
         identities = {}
         for index in range(self.counts["realms"]):
-            realm, first = f"scale-{index:03d}", 0
-            while True:
-                page = self.api("GET", f"/admin/realms/{realm}/clients?first={first}&max=100")
-                for obj in page:
-                    name = obj.get("clientId", "")
-                    if name.startswith("scale-app-"):
-                        if name in identities or not obj.get("id"):
-                            raise ValueError("Duplicate or missing native client identity")
-                        identities[name] = obj["id"]
-                if len(page) < 100:
-                    break
-                first += 100
-                if first > 2200:
-                    raise ValueError("Native client inventory exceeds fixture budget")
+            for obj in self.realm_clients(f"scale-{index:03d}"):
+                name = obj.get("clientId", "")
+                if not name.startswith("scale-app-"):
+                    continue
+                if name in identities or not obj.get("id"):
+                    raise ValueError("Duplicate or missing native client identity")
+                identities[name] = obj["id"]
         if len(identities) != self.counts["applications"]:
             raise ValueError("Native client inventory differs from created object count")
         return identities
@@ -370,7 +421,7 @@ class Scale(installed.Installed):
         base = [o for o in self.objects if o["kind"] in ("HankoRealm", "HankoRole", "HankoOrganization")]
         self.apply(*base)
         self.await_converged({"HankoRealm", "HankoRole", "HankoOrganization"}, phase="initial_dependencies")
-        old_holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+        old_holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
         leader = old_holder.rsplit("_", 1)[0]
         path = self.private / "burst.yaml"
         path.write_text(yaml.safe_dump_all(o for o in self.objects if o["kind"] == "HankoApplication"))
@@ -390,8 +441,8 @@ class Scale(installed.Installed):
             raise ValueError("No measured application load before leader removal")
         self.kubectl("delete", "pod", leader, "-n", "auth", "--wait=false")
         self.scraper.close()
-        wait("scale leader replacement", lambda: bool(self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity")) and
-             self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"] != old_holder, 120)
+        wait("scale leader replacement", lambda: bool(self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity")) and
+             self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"] != old_holder, 120)
         self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
         self.await_leader()
         try:
@@ -407,7 +458,7 @@ class Scale(installed.Installed):
         self.record("burst_and_leader_replacement_converge_without_duplicate_native_clients")
 
     def overload(self, target, status):
-        before = self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")
+        before = self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)
         rule = {"method": "GET", "path": "/apis/hanko.sh/" if target == "api" else "/admin/realms/",
                 "path_prefix": True, "action": "http-status", "status": status, "retry_after": 2}
         armed = self.control(target, rule)
@@ -419,13 +470,13 @@ class Scale(installed.Installed):
         self.record(target + "_" + str(status) + "_does_not_report_current_ready",
                     not (current.get("status", {}).get("phase") == "Ready" and current["status"].get("observedGeneration") == current["metadata"]["generation"]))
         if target == "api":
-            self.record("api_throttle_preserves_provider_until_authority_recovers", self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")["description"] == before["description"])
+            self.record("api_throttle_preserves_provider_until_authority_recovers", self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)["description"] == before["description"])
         state = self.control(target, None)
         self.report["faults"][target + "_" + str(status)] = {"triggered": triggered["triggered"],
             "refused_requests": state["traffic"].get("refused_requests", 0) - armed["traffic"].get("refused_requests", 0)}
         self.await_converged(phase=f"{target}_{status}_recovery")
         self.record(target + "_" + str(status) + "_recovers_without_manual_status_reset",
-                    self.api("GET", "/admin/realms/scale-000/roles/scale-role-000000")["description"] == description)
+                    self.api("GET", ADMIN_REALMS_SCALE_000_ROLES_SCALE_ROLE_000000)["description"] == description)
 
     def checked_sampling_gap(self, previous, observed, previous_wall, observed_wall):
         try:
@@ -555,26 +606,7 @@ def main():
     system.publication.publish.contract.security.verify(args.evidence, args.revision, system.VERSION, args.digest, args.archive)
     args.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="hankoshell-scale-private-") as directory:
-        fixture, error = Scale(args, Path(directory)), None
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        try:
-            fixture.qualify()
-            checkout(args.revision)
-        except BaseException as caught:
-            error = caught
-            fixture.report.update(complete=False, failure_type=type(caught).__name__)
-            if isinstance(caught, Exception):
-                system.diagnostics.capture(fixture, caught)
-        finally:
-            try:
-                fixture.cleanup()
-                fixture.report["cleanup_complete"] = True
-            except Exception:
-                fixture.report.update(complete=False, cleanup_complete=False)
-                error = error or RuntimeError("Disposable scale cleanup failed")
-            (args.output / "report.json").write_text(native.safe_report(fixture.public_evidence(), fixture.sensitive))
-        if error:
-            raise error
+        qualify_disposable(Scale(args, Path(directory)), args.revision, args.output / "report.json", "Disposable scale cleanup failed")
 
 
 if __name__ == "__main__":

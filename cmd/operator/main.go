@@ -129,7 +129,16 @@ func main() {
 		meshPolicyClient, err = client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
 		fatalIfError(err, "unable to initialise cross-namespace mesh policy projection client")
 	}
-	setupControllers(mgr, pool, projection, config.watchNamespace, hubHTTPClient, meshPolicyClient, meshPolicyNamespace, hubPolicy, config.enableLifecycle)
+	setupControllers(mgr, controllerSetup{
+		pool:                pool,
+		projection:          projection,
+		watchNamespace:      config.watchNamespace,
+		hubHTTPClient:       hubHTTPClient,
+		meshPolicyClient:    meshPolicyClient,
+		meshPolicyNamespace: meshPolicyNamespace,
+		hubPolicy:           hubPolicy,
+		lifecycleEnabled:    config.enableLifecycle,
+	})
 	setupHealthChecks(mgr, kc, config.watchNamespace, config.metricsAddr != "0")
 
 	ctrl.Log.Info("starting hanko-operator", "watchNamespace", config.watchNamespace)
@@ -226,17 +235,22 @@ func supervisionCollector(mgr ctrl.Manager, watchNamespace string) *supervision.
 	)
 }
 
-func setupControllers(
-	mgr ctrl.Manager,
-	pool *keycloak.Pool,
-	projection organizationProjectionRuntime,
-	watchNamespace string,
-	hubHTTPClient *http.Client,
-	meshPolicyClient client.Client,
-	meshPolicyNamespace string,
-	hubPolicy *hub.ContinuumPolicy,
-	lifecycleEnabled bool,
-) {
+// controllerSetup groups the runtime dependencies shared by controller wiring.
+type controllerSetup struct {
+	pool                *keycloak.Pool
+	projection          organizationProjectionRuntime
+	watchNamespace      string
+	hubHTTPClient       *http.Client
+	meshPolicyClient    client.Client
+	meshPolicyNamespace string
+	hubPolicy           *hub.ContinuumPolicy
+	lifecycleEnabled    bool
+}
+
+func setupControllers(mgr ctrl.Manager, deps controllerSetup) {
+	pool, projection, watchNamespace := deps.pool, deps.projection, deps.watchNamespace
+	hubHTTPClient, meshPolicyClient, meshPolicyNamespace := deps.hubHTTPClient, deps.meshPolicyClient, deps.meshPolicyNamespace
+	hubPolicy, lifecycleEnabled := deps.hubPolicy, deps.lifecycleEnabled
 	applicationSecretProjectionClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
 	fatalIfError(err, "unable to initialise application secret projection client")
 	protectedClientIDs := controlPlaneAuthorizedClientIDs()

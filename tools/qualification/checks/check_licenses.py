@@ -12,6 +12,9 @@ import subprocess
 
 from tools import versions as pins
 
+GO_MOD = "go.mod"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -23,6 +26,19 @@ EXCLUDED_DIRS = {".git", "node_modules", "testdata", "vendor"}
 MODULE_SUM = re.compile(r"h1:[A-Za-z0-9+/]{43}=")
 EXCEPTION_FIELDS = {"module", "version", "sum", "license", "justification", "expires"}
 SHIPPED_PLATFORMS = (("linux", "amd64"), ("linux", "arm64"))
+
+
+def check_exception(exception, allowed, today):
+    if (not isinstance(exception, dict) or set(exception) != EXCEPTION_FIELDS
+            or any(not isinstance(v, str) or not v.strip() for v in exception.values())):
+        raise ValueError("Invalid license exception fields")
+    if (not MODULE_SUM.fullmatch(exception["sum"]) or not exception["version"].startswith("v")
+            or exception["license"] not in allowed
+            or len(exception["justification"].strip()) < 20):
+        raise ValueError("Exception needs a module hash, an allowed license and a justification")
+    expiry = date.fromisoformat(exception["expires"])
+    if expiry.isoformat() != exception["expires"] or not today < expiry <= today + timedelta(days=365):
+        raise ValueError("Exception must be unexpired and reviewed within a year")
 
 
 def read_policy(path=POLICY, today=None):
@@ -44,16 +60,7 @@ def read_policy(path=POLICY, today=None):
     today = today or date.today()
     seen = set()
     for exception in policy["exceptions"]:
-        if (not isinstance(exception, dict) or set(exception) != EXCEPTION_FIELDS
-                or any(not isinstance(v, str) or not v.strip() for v in exception.values())):
-            raise ValueError("Invalid license exception fields")
-        if (not MODULE_SUM.fullmatch(exception["sum"]) or not exception["version"].startswith("v")
-                or exception["license"] not in policy["allowed_licenses"]
-                or len(exception["justification"].strip()) < 20):
-            raise ValueError("Exception needs a module hash, an allowed license and a justification")
-        expiry = date.fromisoformat(exception["expires"])
-        if expiry.isoformat() != exception["expires"] or not today < expiry <= today + timedelta(days=365):
-            raise ValueError("Exception must be unexpired and reviewed within a year")
+        check_exception(exception, policy["allowed_licenses"], today)
         key = (exception["module"], exception["version"])
         if key in seen:
             raise ValueError("Duplicate license exception")
@@ -87,8 +94,8 @@ def source_rules(cwd, policy):
     for name in ("GOFLAGS", "GOPRIVATE", "GONOSUMDB", "GOINSECURE"):
         if environment[name]:
             raise ValueError(name + " overrides are incompatible with the dependency policy")
-    if not sources["allow_replace"] and re.search(r"(?m)^\s*replace[\s(]", (cwd / "go.mod").read_text()):
-        raise ValueError("replace directives bypass the module source policy: " + str(cwd / "go.mod"))
+    if not sources["allow_replace"] and re.search(r"(?m)^\s*replace[\s(]", (cwd / GO_MOD).read_text()):
+        raise ValueError("replace directives bypass the module source policy: " + str(cwd / GO_MOD))
     run(["go", "mod", "verify"], cwd)
 
 
@@ -216,7 +223,7 @@ def cosign_workspace(directory):
     """Rebuild the synthetic module the image build uses, from the reviewed cosign pins."""
     cosign = pins.DATA["tools"]["cosign"]
     directory.mkdir(parents=True, exist_ok=True)
-    for name in ("go.mod", "go.sum"):
+    for name in (GO_MOD, "go.sum"):
         (directory / name).unlink(missing_ok=True)
     run(["go", "mod", "init", "hankoshell.local/cosign-build"], directory)
     run(["go", "get", f"{COSIGN_TARGET.rsplit('/cmd/', 1)[0]}/cmd/cosign@{cosign['version']}"], directory)

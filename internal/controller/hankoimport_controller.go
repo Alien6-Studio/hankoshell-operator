@@ -181,15 +181,7 @@ func (r *HankoImportReconciler) discoverImport(ctx context.Context, operation *h
 	}
 	selected := selectImportRealms(realms, operation.Spec.Realms)
 	sort.Slice(selected, func(i, j int) bool { return selected[i].URLName() < selected[j].URLName() })
-	operation.Status.Coverage = hankoshv1alpha1.ImportCoverage{Complete: true}
-	if len(selected) > 16 {
-		selected = selected[:16]
-		operation.Status.Coverage.Complete = false
-		operation.Status.Coverage.Truncated = true
-	}
-	if len(operation.Spec.Realms) > 0 && len(selected) != len(operation.Spec.Realms) {
-		operation.Status.Coverage.Complete = false
-	}
+	selected = recordImportCoverage(operation, selected)
 	includeIdentityProviders := operation.Spec.IncludeIdentityProviders == nil || *operation.Spec.IncludeIdentityProviders
 	discovered := make([]importedRealmData, 0, len(selected))
 	remainingInventory := 1024
@@ -209,13 +201,7 @@ func (r *HankoImportReconciler) discoverImport(ctx context.Context, operation *h
 		}
 		data.inventory = r.discoverRealmAdoption(ctx, operation, kc, realm, includeIdentityProviders, remainingInventory)
 		remainingInventory -= len(data.inventory.items)
-		if len(data.inventory.clients) > 0 {
-			apps := []keycloak.App{}
-			for _, c := range data.inventory.clients {
-				apps = append(apps, keycloak.App{ClientID: c.ClientID, Name: c.Name, Enabled: c.Enabled, Protocol: c.Protocol, PublicClient: c.PublicClient, ServiceAccountsEnabled: c.ServiceAccountsEnabled, StandardFlowEnabled: c.StandardFlowEnabled, RedirectURIs: c.RedirectURIs})
-			}
-			data.clients, data.accounts = classifyImportedApplications(apps)
-		}
+		classifyInventoryClients(&data)
 		discovered = append(discovered, data)
 	}
 	operation.Status.Discovered = importDiscoveryCounts(discovered)
@@ -223,6 +209,34 @@ func (r *HankoImportReconciler) discoverImport(ctx context.Context, operation *h
 		return nil, ctrl.Result{}, err
 	}
 	return discovered, ctrl.Result{}, nil
+}
+
+// recordImportCoverage initialises the coverage of the operation and bounds the
+// selected realms to the supported maximum.
+func recordImportCoverage(operation *hankoshv1alpha1.HankoImport, selected []keycloak.Realm) []keycloak.Realm {
+	operation.Status.Coverage = hankoshv1alpha1.ImportCoverage{Complete: true}
+	if len(selected) > 16 {
+		selected = selected[:16]
+		operation.Status.Coverage.Complete = false
+		operation.Status.Coverage.Truncated = true
+	}
+	if len(operation.Spec.Realms) > 0 && len(selected) != len(operation.Spec.Realms) {
+		operation.Status.Coverage.Complete = false
+	}
+	return selected
+}
+
+// classifyInventoryClients derives the application and service-account split
+// from the inventory clients when the inventory carries any.
+func classifyInventoryClients(data *importedRealmData) {
+	if len(data.inventory.clients) == 0 {
+		return
+	}
+	apps := []keycloak.App{}
+	for _, c := range data.inventory.clients {
+		apps = append(apps, keycloak.App{ClientID: c.ClientID, Name: c.Name, Enabled: c.Enabled, Protocol: c.Protocol, PublicClient: c.PublicClient, ServiceAccountsEnabled: c.ServiceAccountsEnabled, StandardFlowEnabled: c.StandardFlowEnabled, RedirectURIs: c.RedirectURIs})
+	}
+	data.clients, data.accounts = classifyImportedApplications(apps)
 }
 
 func selectImportRealms(realms []keycloak.Realm, requested []string) []keycloak.Realm {
@@ -274,7 +288,7 @@ func classifyImportedApplications(apps []keycloak.App) ([]keycloak.App, []keyclo
 		if keycloakInternalClients[application.ClientID] {
 			continue
 		}
-		if application.ServiceAccountsEnabled && (application.Protocol == "openid-connect" || application.Protocol == "") {
+		if application.ServiceAccountsEnabled && (application.Protocol == keycloakProtocolOIDC || application.Protocol == "") {
 			accounts = append(accounts, application)
 		} else {
 			clients = append(clients, application)
@@ -383,14 +397,7 @@ func (r *HankoImportReconciler) applyImport(ctx context.Context, operation *hank
 			applyErrors = append(applyErrors, fmt.Sprintf("realm %s: %v", realmName, err))
 		}
 		if realm.inventory != nil && len(realm.inventory.clients) > 0 {
-			for _, item := range realm.inventory.items {
-				if (item.kind == "application" && !includeClients) || (item.kind == "service-account" && !includeAccounts) {
-					continue
-				}
-				if err := r.applyInventoryTarget(ctx, operation, item); err != nil {
-					applyErrors = append(applyErrors, "Observe inventory target could not be created")
-				}
-			}
+			applyErrors = r.applyInventoryTargets(ctx, operation, realm.inventory.items, includeClients, includeAccounts, applyErrors)
 			continue
 		}
 		if includeClients {
@@ -398,6 +405,18 @@ func (r *HankoImportReconciler) applyImport(ctx context.Context, operation *hank
 		}
 		if includeAccounts {
 			applyErrors = r.applyImportedServiceAccounts(ctx, operation, realmName, realm.accounts, applyErrors)
+		}
+	}
+	return applyErrors
+}
+
+func (r *HankoImportReconciler) applyInventoryTargets(ctx context.Context, operation *hankoshv1alpha1.HankoImport, items []*adoptionInventoryItem, includeClients, includeAccounts bool, applyErrors []string) []string {
+	for _, item := range items {
+		if (item.kind == "application" && !includeClients) || (item.kind == "service-account" && !includeAccounts) {
+			continue
+		}
+		if err := r.applyInventoryTarget(ctx, operation, item); err != nil {
+			applyErrors = append(applyErrors, "Observe inventory target could not be created")
 		}
 	}
 	return applyErrors
@@ -545,7 +564,7 @@ func appType(app keycloak.App) string {
 // it did not itself decide to manage.
 func (r *HankoImportReconciler) applyApplication(ctx context.Context, hi *hankoshv1alpha1.HankoImport, realmID string, app keycloak.App) error {
 	log := log.FromContext(ctx)
-	if app.Protocol != "" && app.Protocol != "openid-connect" {
+	if app.Protocol != "" && app.Protocol != keycloakProtocolOIDC {
 		hi.Status.Skipped.Applications++
 		return fmt.Errorf("application protocol import unsupported; use a reviewed protocol-aware Observe declaration")
 	}
@@ -601,21 +620,29 @@ func (r *HankoImportReconciler) applyApplication(ctx context.Context, hi *hankos
 func importApplicationProtocolFindings(realms []importedRealmData) []hankoshv1alpha1.AuthorizationFinding {
 	var findings []iamcontract.Finding
 	for _, realm := range realms {
-		if realm.inventory != nil && len(realm.inventory.clients) > 0 {
-			for _, item := range realm.inventory.items {
-				if item.kind == "application" && item.app == nil {
-					findings = append(findings, iamcontract.Finding{Classification: iamcontract.Unsupported, ObjectKind: "application", ObjectName: item.name, Code: "application_protocol_import_unsupported", Message: "client does not fit the qualified protocol-aware Observe mapping", ReadOnly: true})
-				}
-			}
-			continue
-		}
-		for _, app := range realm.clients {
-			if app.Protocol != "" && app.Protocol != "openid-connect" {
-				findings = append(findings, iamcontract.Finding{Classification: iamcontract.Unsupported, ObjectKind: "application", ObjectName: app.ClientID, Code: "application_protocol_import_unsupported", Message: "client requires a qualified protocol-aware Observe declaration", ReadOnly: true})
-			}
-		}
+		findings = append(findings, realmProtocolFindings(realm)...)
 	}
 	return findingsStatus(findings)
+}
+
+// realmProtocolFindings reports the clients of one realm that cannot be
+// imported without a protocol-aware Observe declaration.
+func realmProtocolFindings(realm importedRealmData) []iamcontract.Finding {
+	var findings []iamcontract.Finding
+	if realm.inventory != nil && len(realm.inventory.clients) > 0 {
+		for _, item := range realm.inventory.items {
+			if item.kind == "application" && item.app == nil {
+				findings = append(findings, iamcontract.Finding{Classification: iamcontract.Unsupported, ObjectKind: "application", ObjectName: item.name, Code: "application_protocol_import_unsupported", Message: "client does not fit the qualified protocol-aware Observe mapping", ReadOnly: true})
+			}
+		}
+		return findings
+	}
+	for _, app := range realm.clients {
+		if app.Protocol != "" && app.Protocol != keycloakProtocolOIDC {
+			findings = append(findings, iamcontract.Finding{Classification: iamcontract.Unsupported, ObjectKind: "application", ObjectName: app.ClientID, Code: "application_protocol_import_unsupported", Message: "client requires a qualified protocol-aware Observe declaration", ReadOnly: true})
+		}
+	}
+	return findings
 }
 
 // applyServiceAccount creates an observe-only HankoServiceAccount inventory item

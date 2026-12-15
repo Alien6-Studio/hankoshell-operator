@@ -103,28 +103,34 @@ func OrganizationMatchesOwnership(organization *Organization, expected map[strin
 	if organization == nil {
 		return false
 	}
-	markerPresent := false
-	for key := range expected {
-		if _, ok := organization.Attributes[key]; ok {
-			markerPresent = true
-			break
-		}
-	}
-	if markerPresent {
-		for key, values := range expected {
-			actual, ok := organization.Attributes[key]
-			if !ok {
-				return false
-			}
-			for _, value := range values {
-				if !slices.Contains(actual, value) {
-					return false
-				}
-			}
-		}
-		return len(expected) != 0
+	if anyMarkerPresent(organization.Attributes, expected) {
+		return allMarkersMatch(organization.Attributes, expected) && len(expected) != 0
 	}
 	return legacyOwnedID != "" && organization.ID == legacyOwnedID
+}
+
+func anyMarkerPresent(attributes, expected map[string][]string) bool {
+	for key := range expected {
+		if _, ok := attributes[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func allMarkersMatch(attributes, expected map[string][]string) bool {
+	for key, values := range expected {
+		actual, ok := attributes[key]
+		if !ok {
+			return false
+		}
+		for _, value := range values {
+			if !slices.Contains(actual, value) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // EnsureOrganizationsEnabled turns on the realm's organizations feature when
@@ -156,68 +162,93 @@ func (c *Client) EnsureOrganizationsEnabled(ctx context.Context, realm string) e
 // search parameter matches names and domains, not aliases, so the client walks
 // the collection. Display name and domains drift back to the declared state; a
 // concurrent create surfacing as 409 is resolved by re-reading.
-func (c *Client) EnsureOrganization(ctx context.Context, realm string, spec OrganizationSpec) (string, error) { //nolint:cyclop,gocognit // Create-or-update reconcile with 409 recovery; complexity tracked by SonarQube S3776.
-	existing, err := c.findOrganizationByAlias(ctx, realm, spec.Alias)
+func (c *Client) EnsureOrganization(ctx context.Context, realm string, spec OrganizationSpec) (string, error) {
+	existing, err := c.findOwnedOrganization(ctx, realm, spec)
 	if err != nil {
 		return "", err
 	}
-	if existing != nil && spec.RequireOwnership {
-		existing, err = c.GetOrganization(ctx, realm, existing.ID)
-		if err != nil {
-			return "", err
+	if existing != nil && hasAdoptionReceipt(existing.Attributes) {
+		if !spec.PreserveAdopted {
+			return "", ErrAdoptionPrecondition
 		}
-	}
-	if existing != nil && spec.RequireOwnership && !OrganizationMatchesOwnership(existing, spec.OwnershipAttributes, spec.LegacyOwnedID) {
-		return "", fmt.Errorf("%w: existing organization %q in realm %q is not owned by this HankoOrganization", ErrOrganizationOwnershipConflict, spec.Alias, realm)
-	}
-	if existing != nil {
-		if _, adopted := existing.Attributes["hanko.sh/adoption-receipt"]; adopted {
-			if !spec.PreserveAdopted {
-				return "", ErrAdoptionPrecondition
-			}
-			return existing.ID, c.reconcileAdoptedNativeOrganization(ctx, realm, existing.ID, spec)
-		}
+		return existing.ID, c.reconcileAdoptedNativeOrganization(ctx, realm, existing.ID, spec)
 	}
 	if existing == nil {
 		id, created, err := c.createOrganization(ctx, realm, spec)
 		if err != nil || created {
 			return id, err
 		}
-		if spec.RequireOwnership {
-			// A conflict (or a successful create without a usable Location) is
-			// deliberately retried through the read/preflight path. Never adopt an
-			// alias that appeared concurrently in the authority realm.
-			return "", fmt.Errorf("%w: organization %q appeared concurrently in realm %q", ErrOrganizationOwnershipConflict, spec.Alias, realm)
-		}
-		// Legacy non-protected realms retain alias adoption.
-		if existing, err = c.findOrganizationByAlias(ctx, realm, spec.Alias); err != nil {
+		if existing, err = c.resolveConflictedOrganization(ctx, realm, spec); err != nil {
 			return "", err
-		}
-		if existing == nil {
-			return "", fmt.Errorf("organization %q in realm %q conflicts but cannot be resolved", spec.Alias, realm)
 		}
 	}
 	if organizationDrifted(*existing, spec) {
-		desired := desiredOrganization(spec)
-		desired.ID = existing.ID
-		desired.Attributes = make(map[string][]string, len(existing.Attributes)+len(spec.Attributes))
-		for key, values := range existing.Attributes {
-			desired.Attributes[key] = append([]string(nil), values...)
-		}
-		for key, values := range spec.Attributes {
-			desired.Attributes[key] = append([]string(nil), values...)
-		}
-		resp, err := c.doJSON(ctx, http.MethodPut, adminRealmsPath+realm+organizationsSegment+existing.ID, desired)
-		if err != nil {
+		if err := c.updateDriftedOrganization(ctx, realm, existing, spec); err != nil {
 			return "", err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusNoContent {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			return "", &StatusError{Code: resp.StatusCode}
 		}
 	}
 	return existing.ID, nil
+}
+
+// findOwnedOrganization finds the organization by alias and, when ownership is
+// required, re-reads it and rejects one that this HankoOrganization does not own.
+func (c *Client) findOwnedOrganization(ctx context.Context, realm string, spec OrganizationSpec) (*Organization, error) {
+	existing, err := c.findOrganizationByAlias(ctx, realm, spec.Alias)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil && spec.RequireOwnership {
+		existing, err = c.GetOrganization(ctx, realm, existing.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if existing != nil && spec.RequireOwnership && !OrganizationMatchesOwnership(existing, spec.OwnershipAttributes, spec.LegacyOwnedID) {
+		return nil, fmt.Errorf("%w: existing organization %q in realm %q is not owned by this HankoOrganization", ErrOrganizationOwnershipConflict, spec.Alias, realm)
+	}
+	return existing, nil
+}
+
+// resolveConflictedOrganization handles a create that did not produce a usable
+// organization: protected realms refuse, legacy realms re-read by alias.
+func (c *Client) resolveConflictedOrganization(ctx context.Context, realm string, spec OrganizationSpec) (*Organization, error) {
+	if spec.RequireOwnership {
+		// A conflict (or a successful create without a usable Location) is
+		// deliberately retried through the read/preflight path. Never adopt an
+		// alias that appeared concurrently in the authority realm.
+		return nil, fmt.Errorf("%w: organization %q appeared concurrently in realm %q", ErrOrganizationOwnershipConflict, spec.Alias, realm)
+	}
+	// Legacy non-protected realms retain alias adoption.
+	existing, err := c.findOrganizationByAlias(ctx, realm, spec.Alias)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, fmt.Errorf("organization %q in realm %q conflicts but cannot be resolved", spec.Alias, realm)
+	}
+	return existing, nil
+}
+
+func (c *Client) updateDriftedOrganization(ctx context.Context, realm string, existing *Organization, spec OrganizationSpec) error {
+	desired := desiredOrganization(spec)
+	desired.ID = existing.ID
+	desired.Attributes = make(map[string][]string, len(existing.Attributes)+len(spec.Attributes))
+	for key, values := range existing.Attributes {
+		desired.Attributes[key] = append([]string(nil), values...)
+	}
+	for key, values := range spec.Attributes {
+		desired.Attributes[key] = append([]string(nil), values...)
+	}
+	resp, err := c.doJSON(ctx, http.MethodPut, adminRealmsPath+realm+organizationsSegment+existing.ID, desired)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return &StatusError{Code: resp.StatusCode}
+	}
+	return nil
 }
 
 // DeleteOrganization removes an organization by UUID. A missing organization is
@@ -414,4 +445,9 @@ func organizationDrifted(observed Organization, spec OrganizationSpec) bool {
 		}
 	}
 	return false
+}
+
+func hasAdoptionReceipt(attributes map[string][]string) bool {
+	_, adopted := attributes[adoptionReceiptAttribute]
+	return adopted
 }

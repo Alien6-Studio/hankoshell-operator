@@ -23,6 +23,26 @@ def retained(fixture, name):
             "optional": sorted(fixture.api("GET", base + "/optional-client-scopes"), key=lambda s: s["id"])}
 
 
+def predecessor_chart(fixture, predecessor):
+    chart = fixture.private / ("hankoshell-operator-" + predecessor["version"] + ".tgz")
+    with urlopen(predecessor["chart"], timeout=60) as response:
+        data = response.read(4 * 1024 * 1024 + 1)
+    if hashlib.sha256(data).hexdigest() != predecessor["chart_sha256"]:
+        raise ValueError("Public predecessor chart differs from the reviewed release")
+    chart.write_bytes(data)
+    return chart
+
+
+def upgraded_retained(fixture, name, before, reconciled):
+    system.wait("fresh upgraded service account reconciliation", lambda: fixture.ready("hankoserviceaccount", name) and
+                fixture.get("hankoserviceaccount", name).get("status", {}).get("lastReconciled") not in (None, reconciled))
+    current = retained(fixture, name)
+    if any(current[field] != before[field] for field in ("client", "secret_uid", "credential")):
+        raise ValueError("M2M upgrade replaced native identity or rotated a credential")
+    if name == "scope-unmanaged" and current != before:
+        raise ValueError("M2M upgrade changed omitted-scope attachments")
+
+
 def qualify(args, predecessor):
     candidate = args.digest
     old_digest = predecessor["image"].split("@", 1)[1]
@@ -34,13 +54,7 @@ def qualify(args, predecessor):
             if system.publication.publish.Registry(args.oras, args.helm, plain_http=True).resolve(fixture.registry + "/hankoshell-operator:predecessor") != old_digest:
                 raise ValueError("Public predecessor image digest changed")
             fixture.keycloak()
-            chart = fixture.private / ("hankoshell-operator-" + predecessor["version"] + ".tgz")
-            with urlopen(predecessor["chart"], timeout=60) as response:
-                data = response.read(4 * 1024 * 1024 + 1)
-            if hashlib.sha256(data).hexdigest() != predecessor["chart_sha256"]:
-                raise ValueError("Public predecessor chart differs from the reviewed release")
-            chart.write_bytes(data)
-            fixture.chart_path, args.digest = chart, old_digest
+            fixture.chart_path, args.digest = predecessor_chart(fixture, predecessor), old_digest
             fixture.install()
             fixture.apply_approved({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm", "metadata": {"name": "managed", "namespace": "auth"},
                                     "spec": {"displayName": "M2M upgrade qualification"}})
@@ -64,21 +78,13 @@ def qualify(args, predecessor):
             args.digest, fixture.chart_path = candidate, ROOT / "charts/hankoshell-operator"
             historical.transition(fixture, fixture.chart_path, candidate, [("auth", "system-operator", "system", values)])
             for name in before:
-                system.wait("fresh upgraded service account reconciliation", lambda name=name: fixture.ready("hankoserviceaccount", name) and
-                            fixture.get("hankoserviceaccount", name).get("status", {}).get("lastReconciled") not in (None, reconciled[name]))
-                current = retained(fixture, name)
-                for field in ("client", "secret_uid", "credential"):
-                    if current[field] != before[name][field]:
-                        raise ValueError("M2M upgrade replaced native identity or rotated a credential")
-                if name == "scope-unmanaged" and current != before[name]:
-                    raise ValueError("M2M upgrade changed omitted-scope attachments")
+                upgraded_retained(fixture, name, before[name], reconciled[name])
             if scopes.READ not in {s["name"] for s in retained(fixture, "scope-reader")["defaults"]}:
                 raise ValueError("Upgrade did not apply the existing scope declaration")
             print("Installed OAuth scopes: public 1.2.0 upgrade applies existing declarations and preserves omitted scopes, UUIDs and credentials passed", flush=True)
             report = scopes.qualify(fixture, system.run, system.wait)
-            private_values = []
-            for values in before.values():
-                private_values.extend((values["credential"], base64.b64decode(values["credential"]).decode()))
+            private_values = [secret for values in before.values()
+                              for secret in (values["credential"], base64.b64decode(values["credential"]).decode())]
             public = fixture.kubectl("logs", "deployment/system-operator", "-n", "auth") + fixture.kubectl("get", "events", "-n", "auth", "-o", "json")
             if system.contains_jwt(public) or any(value in public for value in fixture.sensitive + private_values):
                 raise ValueError("M2M credential detected in fixture logs or events; withheld")

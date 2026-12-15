@@ -126,15 +126,8 @@ func (c *Client) ApplyBoundedDelegation(ctx context.Context, model Authorization
 }
 
 func (c *Client) prepareBoundedTransaction(ctx context.Context, realm string, document BoundedDelegationDocument) (BoundedDelegationDocument, error) {
-	// Validate all shared actor markers before the first native write.
-	for _, actor := range boundedActors(document) {
-		current, err := c.readBoundedClient(ctx, realm, actor)
-		if err != nil {
-			return document, err
-		}
-		if _, err := parseBoundedActorMarker(current, actor, document.Audience.ID, document.OwnerUID); err != nil {
-			return document, err
-		}
+	if err := c.validateBoundedActorMarkers(ctx, realm, document); err != nil {
+		return document, err
 	}
 	current, err := c.readBoundedClient(ctx, realm, document.Audience)
 	if err != nil {
@@ -145,12 +138,7 @@ func (c *Client) prepareBoundedTransaction(ctx context.Context, realm string, do
 		return document, err
 	}
 	if existing != nil {
-		document.RetiredActors = slices.Clone(existing.RetiredActors)
-		for _, actor := range boundedActors(*existing) {
-			if !slices.Contains(boundedActors(document), actor) && !slices.Contains(document.RetiredActors, actor) {
-				document.RetiredActors = append(document.RetiredActors, actor)
-			}
-		}
+		document.RetiredActors = retiredBoundedActors(*existing, document)
 	}
 	if existing == nil || existing.Revision != document.Revision {
 		document.Phase = "Prepared"
@@ -159,6 +147,33 @@ func (c *Client) prepareBoundedTransaction(ctx context.Context, realm string, do
 		}
 	}
 	return document, nil
+}
+
+// validateBoundedActorMarkers validates all shared actor markers before the
+// first native write.
+func (c *Client) validateBoundedActorMarkers(ctx context.Context, realm string, document BoundedDelegationDocument) error {
+	for _, actor := range boundedActors(document) {
+		current, err := c.readBoundedClient(ctx, realm, actor)
+		if err != nil {
+			return err
+		}
+		if _, err := parseBoundedActorMarker(current, actor, document.Audience.ID, document.OwnerUID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// retiredBoundedActors keeps the previously retired actors and adds actors of
+// the existing document that the new document no longer lists.
+func retiredBoundedActors(existing, document BoundedDelegationDocument) []BoundedDelegationBinding {
+	retired := slices.Clone(existing.RetiredActors)
+	for _, actor := range boundedActors(existing) {
+		if !slices.Contains(boundedActors(document), actor) && !slices.Contains(retired, actor) {
+			retired = append(retired, actor)
+		}
+	}
+	return retired
 }
 
 func (c *Client) commitBoundedTransaction(ctx context.Context, model AuthorizationModel, document BoundedDelegationDocument, owned AuthorizationManagedObjects) error {
@@ -189,7 +204,7 @@ func (c *Client) commitBoundedTransaction(ctx context.Context, model Authorizati
 		}
 		marker, err := parseBoundedActorMarker(current, actor, document.Audience.ID, document.OwnerUID)
 		attrs, _ := current["attributes"].(map[string]any)
-		if err != nil || marker.Owners[document.Audience.ID] != document.OwnerUID || attrs["standard.token.exchange.enabled"] != "true" {
+		if err != nil || marker.Owners[document.Audience.ID] != document.OwnerUID || attrs[tokenExchangeAttribute] != "true" {
 			return ErrAuthorizationReadBack
 		}
 	}
@@ -250,7 +265,7 @@ func (c *Client) ObserveBoundedDelegation(ctx context.Context, model Authorizati
 		}
 		marker, err := parseBoundedActorMarker(current, actor, want.Audience.ID, want.OwnerUID)
 		attrs, _ := current["attributes"].(map[string]any)
-		if err != nil || marker.Owners[want.Audience.ID] != want.OwnerUID || attrs["standard.token.exchange.enabled"] != "true" {
+		if err != nil || marker.Owners[want.Audience.ID] != want.OwnerUID || attrs[tokenExchangeAttribute] != "true" {
 			return false, boundedDigest(right), err
 		}
 	}
@@ -334,7 +349,7 @@ func (c *Client) readBoundedClient(ctx context.Context, realm string, binding Bo
 		return nil, err
 	}
 	attrs, _ := current["attributes"].(map[string]any)
-	if current["id"] != binding.ID || current["protocol"] != "openid-connect" || attrs[binding.Attribute] != binding.Value || attrs[adoption.ReceiptKey] != nil {
+	if current["id"] != binding.ID || current["protocol"] != openIDConnectProtocol || attrs[binding.Attribute] != binding.Value || attrs[adoption.ReceiptKey] != nil {
 		return nil, ErrAuthorizationOwnershipConflict
 	}
 	if binding.Attribute == adoption.ClientOwnerUIDKey && attrs[adoption.ClientOwnerKindKey] != "HankoServiceAccount" {
@@ -501,7 +516,7 @@ func boundedActors(document BoundedDelegationDocument) []BoundedDelegationBindin
 func parseBoundedActorMarker(current map[string]any, actor BoundedDelegationBinding, audienceID, owner string) (boundedDelegationActorMarker, error) {
 	attrs, _ := current["attributes"].(map[string]any)
 	marker := boundedDelegationActorMarker{Version: 1, Actor: actor, Owners: map[string]string{}}
-	if raw, exists := attrs["standard.token.exchange.enabled"]; exists {
+	if raw, exists := attrs[tokenExchangeAttribute]; exists {
 		var ok bool
 		marker.PreviousExchange, ok = raw.(string)
 		if !ok || len(marker.PreviousExchange) > 32 {
@@ -545,10 +560,10 @@ func (c *Client) ensureBoundedActor(ctx context.Context, realm string, actor Bou
 	marker.Owners[audienceID] = owner
 	encoded, _ := json.Marshal(marker)
 	attrs, _ := current["attributes"].(map[string]any)
-	if attrs[BoundedDelegationActorAttribute] == string(encoded) && attrs["standard.token.exchange.enabled"] == "true" {
+	if attrs[BoundedDelegationActorAttribute] == string(encoded) && attrs[tokenExchangeAttribute] == "true" {
 		return nil
 	}
-	attrs[BoundedDelegationActorAttribute], attrs["standard.token.exchange.enabled"] = string(encoded), "true"
+	attrs[BoundedDelegationActorAttribute], attrs[tokenExchangeAttribute] = string(encoded), "true"
 	return c.putJSON(ctx, applicationPath(realm, actor.ID), current)
 }
 
@@ -635,13 +650,13 @@ func (c *Client) releaseBoundedActor(ctx context.Context, realm string, actor Bo
 	attrs, _ := current["attributes"].(map[string]any)
 	if len(marker.Owners) == 0 {
 		attrs[BoundedDelegationActorAttribute] = nil
-		if attrs["standard.token.exchange.enabled"] != "true" {
+		if attrs[tokenExchangeAttribute] != "true" {
 			return fmt.Errorf("%w: exchange setting changed during cleanup", ErrAuthorizationOwnershipConflict)
 		}
 		if marker.ExchangePresent {
-			attrs["standard.token.exchange.enabled"] = marker.PreviousExchange
+			attrs[tokenExchangeAttribute] = marker.PreviousExchange
 		} else {
-			attrs["standard.token.exchange.enabled"] = nil
+			attrs[tokenExchangeAttribute] = nil
 		}
 	} else {
 		encoded, _ := json.Marshal(marker)

@@ -366,69 +366,83 @@ func (r *HankoResourceServerReconciler) resolveAuthorizationPermission(ctx conte
 func (r *HankoResourceServerReconciler) resolveAuthorizationPrincipal(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer, realm *hankoshv1alpha1.HankoRealm, principal hankoshv1alpha1.AuthorizationPrincipal) (authorization.Principal, error) {
 	resolvedRef := principal.Ref
 	softwareUID := ""
+	var err error
 	switch principal.Kind {
 	case "organization":
-		if r.organizationResolver == nil {
-			return authorization.Principal{}, authorization.OrganizationFailure("OrganizationPolicyUnsupported")
-		}
-		resolved, err := r.organizationResolver.resolve(ctx, principal)
-		if err != nil {
-			return authorization.Principal{}, err
-		}
-		if resourceServerHasDelegation(resourceServer) {
-			for _, group := range resolved.Organization.Groups {
-				var organization hankoshv1alpha1.HankoOrganization
-				if err := r.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: group.Ref}, &organization); err != nil ||
-					!delegationReferenceCurrent(resourceServer, &organization) || string(organization.UID) != group.UID {
-					return authorization.Principal{}, iamcontract.ErrRejected
-				}
-			}
-		}
-		return resolved, nil
+		return r.resolveOrganizationPrincipal(ctx, resourceServer, principal)
 	case "realm_role":
-		roleName, err := r.roleInRealm(ctx, resourceServer.Namespace, principal.Ref, resourceServer.Spec.RealmRef, realm)
-		if err != nil {
-			return authorization.Principal{}, err
-		}
-		resolvedRef = roleName
+		resolvedRef, err = r.roleInRealm(ctx, resourceServer.Namespace, principal.Ref, resourceServer.Spec.RealmRef, realm)
 	case "application":
-		application, err := r.applicationInRealm(ctx, resourceServer.Namespace, principal.Ref, resourceServer.Spec.RealmRef)
-		if err != nil {
-			return authorization.Principal{}, err
-		}
-		resolvedRef = application.Spec.ClientID
-		if resourceServerHasDelegation(resourceServer) {
-			if !delegationReferenceCurrent(resourceServer, application) {
-				return authorization.Principal{}, iamcontract.ErrRejected
-			}
-			softwareUID = string(application.UID)
-		}
+		resolvedRef, softwareUID, err = r.resolveApplicationPrincipal(ctx, resourceServer, principal)
 	case "service_account":
-		var account hankoshv1alpha1.HankoServiceAccount
-		if err := r.Get(ctx, types.NamespacedName{Name: principal.Ref, Namespace: resourceServer.Namespace}, &account); err != nil {
-			return authorization.Principal{}, fmt.Errorf("service account %q: %w", principal.Ref, err)
-		}
-		if account.Spec.RealmRef != resourceServer.Spec.RealmRef {
-			return authorization.Principal{}, fmt.Errorf("service account %q belongs to realm %q", principal.Ref, account.Spec.RealmRef)
-		}
-		if account.Spec.Authentication != nil && account.Spec.Authentication.Mode == "Kubernetes" {
-			binding, err := r.authorizationWorkloadBinding(ctx, &account)
-			if err != nil {
-				return authorization.Principal{}, err
-			}
-			if references, ok := r.Client.(*contractReferenceReader); ok {
-				references.references = append(references.references, referenceIdentity{Namespace: account.Namespace, Name: account.Name + ":workload-binding", UID: binding.plan.Revision(), Generation: account.Generation})
-			}
-		}
-		resolvedRef = account.Spec.ClientID
-		if resourceServerHasDelegation(resourceServer) {
-			if !delegationReferenceCurrent(resourceServer, &account) {
-				return authorization.Principal{}, iamcontract.ErrRejected
-			}
-			softwareUID = string(account.UID)
-		}
+		resolvedRef, softwareUID, err = r.resolveServiceAccountPrincipal(ctx, resourceServer, principal)
+	}
+	if err != nil {
+		return authorization.Principal{}, err
 	}
 	return authorization.Principal{Kind: principal.Kind, Ref: resolvedRef, PortableRef: principal.Ref, SoftwareUID: softwareUID}, nil
+}
+
+func (r *HankoResourceServerReconciler) resolveOrganizationPrincipal(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer, principal hankoshv1alpha1.AuthorizationPrincipal) (authorization.Principal, error) {
+	if r.organizationResolver == nil {
+		return authorization.Principal{}, authorization.OrganizationFailure("OrganizationPolicyUnsupported")
+	}
+	resolved, err := r.organizationResolver.resolve(ctx, principal)
+	if err != nil {
+		return authorization.Principal{}, err
+	}
+	if resourceServerHasDelegation(resourceServer) {
+		for _, group := range resolved.Organization.Groups {
+			var organization hankoshv1alpha1.HankoOrganization
+			if err := r.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: group.Ref}, &organization); err != nil ||
+				!delegationReferenceCurrent(resourceServer, &organization) || string(organization.UID) != group.UID {
+				return authorization.Principal{}, iamcontract.ErrRejected
+			}
+		}
+	}
+	return resolved, nil
+}
+
+func (r *HankoResourceServerReconciler) resolveApplicationPrincipal(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer, principal hankoshv1alpha1.AuthorizationPrincipal) (string, string, error) {
+	application, err := r.applicationInRealm(ctx, resourceServer.Namespace, principal.Ref, resourceServer.Spec.RealmRef)
+	if err != nil {
+		return "", "", err
+	}
+	softwareUID := ""
+	if resourceServerHasDelegation(resourceServer) {
+		if !delegationReferenceCurrent(resourceServer, application) {
+			return "", "", iamcontract.ErrRejected
+		}
+		softwareUID = string(application.UID)
+	}
+	return application.Spec.ClientID, softwareUID, nil
+}
+
+func (r *HankoResourceServerReconciler) resolveServiceAccountPrincipal(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer, principal hankoshv1alpha1.AuthorizationPrincipal) (string, string, error) {
+	var account hankoshv1alpha1.HankoServiceAccount
+	if err := r.Get(ctx, types.NamespacedName{Name: principal.Ref, Namespace: resourceServer.Namespace}, &account); err != nil {
+		return "", "", fmt.Errorf("service account %q: %w", principal.Ref, err)
+	}
+	if account.Spec.RealmRef != resourceServer.Spec.RealmRef {
+		return "", "", fmt.Errorf("service account %q belongs to realm %q", principal.Ref, account.Spec.RealmRef)
+	}
+	if account.Spec.Authentication != nil && account.Spec.Authentication.Mode == "Kubernetes" {
+		binding, err := r.authorizationWorkloadBinding(ctx, &account)
+		if err != nil {
+			return "", "", err
+		}
+		if references, ok := r.Client.(*contractReferenceReader); ok {
+			references.references = append(references.references, referenceIdentity{Namespace: account.Namespace, Name: account.Name + ":workload-binding", UID: binding.plan.Revision(), Generation: account.Generation})
+		}
+	}
+	softwareUID := ""
+	if resourceServerHasDelegation(resourceServer) {
+		if !delegationReferenceCurrent(resourceServer, &account) {
+			return "", "", iamcontract.ErrRejected
+		}
+		softwareUID = string(account.UID)
+	}
+	return account.Spec.ClientID, softwareUID, nil
 }
 
 func (r *HankoResourceServerReconciler) authorizationWorkloadBinding(ctx context.Context, account *hankoshv1alpha1.HankoServiceAccount) (*serviceAccountWorkloadSnapshot, error) {

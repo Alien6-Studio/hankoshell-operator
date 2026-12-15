@@ -82,14 +82,26 @@ func (c *Client) readResourcePermissionDependencies(ctx context.Context, realm, 
 	if len(typed) > limit {
 		return ErrAuthorizationReadLimit
 	}
+	byID, err := indexResourcePermissions(typed)
+	if err != nil {
+		return err
+	}
+	return mergeResourcePermissions(graph, byID)
+}
+
+func indexResourcePermissions(typed []authorizationPermissionRepresentation) (map[string]authorizationPermissionRepresentation, error) {
 	byID := map[string]authorizationPermissionRepresentation{}
 	for _, item := range typed {
 		if item.ID == "" || byID[item.ID].ID != "" {
-			return ErrAdoptionPrecondition
+			return nil, ErrAdoptionPrecondition
 		}
 		item.Type = "resource"
 		byID[item.ID] = item
 	}
+	return byID, nil
+}
+
+func mergeResourcePermissions(graph *InventoryAuthorizationGraph, byID map[string]authorizationPermissionRepresentation) error {
 	for i, item := range graph.Permissions {
 		if item.Type != "resource" {
 			continue
@@ -157,6 +169,20 @@ func selectAuthorizationPermissions(model AuthorizationModel, s *AuthorizationAd
 	return nil
 }
 
+func selectMatchingPolicies(s *AuthorizationAdoptionSnapshot, want desiredAuthorizationPolicy) error {
+	for _, got := range s.Graph.Policies {
+		if got.Name != want.payload.Name {
+			continue
+		}
+		if got.Type != want.kind || got.Incomplete || normalizedLogic(got.Logic) != "POSITIVE" {
+			return ErrAdoptionPrecondition
+		}
+		s.Selected.Policies = append(s.Selected.Policies, AuthorizationManagedReference{Name: want.logical, ID: got.ID})
+		s.selected = append(s.selected, authorizationAdoptionObject{"policy", got.Name, got.ID, want.logical, "/policy/" + want.kind})
+	}
+	return nil
+}
+
 func (c *Client) selectAuthorizationPolicies(ctx context.Context, model AuthorizationModel, s *AuthorizationAdoptionSnapshot) error {
 	for _, permission := range model.Permissions {
 		roles, clients, groups, err := c.resolveAuthorizationPrincipals(ctx, model.Realm, permission.Principals)
@@ -167,15 +193,8 @@ func (c *Client) selectAuthorizationPolicies(ctx context.Context, model Authoriz
 			payload := want.payload
 			payload.Type = want.kind
 			s.DesiredPolicies = append(s.DesiredPolicies, payload)
-			for _, got := range s.Graph.Policies {
-				if got.Name != want.payload.Name {
-					continue
-				}
-				if got.Type != want.kind || got.Incomplete || normalizedLogic(got.Logic) != "POSITIVE" {
-					return ErrAdoptionPrecondition
-				}
-				s.Selected.Policies = append(s.Selected.Policies, AuthorizationManagedReference{Name: want.logical, ID: got.ID})
-				s.selected = append(s.selected, authorizationAdoptionObject{"policy", got.Name, got.ID, want.logical, "/policy/" + want.kind})
+			if err := selectMatchingPolicies(s, want); err != nil {
+				return err
 			}
 		}
 	}
@@ -278,7 +297,7 @@ func qualifiedAuthorizationDefault(key string, value any, backing Application) b
 	switch key {
 	case "description", "resourceType", "groupsClaim":
 		return value == nil || value == ""
-	case "attributes":
+	case "attributes", "config":
 		m, ok := value.(map[string]any)
 		return value == nil || ok && len(m) == 0
 	case "ownerManagedAccess":
@@ -287,9 +306,6 @@ func qualifiedAuthorizationDefault(key string, value any, backing Application) b
 		return value == backing.ID
 	case "owner":
 		return qualifiedAuthorizationResourceOwner(value, backing)
-	case "config":
-		m, ok := value.(map[string]any)
-		return value == nil || ok && len(m) == 0
 	case "logic":
 		return value == "POSITIVE"
 	case "decisionStrategy":

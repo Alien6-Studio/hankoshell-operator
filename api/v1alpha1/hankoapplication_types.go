@@ -24,6 +24,27 @@ type HankoApplication struct {
 	Status HankoApplicationStatus `json:"status,omitempty"`
 }
 
+// OAuthConsentScope is an inert consent label. It cannot define mappers or grant roles.
+type OAuthConsentScope struct {
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=127
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9._-]{0,62}:[a-z][a-z0-9._-]{0,62}$`
+	Name string `json:"name"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=160
+	ConsentText string `json:"consentText"`
+}
+
+type ApplicationOAuthConsent struct {
+	// +kubebuilder:validation:XValidation:rule="self == true",message="delegated permissions require user consent"
+	Required bool `json:"required"`
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	OptionalScopes []OAuthConsentScope `json:"optionalScopes"`
+}
+
 // HankoApplicationSpec defines the desired application identity.
 // +kubebuilder:validation:XValidation:rule="!has(self.runtimeBindings) || size(self.runtimeBindings) == 0 || !has(self.mode) || self.mode == 'Manage'",message="runtimeBindings require Manage mode"
 // +kubebuilder:validation:XValidation:rule="!has(self.runtimeBindings) || self.runtimeBindings.all(b, !has(b.credentials) || ((!has(self.protocol) || self.protocol == 'oidc') && (!has(self.type) || self.type == 'web' || self.type == 'm2m')))",message="runtime credentials require confidential OIDC web or m2m clients"
@@ -35,7 +56,11 @@ type HankoApplication struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.serviceAccountRealmRoles) || size(self.serviceAccountRealmRoles) == 0 || (has(self.type) && self.type == 'm2m' && (!has(self.mode) || self.mode == 'Manage'))",message="serviceAccountRealmRoles require a managed m2m client"
 // +kubebuilder:validation:XValidation:rule="!has(self.serviceAccountRealmRoles) || self.serviceAccountRealmRoles.all(r, has(self.realmRoleScopes) && r in self.realmRoleScopes)",message="serviceAccountRealmRoles must also be listed in realmRoleScopes"
 // +kubebuilder:validation:XValidation:rule="!has(self.attributes) || self.attributes.all(k, !k.matches('(?i)^(saml|hanko[.]).*') && !k.matches('(?i)^(protocol|login_theme|post[.]logout[.]redirect[.]uris)$') && !k.matches('(?i).*(private|password|secret|credential|access_token|bearer).*'))",message="native attributes cannot override protocol, SAML, ownership or managed theme/logout settings"
+// +kubebuilder:validation:XValidation:rule="!has(self.oauthConsent) || (has(self.type) && self.type in ['web', 'spa'] && (!has(self.protocol) || self.protocol == 'oidc') && (!has(self.mode) || self.mode == 'Manage'))",message="interactive consent requires a managed OIDC web or SPA application"
 type HankoApplicationSpec struct {
+	// OAuthConsent requests the named optional scopes approved for this client by its realm.
+	OAuthConsent *ApplicationOAuthConsent `json:"oauthConsent,omitempty"`
+
 	// RealmRef references the HankoRealm this application belongs to.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
@@ -323,9 +348,9 @@ type ApplicationTokenClaim struct {
 
 	// RealmRoles projects the caller's realm roles into this claim as a
 	// multivalued array (Keycloak's realm-role user-model mapper). It is the
-	// substrate for hierarchical-org role projection (HKX-09): a member inherits
+	// substrate for hierarchical-org role projection: a member inherits
 	// realm roles from their organization group, and this claim carries them to
-	// the consuming application (e.g. Trunx reads "trunx_roles"). Exactly one of
+	// the consuming application (e.g. "app_roles"). Exactly one of
 	// userAttribute, value or realmRoles must be set.
 	RealmRoles bool `json:"realmRoles,omitempty"`
 

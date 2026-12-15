@@ -1,8 +1,43 @@
 # Changelog
 
-## 1.2.4
+## 1.2.5
 
 <!-- release-notes:start -->
+### Release overview
+
+hankoShell Operator 1.2.5 adds delegated OAuth consent for interactive OIDC applications.
+
+A realm administrator can reserve a named OAuth permission and its consent text
+for one interactive OIDC client. The application can then request it as an
+optional scope. The operator requires user consent and reads back the attachment
+before reporting `OAuthConsentReady`.
+
+Removing the declaration revokes the managed scope for new tokens. Previously
+issued tokens retain their permissions until they expire. Install the updated
+HankoRealm and HankoApplication CRDs before declaring permissions. See the
+[Keycloak permissions guide](docs/keycloak-permissions.md) for the required
+provider access and rollback sequence.
+
+### Bounded delegation
+
+- The reviewed extension 0.1.2 is accepted alongside 0.1.0-rc.2, 0.1.0 and
+  0.1.1. Its software-v1 contract is unchanged.
+
+### Organizations
+
+- HankoOrganization groups carry their slug in the `hanko_slug` attribute.
+  Groups created by earlier releases keep their previous slug attribute, which
+  the operator no longer qualifies. Rename it to `hanko_slug` before an adopted
+  or pending organization reconciles, or the operator reports
+  `ManagePreservationUnqualified`.
+
+### Dependencies
+
+- Go 1.27.5 and refreshed reviewed dependencies.
+<!-- release-notes:end -->
+
+## 1.2.4
+
 ### Release overview
 
 hankoShell Operator 1.2.4 qualifies Keycloak 26.8.2 and accepts the
@@ -30,7 +65,6 @@ These prerequisites come from Keycloak and apply to every operator version.
 
 - Go 1.27.4, which fixes GO-2026-6859 in `net/http`, and refreshed reviewed
   dependencies.
-<!-- release-notes:end -->
 
 ## 1.2.3
 

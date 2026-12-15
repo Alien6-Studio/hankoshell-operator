@@ -103,7 +103,7 @@ class ChartPublicationTest(unittest.TestCase):
 
         class Registry:
             def __init__(self, oras, helm):
-                pass
+                pass  # The fake registry keeps its state in the enclosing test.
 
             def resolve(self, reference):
                 if reference == delivery.IMAGE + ":" + config["operator_version"]:
@@ -112,6 +112,7 @@ class ChartPublicationTest(unittest.TestCase):
                 return "sha256:" + "e" * 64 if state["chart"] is not None else None
 
             def file_matches(self, reference, digest, expected):
+                assert reference.startswith(delivery.CHART + ":") and digest.startswith("sha256:")
                 return state["chart"] == expected.read_bytes()
 
             def push_chart(self, path, reference):

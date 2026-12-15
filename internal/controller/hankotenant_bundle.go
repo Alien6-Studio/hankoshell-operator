@@ -66,10 +66,8 @@ func (r *HankoTenantReconciler) applyBundleGuarded(ctx context.Context, tenant *
 		return counts, err
 	}
 	for _, object := range objects {
-		if guard != nil {
-			if err := guard(); err != nil {
-				return counts, err
-			}
+		if err := runBundleGuard(guard); err != nil {
+			return counts, err
 		}
 		if !object.exists {
 			// SSA would upsert an object created by somebody else after our read.
@@ -79,10 +77,8 @@ func (r *HankoTenantReconciler) applyBundleGuarded(ctx context.Context, tenant *
 				return counts, fmt.Errorf("create bundle %s %q: %w", object.desired.GetKind(), object.desired.GetName(), err)
 			}
 		}
-		if guard != nil {
-			if err := guard(); err != nil {
-				return counts, err
-			}
+		if err := runBundleGuard(guard); err != nil {
+			return counts, err
 		}
 		err = r.applyBundleObject(ctx, object, guard)
 		if err != nil {
@@ -91,6 +87,14 @@ func (r *HankoTenantReconciler) applyBundleGuarded(ctx context.Context, tenant *
 		counts[object.count]++
 	}
 	return counts, nil
+}
+
+// runBundleGuard runs the optional authority guard.
+func runBundleGuard(guard func() error) error {
+	if guard == nil {
+		return nil
+	}
+	return guard()
 }
 
 func (r *HankoTenantReconciler) prepareBundle(ctx context.Context, tenant *api.HankoTenant, bundle *hub.Bundle) ([]bundleObject, error) {
@@ -166,7 +170,7 @@ func (r *HankoTenantReconciler) decodeBundleObject(raw json.RawMessage, kind str
 	if labels == nil {
 		labels = make(map[string]string)
 	}
-	labels["hanko.sh/tenant"] = tenant.Name
+	labels[tenantScopeLabelKey] = tenant.Name
 	desired.SetLabels(labels)
 	return &desired, nil
 }
@@ -186,8 +190,14 @@ func validateBundleMetadata(desired *unstructured.Unstructured, tenant *api.Hank
 	if desired.GetNamespace() != "" && desired.GetNamespace() != tenant.Namespace {
 		return refuseBundle("BundleTenantConflict", "bundle object targets another namespace")
 	}
+	return validateBundleLabelsAndAnnotations(desired, tenant)
+}
+
+// validateBundleLabelsAndAnnotations refuses another tenant and locally
+// controlled labels or annotations.
+func validateBundleLabelsAndAnnotations(desired *unstructured.Unstructured, tenant *api.HankoTenant) error {
 	for key, value := range desired.GetLabels() {
-		if key == "hanko.sh/tenant" {
+		if key == tenantScopeLabelKey {
 			if value != tenant.Name {
 				return refuseBundle("BundleTenantConflict", "bundle object declares another tenant")
 			}
@@ -216,7 +226,7 @@ func (r *HankoTenantReconciler) bindBundleObject(ctx context.Context, desired *u
 		}
 		return nil, fmt.Errorf("read current bundle target: %w", err)
 	}
-	if current.GetLabels()["hanko.sh/tenant"] != tenant {
+	if current.GetLabels()[tenantScopeLabelKey] != tenant {
 		return nil, refuseBundle("BundleTenantConflict", fmt.Sprintf("existing %s %q is not assigned to this tenant", desired.GetKind(), desired.GetName()))
 	}
 	if !current.GetDeletionTimestamp().IsZero() || current.GetUID() == "" || current.GetResourceVersion() == "" {
@@ -235,7 +245,27 @@ func (r *HankoTenantReconciler) applyBundleObject(ctx context.Context, object bu
 	// creation. Never clear managedFields or transfer another manager's fields.
 	current := object.current
 	fields := current.GetManagedFields()
-	changed, applied := false, false
+	changed, applied := transitionBundleManagedFields(fields)
+	if changed {
+		if applied {
+			return refuseBundle("BundleObjectConflict", "bundle target has ambiguous field manager ownership")
+		}
+		if err := r.transitionBundleOwnership(ctx, current, fields, guard); err != nil {
+			return err
+		}
+	}
+	object.desired.SetUID(current.GetUID())
+	object.desired.SetResourceVersion(current.GetResourceVersion())
+	if err := runBundleGuard(guard); err != nil {
+		return err
+	}
+	return r.Apply(ctx, client.ApplyConfigurationFromUnstructured(object.desired), client.FieldOwner(bundleFieldManager))
+}
+
+// transitionBundleManagedFields turns the Update entry of the bundle manager
+// into an Apply entry in place. It reports whether an entry changed and
+// whether an Apply entry already existed.
+func transitionBundleManagedFields(fields []metav1.ManagedFieldsEntry) (changed, applied bool) {
 	for i := range fields {
 		if fields[i].Manager != bundleFieldManager || fields[i].Subresource != "" {
 			continue
@@ -248,31 +278,22 @@ func (r *HankoTenantReconciler) applyBundleObject(ctx context.Context, object bu
 			changed = true
 		}
 	}
-	if changed {
-		if applied {
-			return refuseBundle("BundleObjectConflict", "bundle target has ambiguous field manager ownership")
-		}
-		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
-			"uid": current.GetUID(), "resourceVersion": current.GetResourceVersion(), "managedFields": fields,
-		}})
-		if err != nil {
-			return fmt.Errorf("encode bundle field manager transition: %w", err)
-		}
-		if guard != nil {
-			if err := guard(); err != nil {
-				return err
-			}
-		}
-		if err := r.Patch(ctx, current, client.RawPatch(types.MergePatchType, patch), client.FieldOwner(bundleFieldManager)); err != nil {
-			return fmt.Errorf("transition bundle creation ownership: %w", err)
-		}
+	return changed, applied
+}
+
+// transitionBundleOwnership persists the transferred field manager entry.
+func (r *HankoTenantReconciler) transitionBundleOwnership(ctx context.Context, current *unstructured.Unstructured, fields []metav1.ManagedFieldsEntry, guard func() error) error {
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"uid": current.GetUID(), "resourceVersion": current.GetResourceVersion(), "managedFields": fields,
+	}})
+	if err != nil {
+		return fmt.Errorf("encode bundle field manager transition: %w", err)
 	}
-	object.desired.SetUID(current.GetUID())
-	object.desired.SetResourceVersion(current.GetResourceVersion())
-	if guard != nil {
-		if err := guard(); err != nil {
-			return err
-		}
+	if err := runBundleGuard(guard); err != nil {
+		return err
 	}
-	return r.Apply(ctx, client.ApplyConfigurationFromUnstructured(object.desired), client.FieldOwner(bundleFieldManager))
+	if err := r.Patch(ctx, current, client.RawPatch(types.MergePatchType, patch), client.FieldOwner(bundleFieldManager)); err != nil {
+		return fmt.Errorf("transition bundle creation ownership: %w", err)
+	}
+	return nil
 }

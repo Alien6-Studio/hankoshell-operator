@@ -80,30 +80,37 @@ func validateEffectiveAuthorityRoleReferences(ctx context.Context, kc *keycloak.
 		}
 		seen[key] = struct{}{}
 
-		var (
-			closure []keycloak.RealmRole
-			err     error
-		)
-		if reference.clientID == "" {
-			closure, err = kc.GetRealmRoleClosure(ctx, targetRealm, reference.role)
-		} else {
-			closure, err = kc.GetClientRoleClosure(ctx, targetRealm, reference.clientID, reference.role)
+		if err := validateEffectiveAuthorityRoleReference(ctx, kc, protectedRealm, targetRealm, surface, reference); err != nil {
+			return err
 		}
-		if err != nil && reference.allowMissing && keycloak.IsNotFound(err) {
+	}
+	return nil
+}
+
+func validateEffectiveAuthorityRoleReference(ctx context.Context, kc *keycloak.Client, protectedRealm, targetRealm, surface string, reference authorityRoleReference) error {
+	var (
+		closure []keycloak.RealmRole
+		err     error
+	)
+	if reference.clientID == "" {
+		closure, err = kc.GetRealmRoleClosure(ctx, targetRealm, reference.role)
+	} else {
+		closure, err = kc.GetClientRoleClosure(ctx, targetRealm, reference.clientID, reference.role)
+	}
+	if err != nil && reference.allowMissing && keycloak.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("verify effective role %q for %s: %w", reference.role, surface, err)
+	}
+	if reference.allowReservedRoot && len(closure) != 1 {
+		return fmt.Errorf("%w: %s references reserved authority role %q with provider composites; reserved roles must be non-composite", errReservedAuthorityRole, surface, reference.role)
+	}
+	for index, role := range closure {
+		if !isReservedAuthorityRole(role.Name) || (index == 0 && reference.allowReservedRoot) {
 			continue
 		}
-		if err != nil {
-			return fmt.Errorf("verify effective role %q for %s: %w", reference.role, surface, err)
-		}
-		if reference.allowReservedRoot && len(closure) != 1 {
-			return fmt.Errorf("%w: %s references reserved authority role %q with provider composites; reserved roles must be non-composite", errReservedAuthorityRole, surface, reference.role)
-		}
-		for index, role := range closure {
-			if !isReservedAuthorityRole(role.Name) || (index == 0 && reference.allowReservedRoot) {
-				continue
-			}
-			return reservedAuthorityRoleError(protectedRealm, targetRealm, surface, role.Name)
-		}
+		return reservedAuthorityRoleError(protectedRealm, targetRealm, surface, role.Name)
 	}
 	return nil
 }
@@ -112,6 +119,27 @@ func validateApplicationEffectiveAuthorityRoles(ctx context.Context, app *hankos
 	if strings.TrimSpace(app.Spec.RealmRef) != strings.TrimSpace(protectedRealm) || strings.TrimSpace(protectedRealm) == "" {
 		return nil
 	}
+	references, err := identityMappingAuthorityReferences(app)
+	if err != nil {
+		return err
+	}
+
+	protectedClient := isProtectedControlPlaneClient(protectedRealm, protectedClientIDs, app.Spec.RealmRef, app.Spec.ClientID)
+	scopeReferences, err := realmRoleScopeAuthorityReferences(app, protectedRealm, protectedClient)
+	if err != nil {
+		return err
+	}
+	references = append(references, scopeReferences...)
+	if err := validateEffectiveAuthorityRoleReferences(ctx, kc, protectedRealm, app.Spec.RealmRef,
+		fmt.Sprintf("HankoApplication %q", app.Name), references); err != nil {
+		return err
+	}
+	return validateApplicationClientRoleAuthority(ctx, app, protectedRealm, kc)
+}
+
+// identityMappingAuthorityReferences lists the realm roles targeted by identity
+// mappings and rejects client-role targets the application does not declare.
+func identityMappingAuthorityReferences(app *hankoshv1alpha1.HankoApplication) ([]authorityRoleReference, error) {
 	references := make([]authorityRoleReference, 0, len(app.Spec.IdentityMappings)+len(app.Spec.RealmRoleScopes)+len(app.Spec.Roles))
 	declaredClientRoles := make(map[string]struct{}, len(app.Spec.Roles))
 	for _, role := range app.Spec.Roles {
@@ -123,28 +151,30 @@ func validateApplicationEffectiveAuthorityRoles(ctx context.Context, app *hankos
 		}
 		if mapping.Target.ClientRole != "" {
 			if _, declared := declaredClientRoles[mapping.Target.ClientRole]; !declared {
-				return fmt.Errorf("identity mapping %q targets undeclared client role %q", mapping.Name, mapping.Target.ClientRole)
+				return nil, fmt.Errorf("identity mapping %q targets undeclared client role %q", mapping.Name, mapping.Target.ClientRole)
 			}
 		}
 	}
+	return references, nil
+}
 
-	protectedClient := isProtectedControlPlaneClient(protectedRealm, protectedClientIDs, app.Spec.RealmRef, app.Spec.ClientID)
+func realmRoleScopeAuthorityReferences(app *hankoshv1alpha1.HankoApplication, protectedRealm string, protectedClient bool) ([]authorityRoleReference, error) {
+	references := make([]authorityRoleReference, 0, len(app.Spec.RealmRoleScopes))
 	for _, role := range app.Spec.RealmRoleScopes {
 		reference := realmAuthorityRoleReference(role)
 		if isReservedAuthorityRole(reference.role) {
 			if !protectedClient {
-				return reservedAuthorityRoleError(protectedRealm, app.Spec.RealmRef,
+				return nil, reservedAuthorityRoleError(protectedRealm, app.Spec.RealmRef,
 					fmt.Sprintf("application %q realm-role scope", app.Name), reference.role)
 			}
 			reference.allowReservedRoot = true
 		}
 		references = append(references, reference)
 	}
-	if err := validateEffectiveAuthorityRoleReferences(ctx, kc, protectedRealm, app.Spec.RealmRef,
-		fmt.Sprintf("HankoApplication %q", app.Name), references); err != nil {
-		return err
-	}
+	return references, nil
+}
 
+func validateApplicationClientRoleAuthority(ctx context.Context, app *hankoshv1alpha1.HankoApplication, protectedRealm string, kc *keycloak.Client) error {
 	needsClientRoleLookup := len(app.Spec.Roles) != 0
 	for _, mapping := range app.Spec.IdentityMappings {
 		needsClientRoleLookup = needsClientRoleLookup || mapping.Target.ClientRole != ""
@@ -190,24 +220,41 @@ func validateRealmEffectiveAuthorityRoles(ctx context.Context, realm *hankoshv1a
 	declared := make(map[string]struct{}, len(realm.Spec.Roles))
 	for _, role := range realm.Spec.Roles {
 		declared[role.Name] = struct{}{}
-		closure, err := kc.GetRealmRoleClosure(ctx, realm.Name, role.Name)
-		if err != nil {
-			if keycloak.IsNotFound(err) {
-				continue
-			}
-			return fmt.Errorf("verify existing realm role %q: %w", role.Name, err)
-		}
-		if isReservedAuthorityRole(role.Name) && len(closure) != 1 {
-			return fmt.Errorf("%w: reserved authority role %q in fleet authority realm %q has provider composites and must be non-composite", errReservedAuthorityRole, role.Name, realm.Name)
-		}
-		for index, effective := range closure {
-			if index > 0 && isReservedAuthorityRole(effective.Name) {
-				return reservedAuthorityRoleError(protectedRealm, realm.Name,
-					fmt.Sprintf("existing HankoRealm role %q composite", role.Name), effective.Name)
-			}
+		if err := validateExistingRealmRole(ctx, realm, protectedRealm, kc, role); err != nil {
+			return err
 		}
 	}
 
+	references := undeclaredRealmAuthorityReferences(realm, declared)
+	return validateEffectiveAuthorityRoleReferences(ctx, kc, protectedRealm, realm.Name,
+		fmt.Sprintf("HankoRealm %q", realm.Name), references)
+}
+
+// validateExistingRealmRole checks the provider closure of an already existing
+// realm role; a role that does not exist yet has nothing to verify.
+func validateExistingRealmRole(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, protectedRealm string, kc *keycloak.Client, role hankoshv1alpha1.RealmRole) error {
+	closure, err := kc.GetRealmRoleClosure(ctx, realm.Name, role.Name)
+	if err != nil {
+		if keycloak.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("verify existing realm role %q: %w", role.Name, err)
+	}
+	if isReservedAuthorityRole(role.Name) && len(closure) != 1 {
+		return fmt.Errorf("%w: reserved authority role %q in fleet authority realm %q has provider composites and must be non-composite", errReservedAuthorityRole, role.Name, realm.Name)
+	}
+	for index, effective := range closure {
+		if index > 0 && isReservedAuthorityRole(effective.Name) {
+			return reservedAuthorityRoleError(protectedRealm, realm.Name,
+				fmt.Sprintf("existing HankoRealm role %q composite", role.Name), effective.Name)
+		}
+	}
+	return nil
+}
+
+// undeclaredRealmAuthorityReferences lists the role references of the realm
+// that its own manifest does not declare.
+func undeclaredRealmAuthorityReferences(realm *hankoshv1alpha1.HankoRealm, declared map[string]struct{}) []authorityRoleReference {
 	references := make([]authorityRoleReference, 0)
 	for _, role := range realm.Spec.Roles {
 		for _, composite := range role.Composites {
@@ -218,18 +265,22 @@ func validateRealmEffectiveAuthorityRoles(ctx context.Context, realm *hankoshv1a
 	}
 	for _, provider := range realm.Spec.IdentityProviders {
 		for _, mapper := range provider.Mappers {
-			for _, reference := range authorityRoleReferencesFromMapper(mapper.IdentityProviderMapper, mapper.Config) {
-				if reference.clientID == "" {
-					if _, inManifest := declared[reference.role]; inManifest {
-						continue
-					}
-				}
-				references = append(references, reference)
-			}
+			references = appendUndeclaredMapperReferences(references, mapper, declared)
 		}
 	}
-	return validateEffectiveAuthorityRoleReferences(ctx, kc, protectedRealm, realm.Name,
-		fmt.Sprintf("HankoRealm %q", realm.Name), references)
+	return references
+}
+
+func appendUndeclaredMapperReferences(references []authorityRoleReference, mapper hankoshv1alpha1.RealmIdentityProviderMapper, declared map[string]struct{}) []authorityRoleReference {
+	for _, reference := range authorityRoleReferencesFromMapper(mapper.IdentityProviderMapper, mapper.Config) {
+		if reference.clientID == "" {
+			if _, inManifest := declared[reference.role]; inManifest {
+				continue
+			}
+		}
+		references = append(references, reference)
+	}
+	return references
 }
 
 func authorityRoleReferencesFromMapper(_ string, config map[string]string) []authorityRoleReference {
@@ -280,40 +331,54 @@ func validateStandaloneAuthorityRole(role *hankoshv1alpha1.HankoRole, protectedR
 func validateRealmAuthorityRoles(realm *hankoshv1alpha1.HankoRealm, protectedRealm string) error {
 	protectedRealm = strings.TrimSpace(protectedRealm)
 	for _, role := range realm.Spec.Roles {
-		roleName := strings.TrimSpace(role.Name)
-		if isReservedAuthorityRole(roleName) {
-			_, canonical := canonicalAuthorityRoles[roleName]
-			if protectedRealm == "" || realm.Name != protectedRealm || !canonical {
-				return reservedAuthorityRoleError(protectedRealm, realm.Name,
-					fmt.Sprintf("HankoRealm %q role definition", realm.Name), roleName)
-			}
-			if len(role.Composites) != 0 {
-				return fmt.Errorf("%w: reserved authority role %q in fleet authority realm %q must be non-composite", errReservedAuthorityRole, roleName, realm.Name)
-			}
-		}
-		for _, composite := range role.Composites {
-			if isReservedAuthorityRole(composite) {
-				return reservedAuthorityRoleError(protectedRealm, realm.Name,
-					fmt.Sprintf("HankoRealm %q composite role %q", realm.Name, role.Name), composite)
-			}
+		if err := validateRealmRoleDefinition(realm, protectedRealm, role); err != nil {
+			return err
 		}
 	}
 
 	for _, provider := range realm.Spec.IdentityProviders {
 		for _, mapper := range provider.Mappers {
-			if strings.TrimSpace(realm.Name) == strings.TrimSpace(protectedRealm) && authorityMapperMayAssignGroup(mapper.IdentityProviderMapper, mapper.Config) {
-				return fmt.Errorf("%w: identity-provider group mapper %q is forbidden in fleet authority realm %q because group role inheritance cannot be bounded safely", errReservedAuthorityRole, mapper.Name, realm.Name)
+			if err := validateRealmMapperAuthority(realm, protectedRealm, mapper); err != nil {
+				return err
 			}
-			for key, value := range mapper.Config {
-				if reference, found := reservedAuthorityRoleReference(key); found {
-					return reservedAuthorityRoleError(protectedRealm, realm.Name,
-						fmt.Sprintf("identity-provider mapper %q config key", mapper.Name), reference)
-				}
-				if reference, found := reservedAuthorityRoleReference(value); found {
-					return reservedAuthorityRoleError(protectedRealm, realm.Name,
-						fmt.Sprintf("identity-provider mapper %q config value", mapper.Name), reference)
-				}
-			}
+		}
+	}
+	return nil
+}
+
+func validateRealmRoleDefinition(realm *hankoshv1alpha1.HankoRealm, protectedRealm string, role hankoshv1alpha1.RealmRole) error {
+	roleName := strings.TrimSpace(role.Name)
+	if isReservedAuthorityRole(roleName) {
+		_, canonical := canonicalAuthorityRoles[roleName]
+		if protectedRealm == "" || realm.Name != protectedRealm || !canonical {
+			return reservedAuthorityRoleError(protectedRealm, realm.Name,
+				fmt.Sprintf("HankoRealm %q role definition", realm.Name), roleName)
+		}
+		if len(role.Composites) != 0 {
+			return fmt.Errorf("%w: reserved authority role %q in fleet authority realm %q must be non-composite", errReservedAuthorityRole, roleName, realm.Name)
+		}
+	}
+	for _, composite := range role.Composites {
+		if isReservedAuthorityRole(composite) {
+			return reservedAuthorityRoleError(protectedRealm, realm.Name,
+				fmt.Sprintf("HankoRealm %q composite role %q", realm.Name, role.Name), composite)
+		}
+	}
+	return nil
+}
+
+func validateRealmMapperAuthority(realm *hankoshv1alpha1.HankoRealm, protectedRealm string, mapper hankoshv1alpha1.RealmIdentityProviderMapper) error {
+	if strings.TrimSpace(realm.Name) == strings.TrimSpace(protectedRealm) && authorityMapperMayAssignGroup(mapper.IdentityProviderMapper, mapper.Config) {
+		return fmt.Errorf("%w: identity-provider group mapper %q is forbidden in fleet authority realm %q because group role inheritance cannot be bounded safely", errReservedAuthorityRole, mapper.Name, realm.Name)
+	}
+	for key, value := range mapper.Config {
+		if reference, found := reservedAuthorityRoleReference(key); found {
+			return reservedAuthorityRoleError(protectedRealm, realm.Name,
+				fmt.Sprintf("identity-provider mapper %q config key", mapper.Name), reference)
+		}
+		if reference, found := reservedAuthorityRoleReference(value); found {
+			return reservedAuthorityRoleError(protectedRealm, realm.Name,
+				fmt.Sprintf("identity-provider mapper %q config value", mapper.Name), reference)
 		}
 	}
 	return nil

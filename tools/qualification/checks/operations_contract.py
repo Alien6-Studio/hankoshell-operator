@@ -8,10 +8,7 @@ import re
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def check(root=ROOT):
-    contract = json.loads((root / "tools/qualification/config/contracts/operational-contract.json").read_text())
-    if contract["maturity"] != "initial development" or contract["api_version"] != "v1alpha1":
-        raise ValueError("Operational docs cannot grant stable API maturity")
+def check_metrics(root, contract):
     metrics = (root / "internal/observability/metrics.go").read_text()
     actual = set(re.findall(r'Name:\s*"(hanko_operator_[a-z_]+)"', metrics))
     if actual != set(contract["metrics"]):
@@ -22,10 +19,9 @@ def check(root=ROOT):
         actual_labels = re.findall(r'"([a-z]+)"', found[1]) if found else []
         if actual_labels != labels:
             raise ValueError("Metric label inventory differs: " + name)
-    events = (root / "internal/observability/events.go").read_text()
-    reasons = set(re.findall(r'^\s*"([A-Za-z]+)":\s*"', events, re.M))
-    if reasons != set(contract["event_reasons"]):
-        raise ValueError("Event catalog differs from operational inventory")
+
+
+def check_tenant_reasons(root, reasons, events):
     tenant = (root / "internal/controller/hankotenant_controller.go").read_text()
     if "observability.TenantRefusalReason(reason)" not in tenant:
         raise ValueError("Tenant Fleet refusal Events must preserve bounded decision identity")
@@ -46,9 +42,9 @@ def check(root=ROOT):
     allowed = set(re.findall(r'^\s*"([A-Za-z]+)":\s*true,', events, re.M))
     if not expected.issubset(reasons & allowed):
         raise ValueError("Tenant decision/Event missing from bounded catalog or router: " + ", ".join(sorted(expected - (reasons & allowed))))
-    main = (root / "cmd/operator/main.go").read_text()
-    if main.count('mgr.GetEventRecorder(operatorRecorderName)') != main.count('observability.SafeRecorder(mgr.GetEventRecorder(operatorRecorderName))'):
-        raise ValueError("Unfiltered production Event recorder")
+
+
+def check_reconcilers(root, reasons):
     observed = set()
     for path in (root / "internal/controller").glob("*_controller.go"):
         text = path.read_text()
@@ -58,11 +54,9 @@ def check(root=ROOT):
                 raise ValueError("Unreviewed emitted Event reason: " + reason)
     if len(observed) != 17:
         raise ValueError("All 17 registered reconcilers require operational outcomes")
-    iam = (root / "internal/controller/iam_evidence.go").read_text().split("func iamFailureReason(", 1)[1].split("func iamCondition(", 1)[0]
-    iam_reasons = sorted(set(re.findall(r'return "([A-Za-z]+)"', iam)))
-    if iam_reasons != contract.get("iam_failure_reasons"):
-        raise ValueError("IAM refusal reason inventory differs from runtime")
-    incident = contract["incident_evidence"]
+
+
+def check_incident(root, incident):
     source = ast.parse((root / incident["collector"]).read_text())
     values = {node.targets[0].id: ast.literal_eval(node.value) for node in source.body
               if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
@@ -72,7 +66,9 @@ def check(root=ROOT):
     support = json.loads((root / "tools/qualification/config/contracts/api-support.json").read_text())
     if values["KINDS"] != {r["kind"] for r in support["resources"]}:
         raise ValueError("Incident collection must explicitly cover every reviewed resource/version")
-    recovery = contract["finalizer_recovery"]
+
+
+def check_recovery(root, recovery):
     profile = recovery["profile"]
     source = ast.parse((root / recovery["module"]).read_text())
     actual = {node.targets[0].id: ast.literal_eval(node.value) for node in source.body
@@ -86,25 +82,52 @@ def check(root=ROOT):
         path = root / manifest["path"]
         if not path.is_relative_to(root / "config/recovery") or hashlib.sha256(path.read_bytes()).hexdigest() != manifest["sha256"]:
             raise ValueError("Administrator recovery admission or RBAC differs from the reviewed manifest")
+
+
+def check_evidence(root, evidence):
+    path = root / evidence["report"]
+    if not path.resolve().is_relative_to((root / "tools/qualification/config/evidence").resolve()):
+        raise ValueError("Operational evidence must be a retained public report")
+    raw = path.read_bytes()
+    report = json.loads(raw)
+    if hashlib.sha256(raw).hexdigest() != evidence["sha256"] or report["result"] != "pass":
+        raise ValueError("Operational installed evidence is altered or failed")
+    if not re.fullmatch(r"[0-9a-f]{40}", report["revision"]) or not re.fullmatch(r"sha256:[0-9a-f]{64}", report["image_digest"]):
+        raise ValueError("Operational evidence lacks immutable runtime identity")
+    for key, filename in (("harness_sha256", "tools/qualification/scenarios/observability_installed_test.py"), ("system_harness_sha256", "tools/qualification/scenarios/system_test.py"),
+                          ("privacy_harness_sha256", "tools/qualification/lib/evidence_privacy.py")):
+        if report.get(key) != hashlib.sha256((root / filename).read_bytes()).hexdigest():
+            raise ValueError("Operational harness changed; retain new installed qualification")
+    if "not production HA" not in report["scope"] or len(report["checks"]) < 9:
+        raise ValueError("Operational smoke evidence cannot claim production HA")
+
+
+def check(root=ROOT):
+    contract = json.loads((root / "tools/qualification/config/contracts/operational-contract.json").read_text())
+    if contract["maturity"] != "initial development" or contract["api_version"] != "v1alpha1":
+        raise ValueError("Operational docs cannot grant stable API maturity")
+    check_metrics(root, contract)
+    events = (root / "internal/observability/events.go").read_text()
+    catalog = events.split("var eventMessages = map[string]string{", 1)[1].split("\n}", 1)[0]
+    reasons = set(re.findall(r'^\s*"([A-Za-z]+)":\s*(?:"|[a-z][A-Za-z]*Message,)', catalog, re.M))
+    if reasons != set(contract["event_reasons"]):
+        raise ValueError("Event catalog differs from operational inventory")
+    check_tenant_reasons(root, reasons, events)
+    main = (root / "cmd/operator/main.go").read_text()
+    if main.count('mgr.GetEventRecorder(operatorRecorderName)') != main.count('observability.SafeRecorder(mgr.GetEventRecorder(operatorRecorderName))'):
+        raise ValueError("Unfiltered production Event recorder")
+    check_reconcilers(root, reasons)
+    iam = (root / "internal/controller/iam_evidence.go").read_text().split("func iamFailureReason(", 1)[1].split("func iamCondition(", 1)[0]
+    iam_reasons = sorted(set(re.findall(r'return "([A-Za-z]+)"', iam)))
+    if iam_reasons != contract.get("iam_failure_reasons"):
+        raise ValueError("IAM refusal reason inventory differs from runtime")
+    check_incident(root, contract["incident_evidence"])
+    check_recovery(root, contract["finalizer_recovery"])
     dashboard = json.loads((root / "tools/qualification/config/contracts/observability-dashboard.json").read_text())
     if len(dashboard["panels"]) < 6:
         raise ValueError("Missing operational dashboard coverage")
     for evidence in contract["installedEvidence"]:
-        path = root / evidence["report"]
-        if not path.resolve().is_relative_to((root / "tools/qualification/config/evidence").resolve()):
-            raise ValueError("Operational evidence must be a retained public report")
-        raw = path.read_bytes()
-        report = json.loads(raw)
-        if hashlib.sha256(raw).hexdigest() != evidence["sha256"] or report["result"] != "pass":
-            raise ValueError("Operational installed evidence is altered or failed")
-        if not re.fullmatch(r"[0-9a-f]{40}", report["revision"]) or not re.fullmatch(r"sha256:[0-9a-f]{64}", report["image_digest"]):
-            raise ValueError("Operational evidence lacks immutable runtime identity")
-        for key, filename in (("harness_sha256", "tools/qualification/scenarios/observability_installed_test.py"), ("system_harness_sha256", "tools/qualification/scenarios/system_test.py"),
-                              ("privacy_harness_sha256", "tools/qualification/lib/evidence_privacy.py")):
-            if report.get(key) != hashlib.sha256((root / filename).read_bytes()).hexdigest():
-                raise ValueError("Operational harness changed; retain new installed qualification")
-        if "not production HA" not in report["scope"] or len(report["checks"]) < 9:
-            raise ValueError("Operational smoke evidence cannot claim production HA")
+        check_evidence(root, evidence)
     return contract
 
 

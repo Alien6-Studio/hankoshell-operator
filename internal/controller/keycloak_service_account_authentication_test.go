@@ -39,7 +39,9 @@ func TestRealKeycloakServiceAccountAuthenticationRoundTrip(t *testing.T) {
 		f.requireNoError(err)
 		after, err := snapshot.AuthenticationTargetHash(method, "qualified-kube", "system:serviceaccount:workload:worker", method == "federated-jwt")
 		f.requireNoError(err)
-		applyErr := f.kc.ApplyServiceAccountAuthenticator(ctx, "managed", "round-trip", "round-trip-owner", "qualified-kube", "system:serviceaccount:workload:worker", method, snapshot, before, after, method == "federated-jwt", func(context.Context) error { return nil })
+		applyErr := f.kc.ApplyServiceAccountAuthenticator(ctx, keycloak.FederatedWorkload{
+			Realm: "managed", ClientID: "round-trip", UID: "round-trip-owner", Alias: "qualified-kube", Subject: "system:serviceaccount:workload:worker",
+		}, keycloak.AuthenticatorChange{Method: method, Expected: snapshot, BeforeHash: before, AfterHash: after, Enable: method == "federated-jwt"}, func(context.Context) error { return nil })
 		if applyErr != nil {
 			actual := f.client("managed", "round-trip")
 			for key, value := range actual {

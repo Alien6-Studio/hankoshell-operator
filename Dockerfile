@@ -8,7 +8,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=1.2.4
+ARG VERSION=1.2.5
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath \
     -ldflags "-X github.com/Alien6-Studio/hankoshell-operator/internal/version.Agent=${VERSION}" \
     -o /hankoshell-operator ./cmd/operator
@@ -28,7 +28,8 @@ RUN . /cosign_pins.sh \
     && go get "github.com/sigstore/cosign/v3/cmd/cosign@$COSIGN_VERSION" \
     && go get $COSIGN_DEPENDENCIES \
     && test "$(go list -m -f '{{.Version}}' github.com/sigstore/cosign/v3)" = "$COSIGN_VERSION" \
-    && packages="$(CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go list -deps github.com/sigstore/cosign/v3/cmd/cosign)" \
+    && packages="$(CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+        go list -deps github.com/sigstore/cosign/v3/cmd/cosign)" \
     && ! printf '%s\n' "$packages" | grep -E '^golang.org/x/crypto/openpgp(/|$)' > /dev/null \
     && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath \
         -ldflags "-s -w -X sigs.k8s.io/release-utils/version.gitVersion=$COSIGN_VERSION" \

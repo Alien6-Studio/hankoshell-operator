@@ -114,26 +114,8 @@ func GroupMatchesOwnership(group *Group, expected map[string][]string, legacyOwn
 	if group == nil {
 		return false
 	}
-	markerPresent := false
-	for key := range expected {
-		if _, ok := group.Attributes[key]; ok {
-			markerPresent = true
-			break
-		}
-	}
-	if markerPresent {
-		for key, values := range expected {
-			actual, ok := group.Attributes[key]
-			if !ok {
-				return false
-			}
-			for _, value := range values {
-				if !slices.Contains(actual, value) {
-					return false
-				}
-			}
-		}
-		return len(expected) != 0
+	if anyMarkerPresent(group.Attributes, expected) {
+		return allMarkersMatch(group.Attributes, expected) && len(expected) != 0
 	}
 	return legacyOwnedID != "" && group.ID == legacyOwnedID
 }
@@ -192,7 +174,7 @@ func (c *Client) ensureExistingGroup(ctx context.Context, realm string, spec Gro
 	if spec.RequireOwnership && !GroupMatchesOwnership(existing, spec.OwnershipAttributes, spec.LegacyOwnedID) {
 		return "", fmt.Errorf("%w: existing group %q in realm %q is not owned by this HankoOrganization", ErrGroupOwnershipConflict, spec.groupPath(), realm)
 	}
-	if _, adopted := existing.Attributes["hanko.sh/adoption-receipt"]; adopted {
+	if _, adopted := existing.Attributes[adoptionReceiptAttribute]; adopted {
 		return c.ensureAdoptedGroup(ctx, realm, existing.ID, spec)
 	}
 	return existing.ID, nil
@@ -247,25 +229,40 @@ func (c *Client) GetGroupEffectiveRoleClosure(ctx context.Context, realm, groupI
 		appendClosure(roles)
 	}
 	for _, clientMapping := range mappings.ClientMappings {
-		if strings.TrimSpace(clientMapping.ID) == "" {
-			return nil, fmt.Errorf("expand client roles for group %q: client mapping %q has no provider ID", groupID, clientMapping.Client)
-		}
-		for _, mapping := range clientMapping.Mappings {
-			var root RealmRole
-			rolePath := adminRealmsPath + realm + clientsPath + url.PathEscape(clientMapping.ID) + rolesPath + "/" + url.PathEscape(mapping.Name)
-			if err := c.get(ctx, rolePath, &root); err != nil {
-				return nil, fmt.Errorf("get client role %q of %q for group %q: %w", mapping.Name, clientMapping.Client, groupID, err)
-			}
-			root.ClientRole = true
-			root.ContainerID = clientMapping.ID
-			roles, err := c.getRoleClosure(ctx, realm, root)
-			if err != nil {
-				return nil, fmt.Errorf("expand client role %q of %q for group %q: %w", mapping.Name, clientMapping.Client, groupID, err)
-			}
-			appendClosure(roles)
+		if err := c.expandGroupClientMapping(ctx, realm, groupID, clientMapping, appendClosure); err != nil {
+			return nil, err
 		}
 	}
 	return closure, nil
+}
+
+func (c *Client) expandGroupClientMapping(ctx context.Context, realm, groupID string, clientMapping groupClientRoleMapping, appendClosure func([]RealmRole)) error {
+	if strings.TrimSpace(clientMapping.ID) == "" {
+		return fmt.Errorf("expand client roles for group %q: client mapping %q has no provider ID", groupID, clientMapping.Client)
+	}
+	for _, mapping := range clientMapping.Mappings {
+		roles, err := c.expandGroupClientRole(ctx, realm, groupID, clientMapping, mapping)
+		if err != nil {
+			return err
+		}
+		appendClosure(roles)
+	}
+	return nil
+}
+
+func (c *Client) expandGroupClientRole(ctx context.Context, realm, groupID string, clientMapping groupClientRoleMapping, mapping RealmRole) ([]RealmRole, error) {
+	var root RealmRole
+	rolePath := adminRealmsPath + realm + clientsPath + url.PathEscape(clientMapping.ID) + rolesPath + "/" + url.PathEscape(mapping.Name)
+	if err := c.get(ctx, rolePath, &root); err != nil {
+		return nil, fmt.Errorf("get client role %q of %q for group %q: %w", mapping.Name, clientMapping.Client, groupID, err)
+	}
+	root.ClientRole = true
+	root.ContainerID = clientMapping.ID
+	roles, err := c.getRoleClosure(ctx, realm, root)
+	if err != nil {
+		return nil, fmt.Errorf("expand client role %q of %q for group %q: %w", mapping.Name, clientMapping.Client, groupID, err)
+	}
+	return roles, nil
 }
 
 // AssignRealmRolesToGroup additively attaches realm roles to a group. Roles

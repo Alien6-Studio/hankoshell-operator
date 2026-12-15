@@ -76,25 +76,7 @@ func (r *HankoThemeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 	if err == nil {
-		// Existing Jobs are not adopted by name. Check ownership and the
-		// execution contract, then re-verify the build image signature, before
-		// trusting even a completed Job; foreign or altered Jobs fail closed.
-		if !r.themeBuildJobMatches(&theme, &job) {
-			return r.failTheme(ctx, &theme, "JobContractMismatch",
-				fmt.Errorf("existing Job %q is not controlled by this HankoTheme or differs from its build contract; inspect it manually", build.jobName))
-		}
-		if verifyErr := r.ImageValidator.VerifyImage(ctx, imagevalidator.ThemeBuilder, theme.Spec.BuildImage); verifyErr != nil {
-			return r.failTheme(ctx, &theme, "UntrustedImageRef", verifyErr)
-		}
-		// After installation, TTL/GC may remove the source before this cache
-		// observes Job deletion. The installed generation no longer needs input;
-		// continue checking the Job contract and image approval above.
-		if !isJobComplete(&job) || !themeBuildInstalled(&theme, build) {
-			if err := r.bindThemeProject(ctx, &theme, &job); err != nil {
-				return r.failTheme(ctx, &theme, "ProjectSourceFailed", err)
-			}
-		}
-		return r.reconcileExistingThemeBuild(ctx, &theme, &job, build)
+		return r.reconcileFoundThemeJob(ctx, &theme, &job, build)
 	}
 	if themeBuildInstalled(&theme, build) {
 		return ctrl.Result{RequeueAfter: requeueInterval}, nil
@@ -107,6 +89,30 @@ func (r *HankoThemeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	return r.submitThemeBuild(ctx, &theme, build)
+}
+
+// reconcileFoundThemeJob trusts an existing build Job only after its
+// ownership, contract and build image signature check out.
+func (r *HankoThemeReconciler) reconcileFoundThemeJob(ctx context.Context, theme *hankoshv1alpha1.HankoTheme, job *batchv1.Job, build *themeBuildState) (ctrl.Result, error) {
+	// Existing Jobs are not adopted by name. Check ownership and the
+	// execution contract, then re-verify the build image signature, before
+	// trusting even a completed Job; foreign or altered Jobs fail closed.
+	if !r.themeBuildJobMatches(theme, job) {
+		return r.failTheme(ctx, theme, "JobContractMismatch",
+			fmt.Errorf("existing Job %q is not controlled by this HankoTheme or differs from its build contract; inspect it manually", build.jobName))
+	}
+	if verifyErr := r.ImageValidator.VerifyImage(ctx, imagevalidator.ThemeBuilder, theme.Spec.BuildImage); verifyErr != nil {
+		return r.failTheme(ctx, theme, "UntrustedImageRef", verifyErr)
+	}
+	// After installation, TTL/GC may remove the source before this cache
+	// observes Job deletion. The installed generation no longer needs input;
+	// continue checking the Job contract and image approval above.
+	if !isJobComplete(job) || !themeBuildInstalled(theme, build) {
+		if err := r.bindThemeProject(ctx, theme, job); err != nil {
+			return r.failTheme(ctx, theme, "ProjectSourceFailed", err)
+		}
+	}
+	return r.reconcileExistingThemeBuild(ctx, theme, job, build)
 }
 
 type themeBuildState struct {
@@ -512,12 +518,8 @@ func (r *HankoThemeReconciler) reconcilePruneJob(
 	oldJarName, oldPVC, oldBuildImage, revision string,
 ) (bool, error) {
 	if oldPVC != "" {
-		var pvc corev1.PersistentVolumeClaim
-		if err := r.Get(ctx, types.NamespacedName{Name: oldPVC, Namespace: theme.Namespace}, &pvc); err != nil {
-			if apierrors.IsNotFound(err) {
-				return true, nil
-			}
-			return false, fmt.Errorf("get previous theme PVC %q: %w", oldPVC, err)
+		if gone, err := r.previousThemePVCGone(ctx, theme, oldPVC); err != nil || gone {
+			return gone, err
 		}
 	}
 	jobName := themeJobName("hanko-theme-prune", theme.Name, revision)
@@ -527,21 +529,7 @@ func (r *HankoThemeReconciler) reconcilePruneJob(
 		return false, err
 	}
 	if apierrors.IsNotFound(err) {
-		buildImage := oldBuildImage
-		if buildImage == "" {
-			buildImage = theme.Spec.BuildImage
-		}
-		if err := r.ImageValidator.VerifyImage(ctx, imagevalidator.ThemeBuilder, buildImage); err != nil {
-			return false, err
-		}
-		job = *r.cleanupJobForStorage(theme, jobName, oldJarName, oldPVC, oldBuildImage, installedThemeImagePullSecrets(theme))
-		if err := controllerutil.SetControllerReference(theme, &job, r.Scheme); err != nil {
-			return false, err
-		}
-		if err := r.Create(ctx, &job); err != nil {
-			return false, fmt.Errorf("create previous JAR cleanup Job: %w", err)
-		}
-		return false, nil
+		return false, r.createThemePruneJob(ctx, theme, jobName, oldJarName, oldPVC, oldBuildImage)
 	}
 	expected := r.cleanupJobForStorage(theme, jobName, oldJarName, oldPVC, oldBuildImage, installedThemeImagePullSecrets(theme))
 	if !themeChildMatches(theme, &job) || !themeJobSpecMatches(&job, expected) {
@@ -553,22 +541,54 @@ func (r *HankoThemeReconciler) reconcilePruneJob(
 	return isJobComplete(&job), nil
 }
 
+// previousThemePVCGone reports whether the previous theme PVC no longer exists.
+func (r *HankoThemeReconciler) previousThemePVCGone(ctx context.Context, theme *hankoshv1alpha1.HankoTheme, oldPVC string) (bool, error) {
+	var pvc corev1.PersistentVolumeClaim
+	if err := r.Get(ctx, types.NamespacedName{Name: oldPVC, Namespace: theme.Namespace}, &pvc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("get previous theme PVC %q: %w", oldPVC, err)
+	}
+	return false, nil
+}
+
+// createThemePruneJob verifies the build image, then creates the Job that
+// removes the previous JAR.
+func (r *HankoThemeReconciler) createThemePruneJob(ctx context.Context, theme *hankoshv1alpha1.HankoTheme, jobName, oldJarName, oldPVC, oldBuildImage string) error {
+	buildImage := oldBuildImage
+	if buildImage == "" {
+		buildImage = theme.Spec.BuildImage
+	}
+	if err := r.ImageValidator.VerifyImage(ctx, imagevalidator.ThemeBuilder, buildImage); err != nil {
+		return err
+	}
+	job := r.cleanupJobForStorage(theme, jobName, oldJarName, oldPVC, oldBuildImage, installedThemeImagePullSecrets(theme))
+	if err := controllerutil.SetControllerReference(theme, job, r.Scheme); err != nil {
+		return err
+	}
+	if err := r.Create(ctx, job); err != nil {
+		return fmt.Errorf("create previous JAR cleanup Job: %w", err)
+	}
+	return nil
+}
+
 func (r *HankoThemeReconciler) buildJob(theme *hankoshv1alpha1.HankoTheme, name string) *batchv1.Job {
 	jarName, _ := themeJarName(theme)
 	if theme.Spec.ProjectGzip != "" {
 		job := r.themeJob(theme, name, theme.Spec.KeycloakPVC, theme.Spec.ImagePullSecrets, corev1.Container{
-			Name: "builder", Image: theme.Spec.BuildImage, Command: []string{"/bin/sh", "/build-theme.sh"},
+			Name: "builder", Image: theme.Spec.BuildImage, Command: []string{themeShell, "/build-theme.sh"},
 			Env: []corev1.EnvVar{{Name: "THEME_SLUG", Value: theme.Name}, {Name: "THEME_JAR_NAME", Value: jarName}, {Name: "THEME_PROJECT_FILE", Value: "/input/project.json.gz"}, {Name: "THEME_PROJECT_SHA256", Value: theme.Spec.ProjectSHA256}},
 		})
 		mode := int32(0644)
-		job.Spec.Template.Spec.Volumes = append(job.Spec.Template.Spec.Volumes, corev1.Volume{Name: "theme-project", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: themeProjectName(theme)}, DefaultMode: &mode, Items: []corev1.KeyToPath{{Key: "project.json.gz", Path: "project.json.gz"}}}}})
+		job.Spec.Template.Spec.Volumes = append(job.Spec.Template.Spec.Volumes, corev1.Volume{Name: "theme-project", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: themeProjectName(theme)}, DefaultMode: &mode, Items: []corev1.KeyToPath{{Key: themeProjectFile, Path: themeProjectFile}}}}})
 		job.Spec.Template.Spec.Containers[0].VolumeMounts = append(job.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "theme-project", MountPath: "/input", ReadOnly: true})
 		return job
 	}
 	if theme.Spec.ArtifactSHA256 != "" {
 		job := r.themeJob(theme, name, theme.Spec.KeycloakPVC, theme.Spec.ImagePullSecrets, corev1.Container{
 			Name: "installer", Image: theme.Spec.BuildImage,
-			Command: []string{"/bin/sh", "-ec", themeArtifactInstallScript},
+			Command: []string{themeShell, "-ec", themeArtifactInstallScript},
 			Env:     []corev1.EnvVar{{Name: "THEME_JAR_NAME", Value: jarName}, {Name: "THEME_JAR_SHA256", Value: theme.Spec.ArtifactSHA256}},
 		})
 		job.Spec.Template.Spec.Containers[0].SecurityContext.ReadOnlyRootFilesystem = boolPtr(true)
@@ -588,7 +608,7 @@ func (r *HankoThemeReconciler) buildJob(theme *hankoshv1alpha1.HankoTheme, name 
 	return r.themeJob(theme, name, theme.Spec.KeycloakPVC, theme.Spec.ImagePullSecrets, corev1.Container{
 		Name:    "builder",
 		Image:   theme.Spec.BuildImage,
-		Command: []string{"/bin/sh", "/build-theme.sh"},
+		Command: []string{themeShell, "/build-theme.sh"},
 		Env:     env,
 	})
 }

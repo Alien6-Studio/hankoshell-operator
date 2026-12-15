@@ -41,40 +41,48 @@ func (r *HankoTenantReconciler) evaluateFleetRollout(ctx context.Context, tenant
 		}
 	}
 	for i, o := range objects {
-		if o.Kind == "HankoTheme" {
-			support[i] = r.themeArtifactSupport(ctx, tenant.Namespace, o)
-			continue
-		}
-		realm := o.RealmRef
-		if o.Kind == "HankoIAMProfile" {
-			realm = tenant.Spec.RealmRef
-		}
-		if realm == "" || ((tenant.Spec.IsolationMode == "" || tenant.Spec.IsolationMode == "realm") && realm != tenant.Spec.RealmRef) {
-			return fleetplan.Rollout{Objects: objects}, time.Time{}, fleetplan.Refusal("FleetProviderScopeUnknown")
-		}
-		if cached, ok := cache[realm]; ok {
-			support[i] = cached
-			continue
-		}
-		permissions, err := kc.FleetPermissions(ctx, realm)
+		objectSupport, err := r.fleetObjectSupport(ctx, tenant, kc, o, approvedVersion, cache, &validUntil)
 		if err != nil {
-			support[i] = fleetplan.Support{Unavailable: true}
-		} else {
-			if approvedVersion != "" && permissions.Version != "" && approvedVersion != permissions.Version {
-				return fleetplan.Rollout{Objects: objects}, time.Time{}, fleetplan.Refusal("FleetProviderVersionMismatch")
-			}
-			if permissions.Version == "" {
-				permissions.Version = approvedVersion
-			}
-			support[i] = fleetNativeSupport(permissions)
-			if validUntil.IsZero() || permissions.ExpiresAt.Before(validUntil) {
-				validUntil = permissions.ExpiresAt
-			}
+			return fleetplan.Rollout{Objects: objects}, time.Time{}, err
 		}
-		cache[realm] = support[i]
+		support[i] = objectSupport
 	}
 	rollout, err := fleetplan.Evaluate(verified, version.Agent, support)
 	return rollout, validUntil, err
+}
+
+// fleetObjectSupport resolves the provider support of one plan object. The
+// support of a realm is cached and the earliest permission expiry is tracked.
+func (r *HankoTenantReconciler) fleetObjectSupport(ctx context.Context, tenant *api.HankoTenant, kc *keycloak.Client, o fleetplan.Object, approvedVersion string, cache map[string]fleetplan.Support, validUntil *time.Time) (fleetplan.Support, error) {
+	if o.Kind == "HankoTheme" {
+		return r.themeArtifactSupport(ctx, tenant.Namespace, o), nil
+	}
+	realm := o.RealmRef
+	if o.Kind == "HankoIAMProfile" {
+		realm = tenant.Spec.RealmRef
+	}
+	if realm == "" || ((tenant.Spec.IsolationMode == "" || tenant.Spec.IsolationMode == "realm") && realm != tenant.Spec.RealmRef) {
+		return fleetplan.Support{}, fleetplan.Refusal("FleetProviderScopeUnknown")
+	}
+	if cached, ok := cache[realm]; ok {
+		return cached, nil
+	}
+	permissions, err := kc.FleetPermissions(ctx, realm)
+	if err != nil {
+		cache[realm] = fleetplan.Support{Unavailable: true}
+		return cache[realm], nil //nolint:nilerr // an unreadable provider degrades to Unavailable support.
+	}
+	if approvedVersion != "" && permissions.Version != "" && approvedVersion != permissions.Version {
+		return fleetplan.Support{}, fleetplan.Refusal("FleetProviderVersionMismatch")
+	}
+	if permissions.Version == "" {
+		permissions.Version = approvedVersion
+	}
+	if validUntil.IsZero() || permissions.ExpiresAt.Before(*validUntil) {
+		*validUntil = permissions.ExpiresAt
+	}
+	cache[realm] = fleetNativeSupport(permissions)
+	return cache[realm], nil
 }
 
 func fleetRolloutStatus(tenant *api.HankoTenant, verified fleetplan.Verified, rollout fleetplan.Rollout) *api.FleetRolloutStatus {

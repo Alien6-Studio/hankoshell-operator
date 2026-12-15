@@ -26,21 +26,9 @@ func reconcileOwnershipAcquisition(ctx context.Context, kube client.Client, read
 	if reader == nil {
 		reader = kube
 	}
-	current, ok := cached.DeepCopyObject().(client.Object)
-	if !ok {
-		return true, ctrl.Result{}, errAdoptionIdentity
-	}
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(cached), current); err != nil {
-		return true, ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-	if current.GetUID() != cached.GetUID() {
-		return true, ctrl.Result{RequeueAfter: requeueImmediately}, nil
-	}
-	if !acquisitionMetadataEqual(current, cached) {
-		return true, ctrl.Result{RequeueAfter: requeueImmediately}, nil
-	}
-	if !current.GetDeletionTimestamp().IsZero() {
-		return false, ctrl.Result{}, nil
+	current, handled, result, err := loadAcquisitionTarget(ctx, reader, cached)
+	if current == nil {
+		return handled, result, err
 	}
 	approval, err := adoption.ParseApproval(current.GetAnnotations())
 	if err != nil {
@@ -50,117 +38,193 @@ func reconcileOwnershipAcquisition(ctx context.Context, kube client.Client, read
 		}
 		return adoptionResult(ctx, kube, current, nil, approval, "Conflict", reason)
 	}
+	tx := &acquisitionTx{kube: kube, reader: reader, writer: writer, guard: guard, current: current, approval: approval}
 	// The durable provider checkpoint replaces approval/source metadata after
 	// acquisition. Manage still requires explicit consent and current proof.
 	if targetAdoptionMode(current) == ModeManage {
-		if writer == nil {
-			return false, ctrl.Result{}, nil
-		}
-		s, readErr := readAcquisitionSnapshot(ctx, writer, current)
-		if readErr != nil {
-			if approval.Requested {
-				return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "AdoptionIncomplete")
-			}
-			return false, ctrl.Result{}, nil
-		}
-		if s.receiptPresent() {
-			if !explicitLeafManage(current) || !s.manageQualified(current) {
-				return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "ManagePreservationUnqualified")
-			}
-			if !acquisitionTargetUnchanged(ctx, reader, current) || guard != nil && guard(ctx, current, writer) != nil {
-				return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "AdoptionOwnershipConflict")
-			}
-			if handled, result, err := recoverManagedAdoptionStatus(ctx, kube, current, s); handled || err != nil {
-				return handled, result, err
-			}
-			return false, ctrl.Result{}, nil
-		}
-		if approval.Requested {
-			return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "AdoptionUnsupported")
-		}
-		return false, ctrl.Result{}, nil
+		return tx.manage(ctx)
 	}
 	if !approval.Requested {
 		return false, ctrl.Result{}, nil
 	}
-	source, err := resolveAdoptionSource(ctx, reader, current)
-	if err != nil {
-		return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "AdoptionIdentityChanged")
+	return tx.acquire(ctx)
+}
+
+// loadAcquisitionTarget re-reads the uncached target. A nil object means the
+// transaction is already decided and the remaining results are final.
+func loadAcquisitionTarget(ctx context.Context, reader client.Reader, cached client.Object) (client.Object, bool, ctrl.Result, error) {
+	current, ok := cached.DeepCopyObject().(client.Object)
+	if !ok {
+		return nil, true, ctrl.Result{}, errAdoptionIdentity
 	}
-	observer, err := buildKCClientForInstance(ctx, reader, source, false)
-	if err != nil || writer == nil {
-		return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "AdoptionIncomplete")
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(cached), current); err != nil {
+		return nil, true, ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if current.GetUID() != cached.GetUID() {
+		return nil, true, ctrl.Result{RequeueAfter: requeueImmediately}, nil
+	}
+	if !acquisitionMetadataEqual(current, cached) {
+		return nil, true, ctrl.Result{RequeueAfter: requeueImmediately}, nil
+	}
+	if !current.GetDeletionTimestamp().IsZero() {
+		return nil, false, ctrl.Result{}, nil
+	}
+	return current, false, ctrl.Result{}, nil
+}
+
+// acquisitionTx carries the fixed inputs of one ownership acquisition.
+type acquisitionTx struct {
+	kube     client.Client
+	reader   client.Reader
+	writer   *keycloak.Client
+	guard    adoptionGuard
+	current  client.Object
+	approval adoption.Approval
+}
+
+func (t *acquisitionTx) result(ctx context.Context, candidate *api.AdoptionCandidateStatus, state, reason string) (bool, ctrl.Result, error) {
+	return adoptionResult(ctx, t.kube, t.current, candidate, t.approval, state, reason)
+}
+
+func (t *acquisitionTx) guardFails(ctx context.Context) bool {
+	return t.guard != nil && t.guard(ctx, t.current, t.writer) != nil
+}
+
+func (t *acquisitionTx) manage(ctx context.Context) (bool, ctrl.Result, error) {
+	if t.writer == nil {
+		return false, ctrl.Result{}, nil
+	}
+	s, readErr := readAcquisitionSnapshot(ctx, t.writer, t.current)
+	if readErr != nil {
+		if t.approval.Requested {
+			return t.result(ctx, nil, "Conflict", "AdoptionIncomplete")
+		}
+		return false, ctrl.Result{}, nil
+	}
+	if s.receiptPresent() {
+		return t.manageWithReceipt(ctx, s)
+	}
+	if t.approval.Requested {
+		return t.result(ctx, nil, "Conflict", "AdoptionUnsupported")
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (t *acquisitionTx) manageWithReceipt(ctx context.Context, s *acquisitionSnapshot) (bool, ctrl.Result, error) {
+	if !explicitLeafManage(t.current) || !s.manageQualified(t.current) {
+		return t.result(ctx, nil, "Conflict", "ManagePreservationUnqualified")
+	}
+	if !acquisitionTargetUnchanged(ctx, t.reader, t.current) || t.guardFails(ctx) {
+		return t.result(ctx, nil, "Conflict", "AdoptionOwnershipConflict")
+	}
+	if handled, result, err := recoverManagedAdoptionStatus(ctx, t.kube, t.current, s); handled || err != nil {
+		return handled, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (t *acquisitionTx) acquire(ctx context.Context) (bool, ctrl.Result, error) {
+	source, err := resolveAdoptionSource(ctx, t.reader, t.current)
+	if err != nil {
+		return t.result(ctx, nil, "Conflict", "AdoptionIdentityChanged")
+	}
+	observer, err := buildKCClientForInstance(ctx, t.reader, source, false)
+	if err != nil || t.writer == nil {
+		return t.result(ctx, nil, "Conflict", "AdoptionIncomplete")
 	}
 	observer.RestrictToInventory()
-	before, err := readAcquisitionSnapshot(ctx, observer, current)
+	before, err := readAcquisitionSnapshot(ctx, observer, t.current)
 	if err != nil {
-		return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "AdoptionIncomplete")
+		return t.result(ctx, nil, "Conflict", "AdoptionIncomplete")
 	}
-	receipt, _ := (adoption.Receipt{ContractVersion: adoption.Version, TargetKind: adoptionTargetKind(current), TargetUID: string(current.GetUID()), CandidateHash: approval.CandidateHash}).Canonical()
-	recovering := before.exactReceipt(current, receipt)
-	if before.receiptPresent() && !recovering || !before.unmarked() && !before.owned(current) {
-		return adoptionResult(ctx, kube, current, nil, approval, "Conflict", "AdoptionOwnershipConflict")
+	receipt, _ := (adoption.Receipt{ContractVersion: adoption.Version, TargetKind: adoptionTargetKind(t.current), TargetUID: string(t.current.GetUID()), CandidateHash: t.approval.CandidateHash}).Canonical()
+	recovering := before.exactReceipt(t.current, receipt)
+	if state, reason := t.preflightRefusal(before, recovering); reason != "" {
+		return t.result(ctx, nil, state, reason)
 	}
-	if before.owned(current) && !before.receiptPresent() {
-		return adoptionResult(ctx, kube, current, nil, approval, "Verified", "AlreadyOwned")
-	}
-	if (before.client != nil && !before.client.QualifiedLeaf()) || (before.role != nil && !before.role.QualifiedLeaf()) {
-		state, reason := "Conflict", "AdoptionUnsupported"
-		if recovering {
-			state, reason = "Partial", "AdoptionPartial"
-		}
-		return adoptionResult(ctx, kube, current, nil, approval, state, reason)
-	}
-	candidate := readTargetCandidate(ctx, kube, reader, current, recovering)
-	if reason := adoptionCandidateFailure(candidate, approval); reason != "" {
+	candidate := readTargetCandidate(ctx, t.kube, t.reader, t.current, recovering)
+	if reason := adoptionCandidateFailure(candidate, t.approval); reason != "" {
 		state := "Conflict"
 		if recovering {
 			state, reason = "Partial", "AdoptionPartial"
 		}
-		return adoptionResult(ctx, kube, current, candidate, approval, state, reason)
+		return t.result(ctx, candidate, state, reason)
 	}
 	if recovering {
-		return adoptionResult(ctx, kube, current, candidate, approval, "Verified", "AdoptionVerified")
+		return t.result(ctx, candidate, "Verified", "AdoptionVerified")
 	}
-	writerOrigin, originErr := adoptionEndpointOrigin(writer.BaseURL())
-	if originErr != nil || writerOrigin != candidate.ProviderIdentity.Origin {
-		return adoptionResult(ctx, kube, current, candidate, approval, "Conflict", "AdoptionIdentityChanged")
+	return t.commit(ctx, observer, before, candidate, receipt)
+}
+
+// preflightRefusal reports the state and reason that end the acquisition
+// before any candidate is read, or an empty reason to continue.
+func (t *acquisitionTx) preflightRefusal(before *acquisitionSnapshot, recovering bool) (string, string) {
+	if before.receiptPresent() && !recovering || !before.unmarked() && !before.owned(t.current) {
+		return "Conflict", "AdoptionOwnershipConflict"
 	}
-	wRealm, err := writer.GetRealm(ctx, targetAdoptionRealm(current))
-	if err != nil || wRealm.ID != candidate.ProviderIdentity.RealmID {
-		return adoptionResult(ctx, kube, current, candidate, approval, "Conflict", "AdoptionIdentityChanged")
+	if before.owned(t.current) && !before.receiptPresent() {
+		return "Verified", "AlreadyOwned"
 	}
-	if guard != nil && guard(ctx, current, writer) != nil {
-		return adoptionResult(ctx, kube, current, candidate, approval, "Conflict", "AdoptionOwnershipConflict")
+	if (before.client != nil && !before.client.QualifiedLeaf()) || (before.role != nil && !before.role.QualifiedLeaf()) {
+		if recovering {
+			return "Partial", "AdoptionPartial"
+		}
+		return "Conflict", "AdoptionUnsupported"
 	}
-	wBefore, err := readAcquisitionSnapshot(ctx, writer, current)
-	if err != nil || !before.same(wBefore) || !wBefore.unmarked() {
-		return adoptionResult(ctx, kube, current, candidate, approval, "Conflict", "AdoptionObservationChanged")
+	return "", ""
+}
+
+// commit marks the provider object, then reads it back before deciding.
+func (t *acquisitionTx) commit(ctx context.Context, observer *keycloak.Client, before *acquisitionSnapshot, candidate *api.AdoptionCandidateStatus, receipt string) (bool, ctrl.Result, error) {
+	wBefore, reason := t.verifyWriter(ctx, before, candidate)
+	if reason != "" {
+		return t.result(ctx, candidate, "Conflict", reason)
 	}
-	// Re-read uncached metadata/spec/latch and the full reviewed candidate at
-	// the mutation boundary. A label or annotation edit need not change generation.
-	if !acquisitionTargetUnchanged(ctx, reader, current) {
-		return adoptionResult(ctx, kube, current, candidate, approval, "Conflict", "AdoptionIdentityChanged")
+	last := readTargetCandidate(ctx, t.kube, t.reader, t.current, false)
+	if reason := adoptionCandidateFailure(last, t.approval); reason != "" {
+		return t.result(ctx, last, "Conflict", reason)
 	}
-	last := readTargetCandidate(ctx, kube, reader, current, false)
-	if reason := adoptionCandidateFailure(last, approval); reason != "" {
-		return adoptionResult(ctx, kube, current, last, approval, "Conflict", reason)
-	}
-	if guard != nil && guard(ctx, current, writer) != nil {
-		return adoptionResult(ctx, kube, current, last, approval, "Conflict", "AdoptionOwnershipConflict")
+	if t.guardFails(ctx) {
+		return t.result(ctx, last, "Conflict", "AdoptionOwnershipConflict")
 	}
 	// A failed PUT may have committed. Always read back before deciding; never
 	// retry the PUT inside this transaction and never roll back external state.
-	_ = wBefore.mark(ctx, writer, current, receipt)
-	after, err := readAcquisitionSnapshot(ctx, observer, current)
-	if err != nil || !after.exactReceipt(current, receipt) || !before.same(after) || !acquisitionTargetUnchanged(ctx, reader, current) {
-		return adoptionResult(ctx, kube, current, last, approval, "Partial", "AdoptionPartial")
+	_ = wBefore.mark(ctx, t.writer, t.current, receipt)
+	after, err := readAcquisitionSnapshot(ctx, observer, t.current)
+	if err != nil || !after.exactReceipt(t.current, receipt) || !before.same(after) || !acquisitionTargetUnchanged(ctx, t.reader, t.current) {
+		return t.result(ctx, last, "Partial", "AdoptionPartial")
 	}
-	verified := readTargetCandidate(ctx, kube, reader, current, true)
-	if adoptionCandidateFailure(verified, approval) != "" {
-		return adoptionResult(ctx, kube, current, verified, approval, "Partial", "AdoptionPartial")
+	verified := readTargetCandidate(ctx, t.kube, t.reader, t.current, true)
+	if adoptionCandidateFailure(verified, t.approval) != "" {
+		return t.result(ctx, verified, "Partial", "AdoptionPartial")
 	}
-	return adoptionResult(ctx, kube, current, verified, approval, "Verified", "AdoptionVerified")
+	return t.result(ctx, verified, "Verified", "AdoptionVerified")
+}
+
+// verifyWriter proves the writer talks to the reviewed provider and returns its
+// pre-mutation snapshot, or the conflict reason.
+func (t *acquisitionTx) verifyWriter(ctx context.Context, before *acquisitionSnapshot, candidate *api.AdoptionCandidateStatus) (*acquisitionSnapshot, string) {
+	writerOrigin, originErr := adoptionEndpointOrigin(t.writer.BaseURL())
+	if originErr != nil || writerOrigin != candidate.ProviderIdentity.Origin {
+		return nil, "AdoptionIdentityChanged"
+	}
+	wRealm, err := t.writer.GetRealm(ctx, targetAdoptionRealm(t.current))
+	if err != nil || wRealm.ID != candidate.ProviderIdentity.RealmID {
+		return nil, "AdoptionIdentityChanged"
+	}
+	if t.guardFails(ctx) {
+		return nil, "AdoptionOwnershipConflict"
+	}
+	wBefore, err := readAcquisitionSnapshot(ctx, t.writer, t.current)
+	if err != nil || !before.same(wBefore) || !wBefore.unmarked() {
+		return nil, "AdoptionObservationChanged"
+	}
+	// Re-read uncached metadata/spec/latch and the full reviewed candidate at
+	// the mutation boundary. A label or annotation edit need not change generation.
+	if !acquisitionTargetUnchanged(ctx, t.reader, t.current) {
+		return nil, "AdoptionIdentityChanged"
+	}
+	return wBefore, ""
 }
 
 // Availability failures can invalidate output without changing the durable

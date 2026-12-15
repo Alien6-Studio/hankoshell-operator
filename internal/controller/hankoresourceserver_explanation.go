@@ -19,16 +19,7 @@ import (
 // application, induce provider writes, or become execution preconditions.
 func (r *HankoResourceServerReconciler) explanationEvidence(ctx context.Context, obj *api.HankoResourceServer, driver authorization.Driver, roleIDs map[string]string) authorization.ExplanationEvidence {
 	evidence := authorization.ExplanationEvidence{Complete: true}
-	refs := map[string]bool{}
-	roles := false
-	for _, p := range obj.Spec.Permissions {
-		for _, v := range p.Principals {
-			if v.Kind == "organization" {
-				refs[v.Ref] = refs[v.Ref] || v.IncludeDescendants
-			}
-			roles = roles || v.Kind == "realm_role"
-		}
-	}
+	refs, roles := explanationRequestedPrincipals(obj)
 	if len(refs) == 0 && !roles {
 		return evidence
 	}
@@ -44,76 +35,15 @@ func (r *HankoResourceServerReconciler) explanationEvidence(ctx context.Context,
 		evidence.Findings = append(evidence.Findings, authorization.ExplanationFinding("OrganizationProvenanceStale"))
 		return evidence
 	}
-	names := []string{}
-	for name, o := range resolver.graph {
-		_, requested := refs[name]
-		if o.Spec.RealmRef == obj.Spec.RealmRef && (roles || requested) {
-			names = append(names, name)
-		}
-	}
-	// Explicit descendants require ancestry for every emitted group, not only roots.
-	for ref, descendants := range refs {
-		if !descendants {
-			continue
-		}
-		children, err := resolver.descendants(ref)
-		if err != nil {
-			evidence.Complete = false
-			continue
-		}
-		names = append(names, children...)
-	}
-	slices.Sort(names)
-	names = slices.Compact(names)
-	for _, name := range names {
-		group, ancestors, err := resolver.verify(ctx, name, nil)
-		if err != nil {
-			evidence.Complete = false
-			code := "OrganizationProvenanceStale"
-			var failure authorization.OrganizationError
-			if errors.As(err, &failure) && failure.Code == "OrganizationReadUnavailable" {
-				code = "ProvenanceReadUnavailable"
-			}
-			evidence.Findings = append(evidence.Findings, authorization.ExplanationFinding(code))
-			continue
-		}
-		evidence.Organizations = append(evidence.Organizations, authorization.VerifiedOrganization{Group: group, Ancestors: ancestors})
-	}
+	names := explanationOrganizationNames(obj, resolver, refs, roles, &evidence)
+	verifyExplanationOrganizations(ctx, resolver, names, &evidence)
 	if len(evidence.Organizations) > 128 {
 		evidence.Organizations = evidence.Organizations[:128]
 		evidence.Complete = false
 		evidence.Findings = append(evidence.Findings, authorization.ExplanationFinding("CompositeClosureIncomplete"))
 	}
 	if roles && len(names) > 0 {
-		reader, ok := driver.(authorization.RoleProvenanceReader)
-		declarations, err := r.explanationRoleDeclarations(ctx, obj, resolver, roleIDs)
-		if !ok || err != nil {
-			evidence.Complete = false
-			evidence.Findings = append(evidence.Findings, authorization.ExplanationFinding("ProvenanceReadUnavailable"))
-		} else {
-			roles, findings := reader.ReadRoleProvenance(ctx, obj.Spec.RealmRef, evidence.Organizations, declarations)
-			evidence.Roles = roles
-			// Re-read optional provider edges and declarations before claiming a current chain.
-			nextDeclarations, readErr := r.explanationRoleDeclarations(ctx, obj, resolver, roleIDs)
-			nextRoles, nextFindings := reader.ReadRoleProvenance(ctx, obj.Spec.RealmRef, evidence.Organizations, nextDeclarations)
-			a, _ := json.Marshal(struct {
-				Roles        []authorization.RoleBinding
-				Declarations []authorization.RoleDeclaration
-			}{roles, declarations})
-			b, _ := json.Marshal(struct {
-				Roles        []authorization.RoleBinding
-				Declarations []authorization.RoleDeclaration
-			}{nextRoles, nextDeclarations})
-			if readErr != nil || len(nextFindings) > 0 || string(a) != string(b) {
-				evidence.Roles = nil
-				evidence.Complete = false
-				findings = append(findings, authorization.ExplanationFinding("ProvenanceReadUnavailable"))
-			}
-			evidence.Findings = append(evidence.Findings, findings...)
-			if len(evidence.Findings) > 0 {
-				evidence.Complete = false
-			}
-		}
+		r.explainRoleProvenance(ctx, obj, driver, resolver, roleIDs, &evidence)
 	}
 	// Ownership/hierarchy locators are rechecked after optional role reads.
 	for _, v := range evidence.Organizations {
@@ -134,6 +64,95 @@ func (r *HankoResourceServerReconciler) explanationEvidence(ctx context.Context,
 	return evidence
 }
 
+// explanationRequestedPrincipals returns the organization refs (with their
+// include-descendants flag) and whether any realm_role principal is declared.
+func explanationRequestedPrincipals(obj *api.HankoResourceServer) (map[string]bool, bool) {
+	refs := map[string]bool{}
+	roles := false
+	for _, p := range obj.Spec.Permissions {
+		for _, v := range p.Principals {
+			if v.Kind == "organization" {
+				refs[v.Ref] = refs[v.Ref] || v.IncludeDescendants
+			}
+			roles = roles || v.Kind == "realm_role"
+		}
+	}
+	return refs, roles
+}
+
+func explanationOrganizationNames(obj *api.HankoResourceServer, resolver *organizationGrantResolver, refs map[string]bool, roles bool, evidence *authorization.ExplanationEvidence) []string {
+	names := []string{}
+	for name, o := range resolver.graph {
+		_, requested := refs[name]
+		if o.Spec.RealmRef == obj.Spec.RealmRef && (roles || requested) {
+			names = append(names, name)
+		}
+	}
+	// Explicit descendants require ancestry for every emitted group, not only roots.
+	for ref, descendants := range refs {
+		if !descendants {
+			continue
+		}
+		children, err := resolver.descendants(ref)
+		if err != nil {
+			evidence.Complete = false
+			continue
+		}
+		names = append(names, children...)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+func verifyExplanationOrganizations(ctx context.Context, resolver *organizationGrantResolver, names []string, evidence *authorization.ExplanationEvidence) {
+	for _, name := range names {
+		group, ancestors, err := resolver.verify(ctx, name, nil)
+		if err != nil {
+			evidence.Complete = false
+			code := "OrganizationProvenanceStale"
+			var failure authorization.OrganizationError
+			if errors.As(err, &failure) && failure.Code == "OrganizationReadUnavailable" {
+				code = "ProvenanceReadUnavailable"
+			}
+			evidence.Findings = append(evidence.Findings, authorization.ExplanationFinding(code))
+			continue
+		}
+		evidence.Organizations = append(evidence.Organizations, authorization.VerifiedOrganization{Group: group, Ancestors: ancestors})
+	}
+}
+
+func (r *HankoResourceServerReconciler) explainRoleProvenance(ctx context.Context, obj *api.HankoResourceServer, driver authorization.Driver, resolver *organizationGrantResolver, roleIDs map[string]string, evidence *authorization.ExplanationEvidence) {
+	reader, ok := driver.(authorization.RoleProvenanceReader)
+	declarations, err := r.explanationRoleDeclarations(ctx, obj, resolver, roleIDs)
+	if !ok || err != nil {
+		evidence.Complete = false
+		evidence.Findings = append(evidence.Findings, authorization.ExplanationFinding("ProvenanceReadUnavailable"))
+		return
+	}
+	roles, findings := reader.ReadRoleProvenance(ctx, obj.Spec.RealmRef, evidence.Organizations, declarations)
+	evidence.Roles = roles
+	// Re-read optional provider edges and declarations before claiming a current chain.
+	nextDeclarations, readErr := r.explanationRoleDeclarations(ctx, obj, resolver, roleIDs)
+	nextRoles, nextFindings := reader.ReadRoleProvenance(ctx, obj.Spec.RealmRef, evidence.Organizations, nextDeclarations)
+	a, _ := json.Marshal(struct {
+		Roles        []authorization.RoleBinding
+		Declarations []authorization.RoleDeclaration
+	}{roles, declarations})
+	b, _ := json.Marshal(struct {
+		Roles        []authorization.RoleBinding
+		Declarations []authorization.RoleDeclaration
+	}{nextRoles, nextDeclarations})
+	if readErr != nil || len(nextFindings) > 0 || string(a) != string(b) {
+		evidence.Roles = nil
+		evidence.Complete = false
+		findings = append(findings, authorization.ExplanationFinding("ProvenanceReadUnavailable"))
+	}
+	evidence.Findings = append(evidence.Findings, findings...)
+	if len(evidence.Findings) > 0 {
+		evidence.Complete = false
+	}
+}
+
 func (r *HankoResourceServerReconciler) explanationRoleDeclarations(ctx context.Context, obj *api.HankoResourceServer, resolver *organizationGrantResolver, roleIDs map[string]string) ([]authorization.RoleDeclaration, error) {
 	reader := r.authorityReader()
 	result := []authorization.RoleDeclaration{}
@@ -144,12 +163,7 @@ func (r *HankoResourceServerReconciler) explanationRoleDeclarations(ctx context.
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Spec.RealmRef}, &realm); err != nil {
 		return nil, err
 	}
-	for _, v := range realm.Spec.Roles {
-		add("realm_role", v.Name, v.Name, "")
-		for _, n := range v.Composites {
-			add("realm_role", n, n, "")
-		}
-	}
+	addRealmRoleDeclarations(&realm, add)
 	var roles api.HankoRoleList
 	if err := reader.List(ctx, &roles, client.InNamespace(obj.Namespace), client.Limit(maxOrganizationInventory+1)); err != nil {
 		return nil, err
@@ -157,39 +171,10 @@ func (r *HankoResourceServerReconciler) explanationRoleDeclarations(ctx context.
 	if roles.Continue != "" || len(roles.Items) > maxOrganizationInventory {
 		return nil, iamcontract.ErrObservationIncomplete
 	}
-	roleRefs := map[string]string{}
-	for _, v := range roles.Items {
-		if v.Spec.RealmRef == obj.Spec.RealmRef {
-			roleRefs[v.Spec.Name] = v.Name
-		}
-	}
-	for _, v := range roles.Items {
-		if v.Spec.RealmRef == obj.Spec.RealmRef {
-			add("realm_role", v.Name, v.Spec.Name, "")
-			for _, n := range v.Spec.Composites {
-				ref := n
-				if roleRefs[n] != "" {
-					ref = roleRefs[n]
-				}
-				add("realm_role", ref, n, "")
-			}
-		}
-	}
+	roleRefs := addHankoRoleDeclarations(roles.Items, obj.Spec.RealmRef, add)
 	for _, o := range resolver.graph {
-		if o.Spec.RealmRef != obj.Spec.RealmRef {
-			continue
-		}
-		for _, name := range o.Spec.Roles {
-			ref := name
-			if roleRefs[name] != "" {
-				ref = roleRefs[name]
-			}
-			add("realm_role", ref, name, "")
-		}
-		for _, v := range o.Spec.ClientRoles {
-			for _, name := range v.Roles {
-				add("client_role", name, name, v.Client)
-			}
+		if o.Spec.RealmRef == obj.Spec.RealmRef {
+			addOrganizationRoleDeclarations(o, roleRefs, add)
 		}
 	}
 	slices.SortFunc(result, func(a, b authorization.RoleDeclaration) int {
@@ -198,6 +183,53 @@ func (r *HankoResourceServerReconciler) explanationRoleDeclarations(ctx context.
 		return strings.Compare(string(aBytes), string(bBytes))
 	})
 	return slices.Compact(result), nil
+}
+
+func addRealmRoleDeclarations(realm *api.HankoRealm, add func(kind, ref, name, client string)) {
+	for _, v := range realm.Spec.Roles {
+		add("realm_role", v.Name, v.Name, "")
+		for _, n := range v.Composites {
+			add("realm_role", n, n, "")
+		}
+	}
+}
+
+// addHankoRoleDeclarations declares the HankoRole objects of realmRef and
+// returns the role name to object name index used to resolve composites.
+func addHankoRoleDeclarations(items []api.HankoRole, realmRef string, add func(kind, ref, name, client string)) map[string]string {
+	roleRefs := map[string]string{}
+	for _, v := range items {
+		if v.Spec.RealmRef == realmRef {
+			roleRefs[v.Spec.Name] = v.Name
+		}
+	}
+	for _, v := range items {
+		if v.Spec.RealmRef == realmRef {
+			add("realm_role", v.Name, v.Spec.Name, "")
+			for _, n := range v.Spec.Composites {
+				add("realm_role", explanationRoleRef(roleRefs, n), n, "")
+			}
+		}
+	}
+	return roleRefs
+}
+
+func addOrganizationRoleDeclarations(o *api.HankoOrganization, roleRefs map[string]string, add func(kind, ref, name, client string)) {
+	for _, name := range o.Spec.Roles {
+		add("realm_role", explanationRoleRef(roleRefs, name), name, "")
+	}
+	for _, v := range o.Spec.ClientRoles {
+		for _, name := range v.Roles {
+			add("client_role", name, name, v.Client)
+		}
+	}
+}
+
+func explanationRoleRef(roleRefs map[string]string, name string) string {
+	if roleRefs[name] != "" {
+		return roleRefs[name]
+	}
+	return name
 }
 
 func (r *HankoResourceServerReconciler) projectExplanation(ctx context.Context, obj *api.HankoResourceServer, state authorization.State, plan authorization.Plan, applied bool) {

@@ -108,43 +108,101 @@ func (r *HankoWorkloadTrustReconciler) workloadSnapshot(ctx context.Context, key
 	}
 	t := &s.trust
 	i := workloadIntent(t)
-	if t.UID == "" || t.Spec.Provider != "Kubernetes" || t.Spec.Mode != "" && t.Spec.Mode != ModeManage && t.Spec.Mode != ModeObserve || len(validation.IsDNS1123Subdomain(t.Spec.KeycloakAlias)) != 0 || t.Spec.RealmRef == "master" || !workloadtrust.ValidHTTPS(i.Issuer) {
-		return s, trustFailure("UnsupportedNativeState")
+	approval, err := r.validateWorkloadTrustInputs(ctx, s, i)
+	if err != nil {
+		return s, err
 	}
-	if i.DiscoveryURL != "" && !workloadtrust.SupportsDiscoveryOverride(i.QualifiedVersion) {
-		return s, trustFailure("UnsupportedDiscoveryOverride")
-	}
-	if r.validateWorkloadCluster(ctx, t.Spec.Kubernetes.ClusterAnchor) != nil {
-		return s, trustFailure("AnchorMismatch")
-	}
-	if r.APIReader.Get(ctx, types.NamespacedName{Namespace: t.Namespace, Name: t.Spec.RealmRef}, &s.realm) != nil || s.realm.UID == "" || !s.realm.DeletionTimestamp.IsZero() {
-		return s, trustFailure("SourceUnavailable")
-	}
-	approval, err := adoption.ParseApproval(t.Annotations)
-	if err != nil || approval.Source != "" && approval.Source != t.Spec.SourceRef {
-		return s, trustFailure("AdoptionApprovalRequired")
-	}
-	if importName := t.Labels[importedByLabel]; importName != "" {
-		var operation api.HankoImport
-		if r.APIReader.Get(ctx, types.NamespacedName{Namespace: t.Namespace, Name: importName}, &operation) != nil || operation.Spec.SourceRef != t.Spec.SourceRef || !operation.DeletionTimestamp.IsZero() {
-			return s, trustFailure("SourceUnavailable")
-		}
-		s.imports = append(s.imports, operation)
+	if err := r.readTrustImport(ctx, s); err != nil {
+		return s, err
 	}
 	s.source, err = r.workloadConnection(ctx, t.Namespace, t.Spec.SourceRef)
 	if err != nil {
 		return s, err
 	}
-	// A realm's explicit/imported source must resolve to the same backend. No
-	// status realm UUID or cached pool connection grants execution authority.
+	realmSource, err := r.verifyWorkloadRealmSource(ctx, s)
+	if err != nil {
+		return s, err
+	}
+	active, err := r.connectWorkloadWriters(ctx, s, writes)
+	if err != nil {
+		return s, err
+	}
+	flow, err := observeWorkloadProviders(ctx, s, active)
+	if err != nil {
+		return s, err
+	}
+	providerID, sourceHash, err := bindWorkloadSource(s, flow, expectedProviderID)
+	if err != nil {
+		return s, err
+	}
+	if err := r.checkWorkloadDiscovery(ctx, s, i); err != nil {
+		return s, err
+	}
+	freshHash := workloadFreshReferencesHash(s, writes, approval, realmSource)
+	s.plan, err = workloadtrust.Compile(i, workloadtrust.References{Owner: string(t.UID), Generation: t.Generation, RealmID: flow.RealmID, ProviderID: providerID, SourceHash: sourceHash, FreshReferencesHash: freshHash, FlowHash: workloadtrust.Digest("flow", flow), DependenciesHash: workloadtrust.Digest("dependencies", struct {
+		Native []keycloak.DependentClient
+		Owners string
+	}{s.dependencies, s.dependentOwnersHash})})
+	if err != nil {
+		return s, trustFailure("UnsupportedNativeState")
+	}
+	if err := r.verifyWorkloadReferences(ctx, s, writes); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+// validateWorkloadTrustInputs checks the declared trust, its cluster anchor,
+// its realm and its adoption approval before any source is contacted.
+func (r *HankoWorkloadTrustReconciler) validateWorkloadTrustInputs(ctx context.Context, s *workloadSnapshot, i workloadtrust.Intent) (adoption.Approval, error) {
+	t := &s.trust
+	if t.UID == "" || t.Spec.Provider != "Kubernetes" || t.Spec.Mode != "" && t.Spec.Mode != ModeManage && t.Spec.Mode != ModeObserve || len(validation.IsDNS1123Subdomain(t.Spec.KeycloakAlias)) != 0 || t.Spec.RealmRef == "master" || !workloadtrust.ValidHTTPS(i.Issuer) {
+		return adoption.Approval{}, trustFailure("UnsupportedNativeState")
+	}
+	if i.DiscoveryURL != "" && !workloadtrust.SupportsDiscoveryOverride(i.QualifiedVersion) {
+		return adoption.Approval{}, trustFailure("UnsupportedDiscoveryOverride")
+	}
+	if r.validateWorkloadCluster(ctx, t.Spec.Kubernetes.ClusterAnchor) != nil {
+		return adoption.Approval{}, trustFailure("AnchorMismatch")
+	}
+	if r.APIReader.Get(ctx, types.NamespacedName{Namespace: t.Namespace, Name: t.Spec.RealmRef}, &s.realm) != nil || s.realm.UID == "" || !s.realm.DeletionTimestamp.IsZero() {
+		return adoption.Approval{}, trustFailure("SourceUnavailable")
+	}
+	approval, err := adoption.ParseApproval(t.Annotations)
+	if err != nil || approval.Source != "" && approval.Source != t.Spec.SourceRef {
+		return approval, trustFailure("AdoptionApprovalRequired")
+	}
+	return approval, nil
+}
+
+// readTrustImport records the import operation that produced the trust.
+func (r *HankoWorkloadTrustReconciler) readTrustImport(ctx context.Context, s *workloadSnapshot) error {
+	t := &s.trust
+	importName := t.Labels[importedByLabel]
+	if importName == "" {
+		return nil
+	}
+	var operation api.HankoImport
+	if r.APIReader.Get(ctx, types.NamespacedName{Namespace: t.Namespace, Name: importName}, &operation) != nil || operation.Spec.SourceRef != t.Spec.SourceRef || !operation.DeletionTimestamp.IsZero() {
+		return trustFailure("SourceUnavailable")
+	}
+	s.imports = append(s.imports, operation)
+	return nil
+}
+
+// verifyWorkloadRealmSource requires a realm's explicit/imported source to
+// resolve to the same backend. No status realm UUID or cached pool connection
+// grants execution authority.
+func (r *HankoWorkloadTrustReconciler) verifyWorkloadRealmSource(ctx context.Context, s *workloadSnapshot) (string, error) {
+	t := &s.trust
 	realmSource := s.realm.Annotations[adoption.SourceAnnotation]
 	if imported := s.realm.Labels[importedByLabel]; imported != "" {
 		var operation api.HankoImport
 		if r.APIReader.Get(ctx, types.NamespacedName{Namespace: t.Namespace, Name: imported}, &operation) != nil || !operation.DeletionTimestamp.IsZero() {
-			return s, trustFailure("SourceUnavailable")
+			return realmSource, trustFailure("SourceUnavailable")
 		}
 		if realmSource != "" && realmSource != operation.Spec.SourceRef {
-			return s, trustFailure("SourceUnavailable")
+			return realmSource, trustFailure("SourceUnavailable")
 		}
 		realmSource = operation.Spec.SourceRef
 		s.imports = append(s.imports, operation)
@@ -152,44 +210,75 @@ func (r *HankoWorkloadTrustReconciler) workloadSnapshot(ctx context.Context, key
 	if realmSource != "" && realmSource != t.Spec.SourceRef {
 		other, err := r.workloadConnection(ctx, t.Namespace, realmSource)
 		if err != nil || !sameWorkloadConnection(other, s.source) {
-			return s, trustFailure("SourceUnavailable")
+			return realmSource, trustFailure("SourceUnavailable")
 		}
 	}
+	return realmSource, nil
+}
+
+// connectWorkloadWriters resolves the writer and reader connections when the
+// snapshot may write, and returns the connection used for provider reads.
+func (r *HankoWorkloadTrustReconciler) connectWorkloadWriters(ctx context.Context, s *workloadSnapshot, writes bool) (*keycloak.Client, error) {
+	t := &s.trust
 	s.writer = s.source
 	active := s.source.client
-	if writes {
-		if t.Spec.WriterRef != "" {
-			s.writer, err = r.workloadConnection(ctx, t.Namespace, t.Spec.WriterRef)
-			if err != nil || !sameWorkloadConnection(s.source, s.writer) {
-				return s, trustFailure("SourceUnavailable")
-			}
-		}
-		active = s.writer.client
-		s.reader, err = r.workloadConnection(ctx, t.Namespace, t.Spec.DependentReaderRef)
-		if err != nil || !sameWorkloadConnection(s.source, s.reader) || s.reader.client.CredentialClientID() == s.writer.client.CredentialClientID() || s.reader.client.CredentialClientID() == s.source.client.CredentialClientID() || s.reader.credentialUID == s.writer.credentialUID || s.reader.credentialUID == s.source.credentialUID {
-			return s, trustFailure("SourceUnavailable")
-		}
-		if s.reader.client.RestrictToDependentClients(t.Spec.RealmRef) != nil {
-			return s, trustFailure("SourceUnavailable")
-		}
-		s.dependencies, err = s.reader.client.ListKubernetesWorkloadTrustDependents(ctx, t.Spec.RealmRef)
-		if err != nil {
-			return s, trustFailure("IncompleteProviderRead")
-		}
-		s.dependentCounts, s.dependentOwnersHash, err = r.workloadDependentOwners(ctx, s)
-		if err != nil {
-			return s, err
+	if !writes {
+		return active, nil
+	}
+	if t.Spec.WriterRef != "" {
+		var err error
+		s.writer, err = r.workloadConnection(ctx, t.Namespace, t.Spec.WriterRef)
+		if err != nil || !sameWorkloadConnection(s.source, s.writer) {
+			return nil, trustFailure("SourceUnavailable")
 		}
 	}
+	active = s.writer.client
+	if err := r.connectWorkloadReader(ctx, s); err != nil {
+		return nil, err
+	}
+	return active, nil
+}
+
+// connectWorkloadReader resolves the restricted dependent reader and reads the
+// dependent client inventory.
+func (r *HankoWorkloadTrustReconciler) connectWorkloadReader(ctx context.Context, s *workloadSnapshot) error {
+	t := &s.trust
+	var err error
+	s.reader, err = r.workloadConnection(ctx, t.Namespace, t.Spec.DependentReaderRef)
+	if err != nil || !sameWorkloadConnection(s.source, s.reader) || s.reader.client.CredentialClientID() == s.writer.client.CredentialClientID() || s.reader.client.CredentialClientID() == s.source.client.CredentialClientID() || s.reader.credentialUID == s.writer.credentialUID || s.reader.credentialUID == s.source.credentialUID {
+		return trustFailure("SourceUnavailable")
+	}
+	if s.reader.client.RestrictToDependentClients(t.Spec.RealmRef) != nil {
+		return trustFailure("SourceUnavailable")
+	}
+	s.dependencies, err = s.reader.client.ListKubernetesWorkloadTrustDependents(ctx, t.Spec.RealmRef)
+	if err != nil {
+		return trustFailure("IncompleteProviderRead")
+	}
+	s.dependentCounts, s.dependentOwnersHash, err = r.workloadDependentOwners(ctx, s)
+	return err
+}
+
+// observeWorkloadProviders validates the effective client flow and reads the
+// native providers.
+func observeWorkloadProviders(ctx context.Context, s *workloadSnapshot, active *keycloak.Client) (keycloak.WorkloadClientFlow, error) {
+	t := &s.trust
 	flow, err := active.ValidateEffectiveFederatedClientFlow(ctx, t.Spec.RealmRef)
 	if err != nil {
-		return s, trustFailure("FlowPrerequisiteMissing")
+		return flow, trustFailure("FlowPrerequisiteMissing")
 	}
 	s.source.identity.RealmID = flow.RealmID
 	s.providers, s.provider, err = active.ObserveKubernetesWorkloadTrust(ctx, t.Spec.RealmRef, t.Spec.KeycloakAlias)
 	if err != nil {
-		return s, trustFailure("IncompleteProviderRead")
+		return flow, trustFailure("IncompleteProviderRead")
 	}
+	return flow, nil
+}
+
+// bindWorkloadSource derives the stable source hash and provider identity, and
+// checks any persisted checkpoint against them.
+func bindWorkloadSource(s *workloadSnapshot, flow keycloak.WorkloadClientFlow, expectedProviderID string) (string, string, error) {
+	t := &s.trust
 	providerID := expectedProviderID
 	if s.provider != nil {
 		providerID = s.provider.InternalID
@@ -203,7 +292,7 @@ func (r *HankoWorkloadTrustReconciler) workloadSnapshot(ctx context.Context, key
 	if value := t.Annotations[workloadtrust.CheckpointKey]; value != "" {
 		checkpoint, checkpointErr := workloadtrust.ParseCheckpoint(value)
 		if checkpointErr != nil || checkpoint.Owner != string(t.UID) || checkpoint.RealmID != flow.RealmID || checkpoint.SourceHash != sourceHash || providerID != "" && checkpoint.ProviderID != providerID {
-			return s, trustFailure("OwnershipConflict")
+			return "", "", trustFailure("OwnershipConflict")
 		}
 		s.checkpoint = &checkpoint
 		providerID = checkpoint.ProviderID
@@ -211,17 +300,29 @@ func (r *HankoWorkloadTrustReconciler) workloadSnapshot(ctx context.Context, key
 	if providerID == "" {
 		providerID = workloadtrust.PlannedProviderID(string(t.UID), flow.RealmID, sourceHash)
 	}
+	return providerID, sourceHash, nil
+}
+
+// checkWorkloadDiscovery rejects conflicting providers and requires the issuer
+// discovery document to match the declared issuer.
+func (r *HankoWorkloadTrustReconciler) checkWorkloadDiscovery(ctx context.Context, s *workloadSnapshot, i workloadtrust.Intent) error {
 	if err := r.workloadConflicts(ctx, s); err != nil {
-		return s, err
+		return err
 	}
+	var err error
 	if r.DiscoveryCheck != nil {
 		s.discovery, err = r.DiscoveryCheck(ctx, i)
 	} else {
 		s.discovery, err = r.currentWorkloadDiscovery(ctx, i)
 	}
 	if err != nil || s.discovery.Issuer != i.Issuer || !workloadtrust.ValidHTTPS(s.discovery.JWKSURL) || !iamcontract.ValidDigest(s.discovery.KeysHash) {
-		return s, trustFailure("DiscoverySourceMismatch")
+		return trustFailure("DiscoverySourceMismatch")
 	}
+	return nil
+}
+
+func workloadFreshReferencesHash(s *workloadSnapshot, writes bool, approval adoption.Approval, realmSource string) string {
+	t := &s.trust
 	connectionEvidence := []any{workloadConnectionEvidence(s.source)}
 	if writes {
 		connectionEvidence = append(connectionEvidence, workloadConnectionEvidence(s.writer), workloadConnectionEvidence(s.reader))
@@ -235,7 +336,7 @@ func (r *HankoWorkloadTrustReconciler) workloadSnapshot(ctx context.Context, key
 			Spec       api.HankoImportSpec
 		}{operation.Name, operation.UID, operation.Generation, operation.Spec})
 	}
-	freshHash := workloadtrust.Digest("fresh-references", struct {
+	return workloadtrust.Digest("fresh-references", struct {
 		Spec                                          api.HankoWorkloadTrustSpec
 		RealmUID                                      types.UID
 		RealmGeneration                               int64
@@ -246,18 +347,7 @@ func (r *HankoWorkloadTrustReconciler) workloadSnapshot(ctx context.Context, key
 		Discovery                                     workloadtrust.DiscoveryEvidence
 		ForeignProviders                              string
 		Imports                                       []any
-	}{t.Spec, s.realm.UID, s.realm.Generation, realmSource, s.realm.Labels[importedByLabel], t.Labels[importedByLabel], t.Labels["hanko.sh/tenant"], approval, workloadAgeApprovalIdentity(t.Annotations), connectionEvidence, s.discovery, s.foreignInventoryHash, importEvidence})
-	s.plan, err = workloadtrust.Compile(i, workloadtrust.References{Owner: string(t.UID), Generation: t.Generation, RealmID: flow.RealmID, ProviderID: providerID, SourceHash: sourceHash, FreshReferencesHash: freshHash, FlowHash: workloadtrust.Digest("flow", flow), DependenciesHash: workloadtrust.Digest("dependencies", struct {
-		Native []keycloak.DependentClient
-		Owners string
-	}{s.dependencies, s.dependentOwnersHash})})
-	if err != nil {
-		return s, trustFailure("UnsupportedNativeState")
-	}
-	if err := r.verifyWorkloadReferences(ctx, s, writes); err != nil {
-		return s, err
-	}
-	return s, nil
+	}{t.Spec, s.realm.UID, s.realm.Generation, realmSource, s.realm.Labels[importedByLabel], t.Labels[importedByLabel], t.Labels[tenantScopeLabelKey], approval, workloadAgeApprovalIdentity(t.Annotations), connectionEvidence, s.discovery, s.foreignInventoryHash, importEvidence})
 }
 
 func (s *workloadSnapshot) closeIdleConnections() {
@@ -272,24 +362,9 @@ func (s *workloadSnapshot) closeIdleConnections() {
 // into current execution authority. Re-read every local authority uncached at
 // the end of the snapshot, including connection Secrets and approved metadata.
 func (r *HankoWorkloadTrustReconciler) verifyWorkloadReferences(ctx context.Context, s *workloadSnapshot, writes bool) error {
-	var target api.HankoWorkloadTrust
-	if r.APIReader.Get(ctx, client.ObjectKeyFromObject(&s.trust), &target) != nil || target.UID != s.trust.UID || target.Generation != s.trust.Generation || !reflect.DeepEqual(target.Spec, s.trust.Spec) || !target.DeletionTimestamp.Equal(s.trust.DeletionTimestamp) || !reflect.DeepEqual(target.Labels, s.trust.Labels) {
-		return trustFailure("CurrentIdentityChanged")
-	}
-	for _, key := range []string{adoption.SourceAnnotation, adoption.ContractAnnotation, adoption.CandidateAnnotation, workloadtrust.AgeApprovalKey, workloadtrust.CheckpointKey} {
-		if target.Annotations[key] != s.trust.Annotations[key] {
-			return trustFailure("CurrentIdentityChanged")
-		}
-	}
-	var realm api.HankoRealm
-	if r.APIReader.Get(ctx, client.ObjectKeyFromObject(&s.realm), &realm) != nil || realm.UID != s.realm.UID || realm.Generation != s.realm.Generation || !reflect.DeepEqual(realm.Spec, s.realm.Spec) || !realm.DeletionTimestamp.Equal(s.realm.DeletionTimestamp) || !reflect.DeepEqual(realm.Labels, s.realm.Labels) || realm.Annotations[adoption.SourceAnnotation] != s.realm.Annotations[adoption.SourceAnnotation] {
-		return trustFailure("CurrentIdentityChanged")
-	}
-	for _, operation := range s.imports {
-		var current api.HankoImport
-		if r.APIReader.Get(ctx, client.ObjectKeyFromObject(&operation), &current) != nil || current.UID != operation.UID || current.Generation != operation.Generation || !reflect.DeepEqual(current.Spec, operation.Spec) || !current.DeletionTimestamp.IsZero() {
-			return trustFailure("CurrentIdentityChanged")
-		}
+	target, err := r.verifyWorkloadLocalReferences(ctx, s)
+	if err != nil {
+		return err
 	}
 	connections := []workloadConnection{s.source}
 	if writes {
@@ -309,6 +384,31 @@ func (r *HankoWorkloadTrustReconciler) verifyWorkloadReferences(ctx context.Cont
 		return trustFailure("AnchorMismatch")
 	}
 	return r.workloadConflicts(ctx, s)
+}
+
+// verifyWorkloadLocalReferences re-reads the trust, its realm and the import
+// operations, and returns the current trust.
+func (r *HankoWorkloadTrustReconciler) verifyWorkloadLocalReferences(ctx context.Context, s *workloadSnapshot) (api.HankoWorkloadTrust, error) {
+	var target api.HankoWorkloadTrust
+	if r.APIReader.Get(ctx, client.ObjectKeyFromObject(&s.trust), &target) != nil || target.UID != s.trust.UID || target.Generation != s.trust.Generation || !reflect.DeepEqual(target.Spec, s.trust.Spec) || !target.DeletionTimestamp.Equal(s.trust.DeletionTimestamp) || !reflect.DeepEqual(target.Labels, s.trust.Labels) {
+		return target, trustFailure("CurrentIdentityChanged")
+	}
+	for _, key := range []string{adoption.SourceAnnotation, adoption.ContractAnnotation, adoption.CandidateAnnotation, workloadtrust.AgeApprovalKey, workloadtrust.CheckpointKey} {
+		if target.Annotations[key] != s.trust.Annotations[key] {
+			return target, trustFailure("CurrentIdentityChanged")
+		}
+	}
+	var realm api.HankoRealm
+	if r.APIReader.Get(ctx, client.ObjectKeyFromObject(&s.realm), &realm) != nil || realm.UID != s.realm.UID || realm.Generation != s.realm.Generation || !reflect.DeepEqual(realm.Spec, s.realm.Spec) || !realm.DeletionTimestamp.Equal(s.realm.DeletionTimestamp) || !reflect.DeepEqual(realm.Labels, s.realm.Labels) || realm.Annotations[adoption.SourceAnnotation] != s.realm.Annotations[adoption.SourceAnnotation] {
+		return target, trustFailure("CurrentIdentityChanged")
+	}
+	for _, operation := range s.imports {
+		var current api.HankoImport
+		if r.APIReader.Get(ctx, client.ObjectKeyFromObject(&operation), &current) != nil || current.UID != operation.UID || current.Generation != operation.Generation || !reflect.DeepEqual(current.Spec, operation.Spec) || !current.DeletionTimestamp.IsZero() {
+			return target, trustFailure("CurrentIdentityChanged")
+		}
+	}
+	return target, nil
 }
 
 func workloadAgeApprovalIdentity(annotations map[string]string) string {
@@ -333,16 +433,8 @@ func (r *HankoWorkloadTrustReconciler) Reconcile(ctx context.Context, req ctrl.R
 	observe := effectiveWorkloadTrustMode(&current) == ModeObserve
 	approval, approvalError := adoption.ParseApproval(current.Annotations)
 	writes := !observe || approvalError == nil && approval.Requested && current.DeletionTimestamp.IsZero()
-	if observe && controllerutil.ContainsFinalizer(&current, workloadTrustFinalizer) {
-		patch := client.MergeFrom(current.DeepCopy())
-		controllerutil.RemoveFinalizer(&current, workloadTrustFinalizer)
-		if err := r.Patch(ctx, &current, patch); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: requeueImmediately}, nil
-	}
-	if observe && !current.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+	if handled, result, err := r.releaseObservedWorkloadTrust(ctx, &current, observe); handled {
+		return result, err
 	}
 	s, err := r.workloadSnapshot(ctx, req.NamespacedName, writes, "")
 	if err != nil {
@@ -358,41 +450,98 @@ func (r *HankoWorkloadTrustReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return r.deleteWorkloadTrust(ctx, s)
 	}
 	if observe {
-		if approval.Requested {
-			return r.acquireWorkloadTrust(ctx, s, approval)
-		}
-		ready := qualifiedWorkloadRead(s) && workloadConfigurationMatches(s)
-		return r.workloadStatus(ctx, &s.trust, s, "Observed", ready)
+		return r.reconcileObservedWorkloadTrust(ctx, s, approval)
 	}
+	if handled, result, err := r.gateWorkloadOwnership(ctx, s); handled {
+		return result, err
+	}
+	if handled, result, err := r.gateWorkloadReadiness(ctx, s); handled {
+		return result, err
+	}
+	return r.applyWorkloadTrust(ctx, s)
+}
+
+// reconcileObservedWorkloadTrust acquires an observed trust on request and
+// otherwise reports what was observed.
+func (r *HankoWorkloadTrustReconciler) reconcileObservedWorkloadTrust(ctx context.Context, s *workloadSnapshot, approval adoption.Approval) (ctrl.Result, error) {
+	if approval.Requested {
+		return r.acquireWorkloadTrust(ctx, s, approval)
+	}
+	ready := qualifiedWorkloadRead(s) && workloadConfigurationMatches(s)
+	return r.workloadStatus(ctx, &s.trust, s, "Observed", ready)
+}
+
+// releaseObservedWorkloadTrust drops the finalizer of an observed trust and
+// stops reconciling it once it is being deleted.
+func (r *HankoWorkloadTrustReconciler) releaseObservedWorkloadTrust(ctx context.Context, current *api.HankoWorkloadTrust, observe bool) (bool, ctrl.Result, error) {
+	if observe && controllerutil.ContainsFinalizer(current, workloadTrustFinalizer) {
+		patch := client.MergeFrom(current.DeepCopy())
+		controllerutil.RemoveFinalizer(current, workloadTrustFinalizer)
+		if err := r.Patch(ctx, current, patch); err != nil {
+			return true, ctrl.Result{}, err
+		}
+		return true, ctrl.Result{RequeueAfter: requeueImmediately}, nil
+	}
+	if observe && !current.DeletionTimestamp.IsZero() {
+		return true, ctrl.Result{}, nil
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// rejectWorkloadTrust reports a failed trust through its status.
+func (r *HankoWorkloadTrustReconciler) rejectWorkloadTrust(ctx context.Context, s *workloadSnapshot, reason string) (bool, ctrl.Result, error) {
+	result, err := r.workloadStatus(ctx, &s.trust, s, reason, false)
+	return true, result, err
+}
+
+// gateWorkloadOwnership refuses to manage a provider the trust does not own
+// and records the ownership checkpoint.
+func (r *HankoWorkloadTrustReconciler) gateWorkloadOwnership(ctx context.Context, s *workloadSnapshot) (bool, ctrl.Result, error) {
 	if s.provider != nil && (s.provider.Config.Owner != string(s.trust.UID) || s.provider.Config.Journal == "") {
-		return r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
+		return r.rejectWorkloadTrust(ctx, s, "OwnershipConflict")
 	}
 	if s.provider != nil && !workloadOwnershipMatches(s) {
-		return r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
+		return r.rejectWorkloadTrust(ctx, s, "OwnershipConflict")
 	}
 	if s.provider == nil && (s.checkpoint != nil && s.checkpoint.Step != "CreateReserved" || s.checkpoint == nil && controllerutil.ContainsFinalizer(&s.trust, workloadTrustFinalizer)) {
-		return r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
+		return r.rejectWorkloadTrust(ctx, s, "OwnershipConflict")
 	}
 	if s.provider != nil && (s.checkpoint == nil || s.checkpoint.Step != "Owned") {
-		return r.workloadCheckpoint(ctx, s, "Owned", true)
+		result, err := r.workloadCheckpoint(ctx, s, "Owned", true)
+		return true, result, err
 	}
+	return false, ctrl.Result{}, nil
+}
+
+// gateWorkloadReadiness reserves the finalizer, short-circuits an applied trust
+// and requires shared-age review before any write.
+func (r *HankoWorkloadTrustReconciler) gateWorkloadReadiness(ctx context.Context, s *workloadSnapshot) (bool, ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(&s.trust, workloadTrustFinalizer) {
+		step := "CreateReserved"
 		if s.provider != nil {
-			return r.workloadCheckpoint(ctx, s, "Owned", true)
+			step = "Owned"
 		}
-		return r.workloadCheckpoint(ctx, s, "CreateReserved", true)
+		result, err := r.workloadCheckpoint(ctx, s, step, true)
+		return true, result, err
 	}
 	if s.provider != nil && workloadConfigurationMatches(s) {
 		journal, _ := workloadtrust.ParseJournal(s.provider.Config.Journal)
 		if journal.Generation == s.trust.Generation && journal.InputHash == string(s.plan.Identity().Intent) && journal.Step == "Applied" {
-			return r.workloadStatus(ctx, &s.trust, s, "Ready", true)
+			result, err := r.workloadStatus(ctx, &s.trust, s, "Ready", true)
+			return true, result, err
 		}
 	}
 	if s.provider != nil && s.provider.Config.MaxAge != s.plan.Intent().MaxAge {
 		if s.plan.ApproveAge(s.trust.Annotations[workloadtrust.AgeApprovalKey], s.provider.Config.MaxAge) != nil {
-			return r.workloadStatus(ctx, &s.trust, s, "SharedAgeReviewRequired", false)
+			return r.rejectWorkloadTrust(ctx, s, "SharedAgeReviewRequired")
 		}
 	}
+	return false, ctrl.Result{}, nil
+}
+
+// applyWorkloadTrust writes the provider after a fresh snapshot confirms the
+// plan, then verifies the result by reading it back.
+func (r *HankoWorkloadTrustReconciler) applyWorkloadTrust(ctx context.Context, s *workloadSnapshot) (ctrl.Result, error) {
 	fresh, err := r.workloadSnapshot(ctx, client.ObjectKeyFromObject(&s.trust), true, s.plan.References().ProviderID)
 	if err != nil || s.plan.Validate(freshPlan(fresh)) != nil || !sameWorkloadProvider(s.provider, providerOf(fresh)) {
 		return r.workloadStatus(ctx, &s.trust, s, "CurrentIdentityChanged", false)
@@ -403,15 +552,9 @@ func (r *HankoWorkloadTrustReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return r.workloadStatus(ctx, &s.trust, s, "SharedAgeReviewRequired", false)
 	}
 	if fresh.provider == nil {
-		if fresh.checkpoint == nil || fresh.checkpoint.Step != "CreateReserved" {
-			return r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
-		}
-		if _, err := r.workloadCheckpoint(ctx, fresh, "CreateAttempted", true); err != nil {
-			return ctrl.Result{}, err
-		}
-		attempt, readErr := r.workloadSnapshot(ctx, client.ObjectKeyFromObject(&fresh.trust), true, fresh.plan.References().ProviderID)
-		if readErr != nil || fresh.plan.Validate(freshPlan(attempt)) != nil || attempt.provider != nil || attempt.checkpoint == nil || attempt.checkpoint.Step != "CreateAttempted" {
-			return r.workloadStatus(ctx, &fresh.trust, fresh, "CurrentIdentityChanged", false)
+		attempt, handled, result, err := r.attemptWorkloadProviderCreate(ctx, s, fresh)
+		if handled {
+			return result, err
 		}
 		fresh = attempt
 	}
@@ -437,6 +580,24 @@ func (r *HankoWorkloadTrustReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 	return r.workloadStatus(ctx, &after.trust, after, "Ready", true)
+}
+
+// attemptWorkloadProviderCreate persists the create attempt before the write
+// and proves that nothing changed in between. handled reports a final result.
+func (r *HankoWorkloadTrustReconciler) attemptWorkloadProviderCreate(ctx context.Context, s, fresh *workloadSnapshot) (*workloadSnapshot, bool, ctrl.Result, error) {
+	if fresh.checkpoint == nil || fresh.checkpoint.Step != "CreateReserved" {
+		result, err := r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
+		return nil, true, result, err
+	}
+	if _, err := r.workloadCheckpoint(ctx, fresh, "CreateAttempted", true); err != nil {
+		return nil, true, ctrl.Result{}, err
+	}
+	attempt, readErr := r.workloadSnapshot(ctx, client.ObjectKeyFromObject(&fresh.trust), true, fresh.plan.References().ProviderID)
+	if readErr != nil || fresh.plan.Validate(freshPlan(attempt)) != nil || attempt.provider != nil || attempt.checkpoint == nil || attempt.checkpoint.Step != "CreateAttempted" {
+		result, err := r.workloadStatus(ctx, &fresh.trust, fresh, "CurrentIdentityChanged", false)
+		return nil, true, result, err
+	}
+	return attempt, false, ctrl.Result{}, nil
 }
 
 func (r *HankoWorkloadTrustReconciler) workloadCheckpoint(ctx context.Context, s *workloadSnapshot, step string, finalizer bool) (ctrl.Result, error) {
@@ -576,37 +737,7 @@ func (r *HankoWorkloadTrustReconciler) workloadStatus(ctx context.Context, t *ap
 	t.Status.CapabilityEvidence = api.IAMCapabilityEvidence{}
 	t.Status.Capabilities = nil
 	if s != nil && s.plan.Identity().Contract == iamcontract.Version {
-		id := s.plan.Identity()
-		t.Status.ContractVersion = string(id.Contract)
-		t.Status.IntentHash = string(id.Intent)
-		t.Status.EvaluatedPlanHash = string(id.Plan)
-		t.Status.RealmID = s.plan.References().RealmID
-		if s.reader.client != nil {
-			t.Status.DependentInventoryHash = s.plan.References().DependenciesHash
-			t.Status.Dependents = &s.dependentCounts
-		}
-		t.Status.CapabilityEvidence = api.IAMCapabilityEvidence{Source: "adapter-and-real-qualification", QualificationWindow: "26.7.5,26.8.2"}
-		t.Status.Capabilities = &api.WorkloadTrustCapabilities{KubernetesWorkloadIdentity: true, FederatedClientAuthentication: true, ShortLivedClientAssertion: true, IssuerDiscoveryOverride: workloadtrust.SupportsDiscoveryOverride(s.plan.Intent().QualifiedVersion)}
-		if s.provider != nil {
-			t.Status.ProviderID = s.provider.InternalID
-			t.Status.ObservedStateHash = nativeWorkloadStateHash(*s.provider)
-			t.Status.ObservationComplete = qualifiedWorkloadRead(s)
-			t.Status.AdoptionCandidate = workloadTrustCandidate(s)
-			if s.provider.Config.Receipt != "" {
-				receipt, err := adoption.ParseReceipt(s.provider.Config.Receipt)
-				if err == nil && receipt.TargetKind == "HankoWorkloadTrust" && receipt.TargetUID == string(t.UID) && workloadOwnershipMatches(s) {
-					t.Status.AdoptionReceipt = &api.AdoptionReceiptStatus{ContractVersion: string(receipt.ContractVersion), CandidateHash: receipt.CandidateHash, State: "Verified"}
-				}
-			}
-			if s.provider.Config.MaxAge != s.plan.Intent().MaxAge {
-				t.Status.SharedAgeReviewHash = s.plan.AgeReview(s.provider.Config.MaxAge).ReviewHash
-			} else {
-				t.Status.SharedAgeReviewHash = ""
-			}
-		}
-		if ready && effectiveWorkloadTrustMode(t) == ModeManage {
-			t.Status.AppliedPlanHash = string(id.Plan)
-		}
+		applyWorkloadStatusEvidence(t, s, ready)
 	}
 	condition := metav1.ConditionFalse
 	if ready {
@@ -621,6 +752,47 @@ func (r *HankoWorkloadTrustReconciler) workloadStatus(ctx context.Context, t *ap
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueInterval}, nil
+}
+
+// applyWorkloadStatusEvidence copies the evaluated plan and provider evidence
+// of a snapshot into the status.
+func applyWorkloadStatusEvidence(t *api.HankoWorkloadTrust, s *workloadSnapshot, ready bool) {
+	id := s.plan.Identity()
+	t.Status.ContractVersion = string(id.Contract)
+	t.Status.IntentHash = string(id.Intent)
+	t.Status.EvaluatedPlanHash = string(id.Plan)
+	t.Status.RealmID = s.plan.References().RealmID
+	if s.reader.client != nil {
+		t.Status.DependentInventoryHash = s.plan.References().DependenciesHash
+		t.Status.Dependents = &s.dependentCounts
+	}
+	t.Status.CapabilityEvidence = api.IAMCapabilityEvidence{Source: "adapter-and-real-qualification", QualificationWindow: "26.7.5,26.8.2"}
+	t.Status.Capabilities = &api.WorkloadTrustCapabilities{KubernetesWorkloadIdentity: true, FederatedClientAuthentication: true, ShortLivedClientAssertion: true, IssuerDiscoveryOverride: workloadtrust.SupportsDiscoveryOverride(s.plan.Intent().QualifiedVersion)}
+	if s.provider != nil {
+		applyWorkloadProviderStatus(t, s)
+	}
+	if ready && effectiveWorkloadTrustMode(t) == ModeManage {
+		t.Status.AppliedPlanHash = string(id.Plan)
+	}
+}
+
+// applyWorkloadProviderStatus copies the observed native provider state.
+func applyWorkloadProviderStatus(t *api.HankoWorkloadTrust, s *workloadSnapshot) {
+	t.Status.ProviderID = s.provider.InternalID
+	t.Status.ObservedStateHash = nativeWorkloadStateHash(*s.provider)
+	t.Status.ObservationComplete = qualifiedWorkloadRead(s)
+	t.Status.AdoptionCandidate = workloadTrustCandidate(s)
+	if s.provider.Config.Receipt != "" {
+		receipt, err := adoption.ParseReceipt(s.provider.Config.Receipt)
+		if err == nil && receipt.TargetKind == "HankoWorkloadTrust" && receipt.TargetUID == string(t.UID) && workloadOwnershipMatches(s) {
+			t.Status.AdoptionReceipt = &api.AdoptionReceiptStatus{ContractVersion: string(receipt.ContractVersion), CandidateHash: receipt.CandidateHash, State: "Verified"}
+		}
+	}
+	if s.provider.Config.MaxAge != s.plan.Intent().MaxAge {
+		t.Status.SharedAgeReviewHash = s.plan.AgeReview(s.provider.Config.MaxAge).ReviewHash
+	} else {
+		t.Status.SharedAgeReviewHash = ""
+	}
 }
 
 func (r *HankoWorkloadTrustReconciler) SetupWithManager(mgr ctrl.Manager) error {

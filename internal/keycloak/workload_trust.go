@@ -395,7 +395,7 @@ func (d *DependentClient) UnmarshalJSON(data []byte) error {
 		return ErrWorkloadTrustRead
 	}
 	*d = DependentClient{ID: p.ID, ClientID: p.ClientID, Authenticator: p.Authenticator, Enabled: p.Enabled}
-	for key, target := range map[string]*string{"jwt.credential.issuer": &d.Issuer, "jwt.credential.sub": &d.Subject, "hanko.sh/client-owner-kind": &d.OwnerKind, "hanko.sh/client-owner-uid": &d.OwnerUID} {
+	for key, target := range map[string]*string{jwtIssuerAttribute: &d.Issuer, jwtSubjectAttribute: &d.Subject, "hanko.sh/client-owner-kind": &d.OwnerKind, "hanko.sh/client-owner-uid": &d.OwnerUID} {
 		if raw, ok := p.Attributes[key]; ok && json.Unmarshal(raw, target) != nil {
 			return ErrWorkloadTrustRead
 		}
@@ -404,7 +404,7 @@ func (d *DependentClient) UnmarshalJSON(data []byte) error {
 	if !d.validMetadata() {
 		return ErrWorkloadTrustRead
 	}
-	if d.Authenticator == "federated-jwt" && (d.Issuer == "" || d.Subject == "") {
+	if d.Authenticator == federatedJWTMethod && (d.Issuer == "" || d.Subject == "") {
 		return ErrWorkloadTrustRead
 	}
 	return nil

@@ -15,6 +15,12 @@ import yaml
 
 from tools.release import release_eligibility as eligibility, attest_release as attestation, release_version as versioning
 
+IMAGE_DIGEST_TXT = "image-digest.txt"
+CHECKSUMS_TXT = "checksums.txt"
+CHECKSUMS_SIGSTORE_JSON = "checksums.sigstore.json"
+SOURCE_REVISION_TXT = "source-revision.txt"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "Alien6-Studio/hankoshell-operator"
 
@@ -57,24 +63,18 @@ def capture_identity(capture_path, artifact_id, revision, fetch=github):
     return {"artifact_id": artifact_id, "artifact_digest": artifact["digest"]}
 
 
-def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=github, git=None):
-    if (not versioning.is_stable(version)
-            or not re.fullmatch(r"ghcr\.io/alien6-studio/hankoshell-operator@sha256:[0-9a-f]{64}", image)):
-        raise ValueError("Historical qualification requires a real stable public release")
-    tag = "v" + version
-    release = fetch(f"repos/{REPOSITORY}/releases/tags/{tag}")
-    if (not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False
-            or release.get("tag_name") != tag or not release.get("published_at")):
-        raise ValueError("A draft, prerelease or invented release is not a supported public predecessor")
-    git = git or (lambda *args: run(["git", *args], cwd=ROOT).decode())
-    identity = eligibility.verify_tag(REPOSITORY, tag, revision, "refs/tags/" + tag, fetch, git)
+def unsafe_entries(members, count, size):
+    names = [member.name for member in members]
+    return (len(names) > count or sum(member.size for member in members) > size or len(names) != len(set(names))
+            or any(not (member.isdir() or member.isfile()) or PurePosixPath(member.name).is_absolute()
+                   or ".." in PurePosixPath(member.name).parts for member in members))
+
+
+def published_files(assets, release, required):
     files = {path.name: path for path in assets.iterdir()}
-    chart_name = attestation.contract.metadata.chart_file(assets, version).name
     if any(path.is_symlink() or not path.is_file() for path in files.values()):
         raise ValueError("Historical assets must be regular files")
-    bundle_name = "hankoshell-operator-attest.tar.gz"
-    required = {chart_name, "checksums.txt", "checksums.sigstore.json", "image-digest.txt", "source-revision.txt", bundle_name}
-    if not required <= files.keys() or sum(path.stat().st_size for path in files.values()) > 96 * 1024**2:
+    if required - files.keys() or sum(path.stat().st_size for path in files.values()) > 96 * 1024**2:
         raise ValueError("Historical delivery is incomplete or oversized")
     published = {asset.get("name"): asset for asset in release.get("assets", [])}
     for name, path in files.items():
@@ -82,45 +82,40 @@ def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=git
         if (asset.get("size") != path.stat().st_size
                 or asset.get("digest") != "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()):
             raise ValueError("Historical file does not match its actual GitHub Release asset")
-    expected_identity = f"https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/tags/{tag}"
-    run([cosign, "verify-blob", "--certificate-identity", expected_identity,
-         "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
-         "--bundle", files["checksums.sigstore.json"], files["checksums.txt"]])
-    run([cosign, "verify", "--certificate-identity", expected_identity,
-         "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", image])
+    return files
+
+
+def signed_hashes(files, chart_name):
     hashes = {}
-    for line in files["checksums.txt"].read_text().splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
+    for line in files[CHECKSUMS_TXT].read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) {2}([A-Za-z0-9_.-]+)", line)
         if not match or match[2] in hashes or match[2] not in files:
             raise ValueError("Historical checksum manifest is ambiguous")
         hashes[match[2]] = match[1]
-    if not {chart_name, "image-digest.txt", "source-revision.txt"} <= hashes.keys() or any(
+    if not {chart_name, IMAGE_DIGEST_TXT, SOURCE_REVISION_TXT} <= hashes.keys() or any(
             hashlib.sha256(files[name].read_bytes()).hexdigest() != value for name, value in hashes.items()):
         raise ValueError("Historical signed checksums do not match")
-    if files["source-revision.txt"].read_text().strip() != revision or files["image-digest.txt"].read_text().strip() != image:
-        raise ValueError("Historical artifact identity differs from the selected predecessor")
-    with tarfile.open(files[chart_name]) as chart:
-        members = chart.getmembers()
-        names = [member.name for member in members]
-        if len(names) > 256 or sum(member.size for member in members) > 32 * 1024**2 or len(names) != len(set(names)) or any(not (member.isdir() or member.isfile()) or
-                PurePosixPath(member.name).is_absolute() or ".." in PurePosixPath(member.name).parts
-                for member in chart.getmembers()):
+    return hashes
+
+
+def chart_metadata(path, version, image):
+    with tarfile.open(path) as chart:
+        if unsafe_entries(chart.getmembers(), 256, 32 * 1024**2):
             raise ValueError("Historical chart contains unsafe entries")
         metadata = yaml.safe_load(chart.extractfile("hankoshell-operator/Chart.yaml"))
         values = yaml.safe_load(chart.extractfile("hankoshell-operator/values.yaml"))
-        if (metadata.get("appVersion") != version
-                or values["image"].get("tag") or values["image"]["repository"] + "@" + values["image"]["digest"] != image):
-            raise ValueError("Historical chart does not pin the authentic predecessor")
-    public = {key: trust[key] for key in ("KEY_ID", "PUBLIC_KEY", "TSA_CERTIFICATE")}
-    attestation.validate_public_identity(public, attest)
+    if (metadata.get("appVersion") != version
+            or values["image"].get("tag") or values["image"]["repository"] + "@" + values["image"]["digest"] != image):
+        raise ValueError("Historical chart does not pin the authentic predecessor")
+    return metadata
+
+
+def verify_receipt(bundle, files, hashes, identity, public, attest):
+    version, revision, image = identity
     with tempfile.TemporaryDirectory(prefix="historical-release-trust-") as directory:
         workspace = Path(directory)
-        with tarfile.open(files[bundle_name]) as package:
-            members = package.getmembers()
-            names = [member.name for member in members]
-            if (len(names) != len(set(names)) or len(names) > 64 or sum(member.size for member in members) > 64 * 1024**2
-                    or any(not (member.isdir() or member.isfile()) or PurePosixPath(member.name).is_absolute()
-                           or ".." in PurePosixPath(member.name).parts for member in members)):
+        with tarfile.open(bundle) as package:
+            if unsafe_entries(package.getmembers(), 64, 64 * 1024**2):
                 raise ValueError("Historical receipt contains unsafe or unbounded entries")
             package.extractall(workspace, filter="data")
         if yaml.safe_load((workspace / "attest.yaml").read_text()) != yaml.safe_load((ROOT / "attest.yaml").read_text()):
@@ -130,7 +125,7 @@ def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=git
                 or manifest.get("image") != image or manifest.get("source_revision") != revision):
             raise ValueError("Historical receipt does not bind the published identities")
         payloads = manifest.get("artifacts", {})
-        if set(payloads) != set(hashes) | {"checksums.txt", "checksums.sigstore.json"}:
+        if set(payloads) != set(hashes) | {CHECKSUMS_TXT, CHECKSUMS_SIGSTORE_JSON}:
             raise ValueError("Historical receipt and signed checksum coverage differ")
         for name, value in payloads.items():
             if name not in files or hashlib.sha256(files[name].read_bytes()).hexdigest() != value or (workspace / "delivery" / name).read_bytes() != files[name].read_bytes():
@@ -144,6 +139,35 @@ def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=git
         verdict = json.loads(run([attest, "verify", receipt, "--recompute", "--workspace", workspace,
                                  "--trust-store", store, "--offline", "--require", attestation.REQUIRED, "--format", "json"]))
         attestation.validate_verdict(verdict, public["PUBLIC_KEY"], receipt)
+
+
+def verify(version, revision, image, assets, trust, cosign, attest, *, fetch=github, git=None):
+    if (not versioning.is_stable(version)
+            or not re.fullmatch(r"ghcr\.io/alien6-studio/hankoshell-operator@sha256:[0-9a-f]{64}", image)):
+        raise ValueError("Historical qualification requires a real stable public release")
+    tag = "v" + version
+    release = fetch(f"repos/{REPOSITORY}/releases/tags/{tag}")
+    if (not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False
+            or release.get("tag_name") != tag or not release.get("published_at")):
+        raise ValueError("A draft, prerelease or invented release is not a supported public predecessor")
+    git = git or (lambda *args: run(["git", *args], cwd=ROOT).decode())
+    identity = eligibility.verify_tag(REPOSITORY, tag, revision, "refs/tags/" + tag, fetch, git)
+    chart_name = attestation.contract.metadata.chart_file(assets, version).name
+    bundle_name = "hankoshell-operator-attest.tar.gz"
+    files = published_files(assets, release, {chart_name, CHECKSUMS_TXT, CHECKSUMS_SIGSTORE_JSON, IMAGE_DIGEST_TXT, SOURCE_REVISION_TXT, bundle_name})
+    expected_identity = f"https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/tags/{tag}"
+    run([cosign, "verify-blob", "--certificate-identity", expected_identity,
+         "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+         "--bundle", files[CHECKSUMS_SIGSTORE_JSON], files[CHECKSUMS_TXT]])
+    run([cosign, "verify", "--certificate-identity", expected_identity,
+         "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", image])
+    hashes = signed_hashes(files, chart_name)
+    if files[SOURCE_REVISION_TXT].read_text().strip() != revision or files[IMAGE_DIGEST_TXT].read_text().strip() != image:
+        raise ValueError("Historical artifact identity differs from the selected predecessor")
+    metadata = chart_metadata(files[chart_name], version, image)
+    public = {key: trust[key] for key in ("KEY_ID", "PUBLIC_KEY", "TSA_CERTIFICATE")}
+    attestation.validate_public_identity(public, attest)
+    verify_receipt(files[bundle_name], files, hashes, (version, revision, image), public, attest)
     return {"version": version, "revision": revision, "image": image, "published": True, "verified": True,
             "tag_object": identity["tag_object"], "cosign_identity": expected_identity,
             "attest_key_id": public["KEY_ID"], "chart_version": metadata["version"],

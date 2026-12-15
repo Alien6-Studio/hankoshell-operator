@@ -25,10 +25,14 @@ def unique_object(pairs):
     return result
 
 
+def reject_constant(_):
+    raise Refused("InvalidJSON")
+
+
 def decode(raw):
     require(len(raw) <= LIMIT, "ResponseTooLarge")
     try:
-        return json.loads(raw, object_pairs_hook=unique_object, parse_constant=lambda _: (_ for _ in ()).throw(Refused("InvalidJSON")))
+        return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (ValueError, TypeError, RecursionError):
         raise Refused("InvalidJSON") from None
 

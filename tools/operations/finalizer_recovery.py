@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 import uuid
@@ -22,6 +22,9 @@ import uuid
 import yaml
 
 from tools.operations.common import NoRedirect, Refused, name, require
+
+API_V1_NAMESPACES = "/api/v1/namespaces/"
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,7 +49,7 @@ RESOURCES = {
     "HankoResourceServer": ("hankoresourceservers", ["hanko.sh/resource-server-cleanup"]),
 }
 ADMISSION = "/apis/admissionregistration.k8s.io/v1/"
-RECORDS = "/api/v1/namespaces/" + AUDIT_NAMESPACE + "/configmaps"
+RECORDS = API_V1_NAMESPACES + AUDIT_NAMESPACE + "/configmaps"
 
 
 def canonical(value):
@@ -93,6 +96,30 @@ def decode(raw):
         raise Refused("InvalidJSON") from None
 
 
+def check_operation(method, path, value, probe):
+    base = path.split("?", 1)[0]
+    target = re.fullmatch(r"/apis/hanko\.sh/v1alpha1/namespaces/([^/]+)/([^/]+)/([^/]+)", base)
+    target_ok = target and target[2] in {r[0] for r in RESOURCES.values()}
+    allowed_get = base in ("/api/v1/pods", "/apis/apps/v1/deployments") or re.fullmatch(
+        r"/api/v1/namespaces/[a-z0-9.-]+", base) or base.startswith(RECORDS + "/hanko-release-") or base in (
+            ADMISSION + "validatingadmissionpolicies/" + POLICY_NAME,
+            ADMISSION + "validatingadmissionpolicybindings/" + POLICY_NAME)
+    require((method == "GET" and (target_ok or allowed_get))
+            or (method == "POST" and base in (RECORDS, "/apis/authentication.k8s.io/v1/selfsubjectreviews"))
+            or (method == "PATCH" and target_ok), "InvalidKubernetesOperation")
+    require(not probe or (method == "POST" and path == RECORDS + "?dryRun=All"), "InvalidAuditProbe")
+    if method == "PATCH":
+        require(isinstance(value, list) and len(value) == 5 and [p.get("op") for p in value] == ["test"] * 4 + ["remove"]
+                and [p.get("path") for p in value[:4]] == ["/metadata/uid", "/metadata/resourceVersion", "/metadata/deletionTimestamp", "/metadata/finalizers"]
+                and re.fullmatch(r"(?a)/metadata/finalizers/\d{1,3}", value[4].get("path", "")), "InvalidFinalizerPatch")
+
+
+def require_guard_refusal(result):
+    message = result.get("message", "")
+    require(POLICY_NAME in message and "Finalizer release requires authenticated independent administrator provenance" in message,
+            "AuditGuardNotEnforcing")
+
+
 class Kubernetes:
     """Native kubeconfig auth, bounded responses, no provider/Secret/delete API."""
 
@@ -120,7 +147,7 @@ class Kubernetes:
             while time.monotonic() < deadline:
                 raw = path.read_bytes()
                 require(len(raw) < 65536 and self.process.poll() is None, "KubernetesProxyUnavailable")
-                match = re.search(rb"127\.0\.0\.1:([0-9]{1,5})", raw)
+                match = re.search(rb"127\.0\.0\.1:(\d{1,5})", raw)
                 if match:
                     self.origin = "http://127.0.0.1:" + match[1].decode()
                     return self
@@ -144,21 +171,7 @@ class Kubernetes:
             self.directory.cleanup()
 
     def request(self, method, path, value=None, *, optional=False, probe=False):
-        base = path.split("?", 1)[0]
-        target = re.fullmatch(r"/apis/hanko\.sh/v1alpha1/namespaces/([^/]+)/([^/]+)/([^/]+)", base)
-        target_ok = target and target[2] in {r[0] for r in RESOURCES.values()}
-        allowed_get = base in ("/api/v1/pods", "/apis/apps/v1/deployments") or re.fullmatch(
-            r"/api/v1/namespaces/[a-z0-9.-]+", base) or base.startswith(RECORDS + "/hanko-release-") or base in (
-                ADMISSION + "validatingadmissionpolicies/" + POLICY_NAME,
-                ADMISSION + "validatingadmissionpolicybindings/" + POLICY_NAME)
-        require((method == "GET" and (target_ok or allowed_get))
-                or (method == "POST" and base in (RECORDS, "/apis/authentication.k8s.io/v1/selfsubjectreviews"))
-                or (method == "PATCH" and target_ok), "InvalidKubernetesOperation")
-        require(not probe or (method == "POST" and path == RECORDS + "?dryRun=All"), "InvalidAuditProbe")
-        if method == "PATCH":
-            require(isinstance(value, list) and len(value) == 5 and [p.get("op") for p in value] == ["test"] * 4 + ["remove"]
-                    and [p.get("path") for p in value[:4]] == ["/metadata/uid", "/metadata/resourceVersion", "/metadata/deletionTimestamp", "/metadata/finalizers"]
-                    and re.fullmatch(r"/metadata/finalizers/[0-9]{1,3}", value[4].get("path", "")), "InvalidFinalizerPatch")
+        check_operation(method, path, value, probe)
         data = None if value is None else canonical(value).encode()
         content_type = "application/json-patch+json" if method == "PATCH" else "application/json"
         try:
@@ -169,15 +182,12 @@ class Kubernetes:
                 return result
         except HTTPError as error:
             if probe and error.code == 403:
-                result = decode(error.read(MAX_BYTES + 1))
-                message = result.get("message", "")
-                require(POLICY_NAME in message and "Finalizer release requires authenticated independent administrator provenance" in message,
-                        "AuditGuardNotEnforcing")
+                require_guard_refusal(decode(error.read(MAX_BYTES + 1)))
                 return None
             if error.code == 404 and optional:
                 return None
             raise Refused("ConcurrentModification" if error.code in (409, 422) else "KubernetesRequestRefused") from None
-        except (URLError, TimeoutError, OSError):
+        except OSError:
             raise Refused("KubernetesReadUnavailable" if method == "GET" else "KubernetesWriteOutcomeUnknown") from None
 
 
@@ -196,7 +206,7 @@ def guard(kube):
     documents = list(yaml.safe_load_all((ROOT / "config/recovery/approval-policy.yaml").read_text()))
     for expected in documents:
         if expected["kind"] == "Namespace":
-            path = "/api/v1/namespaces/" + AUDIT_NAMESPACE
+            path = API_V1_NAMESPACES + AUDIT_NAMESPACE
         else:
             resource = "validatingadmissionpolicies" if expected["kind"] == "ValidatingAdmissionPolicy" else "validatingadmissionpolicybindings"
             path = ADMISSION + resource + "/" + POLICY_NAME
@@ -253,7 +263,7 @@ def plan(kube, kind, namespace, object_name, finalizer, ttl=900, now=None):
              "nonce": str(uuid.uuid4()), "consent": CONSENT, "guard": installed,
              "target": {"kind": kind, "namespace": namespace, "name": object_name, "finalizer": finalizer}}
     value["clusterUID"] = kube.request("GET", "/api/v1/namespaces/kube-system")["metadata"]["uid"]
-    ns = kube.request("GET", "/api/v1/namespaces/" + namespace)["metadata"]
+    ns = kube.request("GET", API_V1_NAMESPACES + namespace)["metadata"]
     require(not ns.get("deletionTimestamp"), "NamespaceTerminating")
     value["namespaceUID"] = ns["uid"]
     obj = kube.request("GET", target_path(value))
@@ -285,7 +295,7 @@ def current(kube, value, *, expired=False, now=None):
     validate_plan(value, now, expired=expired)
     require(guard(kube) == value["guard"], "AuditGuardChanged")
     require(kube.request("GET", "/api/v1/namespaces/kube-system")["metadata"]["uid"] == value["clusterUID"], "ClusterChanged")
-    ns = kube.request("GET", "/api/v1/namespaces/" + value["target"]["namespace"])["metadata"]
+    ns = kube.request("GET", API_V1_NAMESPACES + value["target"]["namespace"])["metadata"]
     require(ns.get("uid") == value["namespaceUID"] and not ns.get("deletionTimestamp"), "NamespaceChanged")
 
 
@@ -342,15 +352,24 @@ def approved(kube, value):
     return {"requestUID": request_uid, "approvalUID": approval_uid, "decision": CONSENT}
 
 
+def target_observation(obj, target):
+    if obj is None:
+        return "TargetAbsent"
+    metadata = obj.get("metadata", {})
+    if metadata.get("uid") != target["uid"]:
+        return "TargetReplaced"
+    if target["finalizer"] in metadata.get("finalizers", []):
+        return "SelectedFinalizerPresent"
+    return "SelectedFinalizerAbsent"
+
+
 def observe(kube, value, *, now=None):
     current(kube, value, expired=True, now=now)
     actor = identity(kube, EXECUTORS)
     require(actor == value["requestor"], "RequestorChanged")
     intent_uid = record(kube, value, "intent", actor, approved(kube, value))
     obj = kube.request("GET", target_path(value), optional=True)
-    outcome = ("TargetAbsent" if obj is None else "TargetReplaced" if obj.get("metadata", {}).get("uid") != value["target"]["uid"]
-               else "SelectedFinalizerPresent" if value["target"]["finalizer"] in obj.get("metadata", {}).get("finalizers", [])
-               else "SelectedFinalizerAbsent")
+    outcome = target_observation(obj, value["target"])
     # This is an observation, never proof of cleanup or proof of who changed it.
     payload = {"intentUID": intent_uid, "observation": outcome}
     existing = kube.request("GET", RECORDS + "/" + record_name(value, "receipt"), optional=True)
@@ -369,7 +388,7 @@ def execute(kube, value, *, now=None):
     authorization = approved(kube, value)
     require(kube.request("GET", RECORDS + "/" + record_name(value, "intent"), optional=True) is None, "IntentAlreadyRecordedUseObserve")
     quiescent(kube)
-    obj = unchanged(kube, value)
+    unchanged(kube, value)
     record(kube, value, "intent", actor, authorization, create=True)
     # Recheck after the durable intent acknowledgement. No target write is made
     # if the recorder, approval, policy, namespace or maintenance checks fail.

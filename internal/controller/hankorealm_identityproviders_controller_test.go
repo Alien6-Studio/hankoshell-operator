@@ -161,7 +161,7 @@ func TestRealmIdentityProvidersReconcileFreshRealmIdempotentlyAndCleanOnlyOwned(
 			Mappers: []hankoshv1alpha1.RealmIdentityProviderMapper{
 				{Name: "email", IdentityProviderMapper: "oidc-user-attribute-idp-mapper", Config: map[string]string{"syncMode": "IMPORT", "claim": "email", "user.attribute": "email"}},
 				{Name: "username", IdentityProviderMapper: "oidc-user-attribute-idp-mapper", Config: map[string]string{"syncMode": "IMPORT", "claim": "preferred_username", "user.attribute": "username"}},
-				{Name: "platform-admin-role", IdentityProviderMapper: "oidc-role-idp-mapper", Config: map[string]string{"syncMode": "FORCE", "claim": "groups", "claim.value": "4f24b66f-92c3-424d-aaf2-39b41c9c9630", "role": "A6_TRUNX_PLATFORM"}},
+				{Name: "platform-admin-role", IdentityProviderMapper: "oidc-role-idp-mapper", Config: map[string]string{"syncMode": "FORCE", "claim": "groups", "claim.value": "4f24b66f-92c3-424d-aaf2-39b41c9c9630", "role": "DEMO_PLATFORM"}},
 			},
 		}}},
 	}

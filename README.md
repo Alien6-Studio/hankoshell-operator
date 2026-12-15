@@ -54,7 +54,7 @@ Install the versioned OCI chart:
 
 ```sh
 helm upgrade --install hankoshell-operator \
-  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.2.4 \
+  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.2.5 \
   --namespace auth --create-namespace \
   --values operator-values.yaml --wait --timeout 5m
 ```
@@ -69,11 +69,11 @@ Install through the [OperatorHub alpha channel](docs/operatorhub.md) for an exis
 Keycloak deployment in one namespace. Check the guide for catalogue availability
 and the required administrator preparation.
 Bounded software and agent delegation require the qualified Keycloak extension
-0.1.0-rc.2, 0.1.0 or 0.1.1; follow the [coordinated provider rollout](docs/architecture/delegation-and-agent-identity.md#provider-rollout).
+0.1.0-rc.2, 0.1.0, 0.1.1 or 0.1.2, qualified on Keycloak 26.7.5 and 26.8.2; follow the [coordinated provider rollout](docs/architecture/delegation-and-agent-identity.md#provider-rollout).
 
-Operator **1.2.4** applies its qualification to Keycloak 26.8.2, whose Admin API and protocol
+Operator **1.2.5** applies its qualification to Keycloak 26.8.2, whose Admin API and protocol
 mapper rules need [administrator preparation](docs/keycloak-permissions.md), and
-accepts extension 0.1.1. Operator 1.2.3 applies the realm roles a machine-to-machine application
+accepts extension 0.1.2. Operator 1.2.3 applies the realm roles a machine-to-machine application
 declares in `serviceAccountRealmRoles` to its service account, which requires
 `manage-users` (see [permissions](docs/keycloak-permissions.md)), and waits for
 the administrator approval when installed through OLM instead of exiting. Operator 1.2.1

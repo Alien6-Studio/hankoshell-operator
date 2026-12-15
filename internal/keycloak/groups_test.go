@@ -17,9 +17,9 @@ func TestAssignClientRolesToGroupAddsOnlyMissing(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == orgProbeTokenPath:
 			_, _ = w.Write([]byte(`{"access_token":"token","expires_in":60}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/acme/clients":
-			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "client-uuid", "clientId": "trunx-dashboard"}})
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "client-uuid", "clientId": "demo-dashboard"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/acme/groups/group-uuid/role-mappings/clients/client-uuid":
-			_ = json.NewEncoder(w).Encode([]clientRoleRef{{ID: "role-admin", Name: "TRUNX_ACCOUNT_ADMIN"}})
+			_ = json.NewEncoder(w).Encode([]clientRoleRef{{ID: "role-admin", Name: "DEMO_ACCOUNT_ADMIN"}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/admin/realms/acme/clients/client-uuid/roles/"):
 			name := strings.TrimPrefix(r.URL.Path, "/admin/realms/acme/clients/client-uuid/roles/")
 			_ = json.NewEncoder(w).Encode(clientRoleRef{ID: "id-" + name, Name: name})
@@ -37,15 +37,15 @@ func TestAssignClientRolesToGroupAddsOnlyMissing(t *testing.T) {
 
 	client := New(server.URL, "client", "secret", WithInsecureHTTP())
 	err := client.AssignClientRolesToGroup(context.Background(), "acme", "group-uuid",
-		"trunx-dashboard", []string{"TRUNX_ACCOUNT_ADMIN", "TRUNX_DEVELOPER"})
+		"demo-dashboard", []string{"DEMO_ACCOUNT_ADMIN", "DEMO_DEVELOPER"})
 	if err != nil {
 		t.Fatalf("AssignClientRolesToGroup: %v", err)
 	}
 	if postCalls != 1 || len(posted) != 1 {
 		t.Fatalf("expected one POST with the single missing role, got %d calls, payload %#v", postCalls, posted)
 	}
-	if posted[0].Name != "TRUNX_DEVELOPER" || posted[0].ID != "id-TRUNX_DEVELOPER" {
-		t.Fatalf("posted role = %#v, want TRUNX_DEVELOPER with resolved id", posted[0])
+	if posted[0].Name != "DEMO_DEVELOPER" || posted[0].ID != "id-DEMO_DEVELOPER" {
+		t.Fatalf("posted role = %#v, want DEMO_DEVELOPER with resolved id", posted[0])
 	}
 }
 
@@ -55,9 +55,9 @@ func TestAssignClientRolesToGroupAllPresentIsNoop(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == orgProbeTokenPath:
 			_, _ = w.Write([]byte(`{"access_token":"token","expires_in":60}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/acme/clients":
-			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "client-uuid", "clientId": "trunx-dashboard"}})
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "client-uuid", "clientId": "demo-dashboard"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/acme/groups/group-uuid/role-mappings/clients/client-uuid":
-			_ = json.NewEncoder(w).Encode([]clientRoleRef{{ID: "role-dev", Name: "TRUNX_DEVELOPER"}})
+			_ = json.NewEncoder(w).Encode([]clientRoleRef{{ID: "role-dev", Name: "DEMO_DEVELOPER"}})
 		case r.Method == http.MethodPost:
 			t.Errorf("unexpected POST %s: already-mapped roles must not be rewritten", r.URL.Path)
 		default:
@@ -68,7 +68,7 @@ func TestAssignClientRolesToGroupAllPresentIsNoop(t *testing.T) {
 
 	client := New(server.URL, "client", "secret", WithInsecureHTTP())
 	err := client.AssignClientRolesToGroup(context.Background(), "acme", "group-uuid",
-		"trunx-dashboard", []string{"TRUNX_DEVELOPER"})
+		"demo-dashboard", []string{"DEMO_DEVELOPER"})
 	if err != nil {
 		t.Fatalf("AssignClientRolesToGroup: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestAssignClientRolesToGroupEmptyIsNoop(t *testing.T) {
 	defer server.Close()
 
 	client := New(server.URL, "client", "secret", WithInsecureHTTP())
-	if err := client.AssignClientRolesToGroup(context.Background(), "acme", "group-uuid", "trunx-dashboard", nil); err != nil {
+	if err := client.AssignClientRolesToGroup(context.Background(), "acme", "group-uuid", "demo-dashboard", nil); err != nil {
 		t.Fatalf("AssignClientRolesToGroup with no roles: %v", err)
 	}
 }

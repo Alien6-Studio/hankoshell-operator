@@ -113,7 +113,7 @@ func TestRealKeycloakOrganizationAggregateAcquisition(t *testing.T) {
 			mu.Lock()
 			manage = false
 			mu.Unlock()
-			f.admin(http.MethodPost, base+"/groups", map[string]any{"name": name, "attributes": map[string][]string{"trunx_slug": {name}, "locale": {"fr"}}}, nil)
+			f.admin(http.MethodPost, base+"/groups", map[string]any{"name": name, "attributes": map[string][]string{"hanko_slug": {name}, "locale": {"fr"}}}, nil)
 			var group map[string]any
 			f.admin(http.MethodGet, base+"/group-by-path/"+name, nil, &group)
 			groupID := group["id"].(string)

@@ -83,24 +83,7 @@ func (c *Client) ReadRoleOwnership(ctx context.Context, realm, name string) (*Ro
 	return s, nil
 }
 
-func withoutAcquisition(document map[string]any) map[string]any {
-	b, _ := json.Marshal(document)
-	var result map[string]any
-	_ = json.Unmarshal(b, &result)
-	if attrs, ok := result["attributes"].(map[string]any); ok {
-		for key := range attrs {
-			if adoption.ReservedAttribute(key) && key != "hanko.sh/resource-server-ownership" {
-				delete(attrs, key)
-			}
-		}
-		if len(attrs) == 0 {
-			delete(result, "attributes")
-		}
-	}
-	normalizeMapperSnapshotDefaults(result)
-	// These are native sets. Keycloak may reorder them on an owner-only PUT.
-	// Sort copies without deduplicating: additions, removals and duplicates
-	// still change the snapshot and must fail preservation read-back.
+func sortNativeSnapshotSets(result map[string]any) {
 	for _, key := range []string{"defaultClientScopes", "optionalClientScopes"} {
 		if values, ok := result[key].([]any); ok && qualifiedClientScopeCollection(key, values) {
 			slices.SortFunc(values, func(a, b any) int {
@@ -122,6 +105,33 @@ func withoutAcquisition(document map[string]any) map[string]any {
 			return strings.Compare(ai, bi)
 		})
 	}
+}
+
+func dropReservedAcquisitionAttributes(result map[string]any) {
+	attrs, ok := result["attributes"].(map[string]any)
+	if !ok {
+		return
+	}
+	for key := range attrs {
+		if adoption.ReservedAttribute(key) && key != "hanko.sh/resource-server-ownership" {
+			delete(attrs, key)
+		}
+	}
+	if len(attrs) == 0 {
+		delete(result, "attributes")
+	}
+}
+
+func withoutAcquisition(document map[string]any) map[string]any {
+	b, _ := json.Marshal(document)
+	var result map[string]any
+	_ = json.Unmarshal(b, &result)
+	dropReservedAcquisitionAttributes(result)
+	normalizeMapperSnapshotDefaults(result)
+	// These are native sets. Keycloak may reorder them on an owner-only PUT.
+	// Sort copies without deduplicating: additions, removals and duplicates
+	// still change the snapshot and must fail preservation read-back.
+	sortNativeSnapshotSets(result)
 	return result
 }
 func (s *ClientOwnershipSnapshot) SameSemantics(other *ClientOwnershipSnapshot) bool {
@@ -136,7 +146,7 @@ func (s *ClientOwnershipSnapshot) QualifiedLeaf() bool {
 	if s == nil {
 		return false
 	}
-	if s.Application.ClientAuthenticatorType == "federated-jwt" && (!federatedWorkloadEnvelope(&s.Application) || !QualifiedClientAttribute("jwt.credential.issuer", s.Application.Attributes["jwt.credential.issuer"]) || !QualifiedClientAttribute("jwt.credential.sub", s.Application.Attributes["jwt.credential.sub"])) {
+	if s.Application.ClientAuthenticatorType == federatedJWTMethod && (!federatedWorkloadEnvelope(&s.Application) || !QualifiedClientAttribute(jwtIssuerAttribute, s.Application.Attributes[jwtIssuerAttribute]) || !QualifiedClientAttribute(jwtSubjectAttribute, s.Application.Attributes[jwtSubjectAttribute])) {
 		return false
 	}
 	for key, value := range s.document {
@@ -152,7 +162,7 @@ func (s *ClientOwnershipSnapshot) qualifiedLeafField(key string, value any) bool
 	if !qualifiedAuthorizationFlag(key, value) {
 		return false
 	}
-	if key == "clientAuthenticatorType" && value != "client-secret" && value != "federated-jwt" {
+	if key == "clientAuthenticatorType" && value != clientSecretMethod && value != federatedJWTMethod {
 		return false
 	}
 	if projected[key] {
@@ -165,7 +175,7 @@ func (s *ClientOwnershipSnapshot) qualifiedLeafDefault(key string, value any) bo
 	if key == "name" && (value == "" || value == s.Application.ClientID) {
 		return true
 	}
-	if key == "frontchannelLogout" && s.Application.Protocol == "openid-connect" && value == false {
+	if key == "frontchannelLogout" && s.Application.Protocol == openIDConnectProtocol && value == false {
 		return true
 	}
 	if want, ok := defaults[key]; ok && reflect.DeepEqual(value, want) {
@@ -174,7 +184,7 @@ func (s *ClientOwnershipSnapshot) qualifiedLeafDefault(key string, value any) bo
 	if key == "protocolMappers" && qualifiedMapperDocuments(value, s.mappers, &s.Application) {
 		return true
 	}
-	if qualifiedEmptyNativeCollection(key, value) || (s.Application.Protocol == "openid-connect" && qualifiedClientScopeCollection(key, value)) {
+	if qualifiedEmptyNativeCollection(key, value) || (s.Application.Protocol == openIDConnectProtocol && qualifiedClientScopeCollection(key, value)) {
 		return true
 	}
 	return false
@@ -381,23 +391,25 @@ func qualifiedMapperRootKeys(document map[string]any) bool {
 }
 
 func normalizeMapperSnapshotDefaults(result map[string]any) {
-	if mappers, ok := result["protocolMappers"].([]any); ok {
-		for _, value := range mappers {
-			document, ok := value.(map[string]any)
-			if !ok {
-				continue
-			}
-			config, _ := document["config"].(map[string]any)
-			implementation, _ := document["protocolMapper"].(string)
-			if implementation != "oidc-usermodel-attribute-mapper" && implementation != "oidc-usermodel-realm-role-mapper" {
-				continue
-			}
-			if config["introspection.token.claim"] == nil {
-				if access := config["access.token.claim"]; access == "true" || access == "false" {
-					config["introspection.token.claim"] = access
-				}
-			}
+	mappers, _ := result["protocolMappers"].([]any)
+	for _, value := range mappers {
+		if document, ok := value.(map[string]any); ok {
+			normalizeMapperIntrospection(document)
 		}
+	}
+}
+
+func normalizeMapperIntrospection(document map[string]any) {
+	config, _ := document["config"].(map[string]any)
+	implementation, _ := document["protocolMapper"].(string)
+	if implementation != userAttributeMapperType && implementation != realmRoleMapperType {
+		return
+	}
+	if config["introspection.token.claim"] != nil {
+		return
+	}
+	if access := config["access.token.claim"]; access == "true" || access == "false" {
+		config["introspection.token.claim"] = access
 	}
 }
 

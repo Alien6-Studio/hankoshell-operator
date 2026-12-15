@@ -66,40 +66,8 @@ func (r *HankoRealmReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	observe := isImported(realm.Labels)
 	if !observe {
-		if err := validateRealmAuthorityRoles(&realm, r.ProtectedRealm); err != nil {
-			if !realm.DeletionTimestamp.IsZero() {
-				return r.releaseInvalidRealm(ctx, &realm, err.Error())
-			}
-			patch := client.MergeFrom(realm.DeepCopy())
-			realm.Status.Phase = "Error"
-			realm.Status.ObservedGeneration = realm.Generation
-			setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", err.Error())
-			if patchErr := r.Status().Patch(ctx, &realm, patch); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
-		}
-	}
-	if !observe && !realm.DeletionTimestamp.IsZero() && strings.TrimSpace(r.ProtectedRealm) != "" && realm.Name == strings.TrimSpace(r.ProtectedRealm) {
-		return r.releaseProtectedAuthorityRealm(ctx, &realm)
-	}
-	if !observe {
-		if err := validateRealmEffectiveAuthorityRoles(ctx, &realm, r.ProtectedRealm, kc); err != nil {
-			patch := client.MergeFrom(realm.DeepCopy())
-			realm.Status.Phase = "Error"
-			realm.Status.ObservedGeneration = realm.Generation
-			reason := "AuthorityRoleLookupFailed"
-			if isReservedAuthorityRoleViolation(err) {
-				reason = "ReservedAuthorityRole"
-			}
-			setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, reason, err.Error())
-			if patchErr := r.Status().Patch(ctx, &realm, patch); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			if isReservedAuthorityRoleViolation(err) {
-				return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify realm authority roles: %w", err)
+		if handled, result, err := r.gateRealmAuthorityRoles(ctx, &realm, kc); handled {
+			return result, err
 		}
 	}
 
@@ -115,15 +83,74 @@ func (r *HankoRealmReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.prepareRealmObserve(ctx, &realm, kc)
 	}
 
-	if !controllerutil.ContainsFinalizer(&realm, realmFinalizerName) {
-		controllerutil.AddFinalizer(&realm, realmFinalizerName)
-		if err := r.Update(ctx, &realm); err != nil {
-			return ctrl.Result{}, fmt.Errorf("add realm finalizer: %w", err)
-		}
+	if err := r.ensureRealmFinalizer(ctx, &realm); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	patch := client.MergeFrom(realm.DeepCopy())
 	return r.reconcileManagedRealm(ctx, &realm, kc, patch)
+}
+
+func (r *HankoRealmReconciler) ensureRealmFinalizer(ctx context.Context, realm *hankoshv1alpha1.HankoRealm) error {
+	if controllerutil.ContainsFinalizer(realm, realmFinalizerName) {
+		return nil
+	}
+	controllerutil.AddFinalizer(realm, realmFinalizerName)
+	if err := r.Update(ctx, realm); err != nil {
+		return fmt.Errorf("add realm finalizer: %w", err)
+	}
+	return nil
+}
+
+// gateRealmAuthorityRoles rejects realms that declare or would effectively
+// carry reserved authority roles. It reports handled when Reconcile must
+// return the given result.
+func (r *HankoRealmReconciler) gateRealmAuthorityRoles(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, kc *keycloak.Client) (bool, ctrl.Result, error) {
+	if err := validateRealmAuthorityRoles(realm, r.ProtectedRealm); err != nil {
+		result, err := r.rejectReservedAuthorityRealm(ctx, realm, err)
+		return true, result, err
+	}
+	if !realm.DeletionTimestamp.IsZero() && strings.TrimSpace(r.ProtectedRealm) != "" && realm.Name == strings.TrimSpace(r.ProtectedRealm) {
+		result, err := r.releaseProtectedAuthorityRealm(ctx, realm)
+		return true, result, err
+	}
+	if err := validateRealmEffectiveAuthorityRoles(ctx, realm, r.ProtectedRealm, kc); err != nil {
+		result, err := r.rejectEffectiveAuthorityRealm(ctx, realm, err)
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (r *HankoRealmReconciler) rejectReservedAuthorityRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, cause error) (ctrl.Result, error) {
+	if !realm.DeletionTimestamp.IsZero() {
+		return r.releaseInvalidRealm(ctx, realm, cause.Error())
+	}
+	patch := client.MergeFrom(realm.DeepCopy())
+	realm.Status.Phase = "Error"
+	realm.Status.ObservedGeneration = realm.Generation
+	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, "ReservedAuthorityRole", cause.Error())
+	if patchErr := r.Status().Patch(ctx, realm, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+}
+
+func (r *HankoRealmReconciler) rejectEffectiveAuthorityRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, cause error) (ctrl.Result, error) {
+	patch := client.MergeFrom(realm.DeepCopy())
+	realm.Status.Phase = "Error"
+	realm.Status.ObservedGeneration = realm.Generation
+	reason := "AuthorityRoleLookupFailed"
+	if isReservedAuthorityRoleViolation(cause) {
+		reason = "ReservedAuthorityRole"
+	}
+	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, reason, cause.Error())
+	if patchErr := r.Status().Patch(ctx, realm, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	if isReservedAuthorityRoleViolation(cause) {
+		return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+	}
+	return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify realm authority roles: %w", cause)
 }
 
 func (r *HankoRealmReconciler) releaseProtectedAuthorityRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm) (ctrl.Result, error) {
@@ -209,26 +236,18 @@ func (r *HankoRealmReconciler) prepareRealmObserve(ctx context.Context, realm *h
 	return r.reconcileRealmObserve(ctx, realm, kc, client.MergeFrom(realm.DeepCopy()))
 }
 
-func (r *HankoRealmReconciler) reconcileManagedRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, kc *keycloak.Client, patch client.Patch) (ctrl.Result, error) { // NOSONAR -- managed realm convergence keeps ordered security checks explicit.
+// reconcileManagedRealm converges a managed realm through ordered security
+// checks; each step stops the reconciliation on its first failure.
+func (r *HankoRealmReconciler) reconcileManagedRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, kc *keycloak.Client, patch client.Patch) (ctrl.Result, error) {
 	patch, err := r.markRealmGeneration(ctx, realm, patch)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	effectiveProfile, err := resolveRealmIAMProfile(ctx, r.Client, realm)
-	if err != nil {
-		realm.Status.Phase = "Error"
-		setCondition(&realm.Status.Conditions, "IAMProfileReady", metav1.ConditionFalse, "ResolutionFailed", err.Error())
-		if patchErr := r.Status().Patch(ctx, realm, patch); patchErr != nil {
-			return ctrl.Result{}, fmt.Errorf("resolve IAM profile (%v); patch realm status: %w", err, patchErr)
-		}
-		return ctrl.Result{RequeueAfter: requeueOnError}, nil
+	effectiveProfile, handled, result, err := r.resolveManagedRealmProfile(ctx, realm, patch)
+	if err != nil || handled {
+		return result, err
 	}
-	if effectiveProfile.Security == nil {
-		setCondition(&realm.Status.Conditions, "IAMProfileReady", metav1.ConditionTrue, "NoProfile", "realm uses provider defaults because no IAM profile is configured")
-	} else {
-		setCondition(&realm.Status.Conditions, "IAMProfileReady", metav1.ConditionTrue, "ProfileResolved", fmt.Sprintf("IAM profile %q resolved as %s", effectiveProfile.Name, effectiveProfile.Hash))
-	}
-	handled, result, err := r.waitForRealmTheme(ctx, realm, patch)
+	handled, result, err = r.waitForRealmTheme(ctx, realm, patch)
 	if err != nil || handled {
 		return result, err
 	}
@@ -250,6 +269,34 @@ func (r *HankoRealmReconciler) reconcileManagedRealm(ctx context.Context, realm 
 		return result, err
 	}
 
+	markManagedRealmReady(realm, kcRealm, effectiveProfile, desiredRealm)
+	if err := r.Status().Patch(ctx, realm, patch); err != nil {
+		return ctrl.Result{}, fmt.Errorf("patch realm status: %w", err)
+	}
+
+	log.FromContext(ctx).Info("reconciled HankoRealm", "realm", realm.Name, "keycloakID", kcRealm.ID)
+	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+}
+
+func (r *HankoRealmReconciler) resolveManagedRealmProfile(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, patch client.Patch) (effectiveRealmIAMProfile, bool, ctrl.Result, error) {
+	effectiveProfile, err := resolveRealmIAMProfile(ctx, r.Client, realm)
+	if err != nil {
+		realm.Status.Phase = "Error"
+		setCondition(&realm.Status.Conditions, "IAMProfileReady", metav1.ConditionFalse, "ResolutionFailed", err.Error())
+		if patchErr := r.Status().Patch(ctx, realm, patch); patchErr != nil {
+			return effectiveProfile, true, ctrl.Result{}, fmt.Errorf("resolve IAM profile (%v); patch realm status: %w", err, patchErr)
+		}
+		return effectiveProfile, true, ctrl.Result{RequeueAfter: requeueOnError}, nil
+	}
+	if effectiveProfile.Security == nil {
+		setCondition(&realm.Status.Conditions, "IAMProfileReady", metav1.ConditionTrue, "NoProfile", "realm uses provider defaults because no IAM profile is configured")
+	} else {
+		setCondition(&realm.Status.Conditions, "IAMProfileReady", metav1.ConditionTrue, "ProfileResolved", fmt.Sprintf("IAM profile %q resolved as %s", effectiveProfile.Name, effectiveProfile.Hash))
+	}
+	return effectiveProfile, false, ctrl.Result{}, nil
+}
+
+func markManagedRealmReady(realm *hankoshv1alpha1.HankoRealm, kcRealm *keycloak.Realm, effectiveProfile effectiveRealmIAMProfile, desiredRealm keycloak.RealmSpec) {
 	now := metav1.Now()
 	realm.Status.Phase = "Ready"
 	realm.Status.ObservedGeneration = realm.Generation
@@ -263,13 +310,6 @@ func (r *HankoRealmReconciler) reconcileManagedRealm(ctx context.Context, realm 
 	realm.Status.AppliedMFAPolicy = normalizedMFAPolicy(desiredRealm.MFAPolicy)
 	setRealmSMTPCondition(&realm.Status.Conditions, kcRealm.SMTPServer)
 	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionTrue, "Reconciled", "realm present in Keycloak")
-
-	if err := r.Status().Patch(ctx, realm, patch); err != nil {
-		return ctrl.Result{}, fmt.Errorf("patch realm status: %w", err)
-	}
-
-	log.FromContext(ctx).Info("reconciled HankoRealm", "realm", realm.Name, "keycloakID", kcRealm.ID)
-	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
 }
 
 func (r *HankoRealmReconciler) enforceStrengthenedAuthenticationPolicy(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, kc *keycloak.Client, desired keycloak.RealmSpec, patch client.Patch) error {
@@ -524,27 +564,38 @@ func (r *HankoRealmReconciler) reconcileRealmIdentityProvidersWithSecurity(ctx c
 	if err := r.findRealmIdentityProviderMapperConflict(ctx, realm); err != nil {
 		return err
 	}
-	previous := append([]hankoshv1alpha1.ManagedRealmIdentityProviderReference(nil), realm.Status.ManagedIdentityProviders...)
-	managed := make([]hankoshv1alpha1.ManagedRealmIdentityProviderReference, 0, len(realm.Spec.IdentityProviders))
-	seenProviders := make(map[string]struct{}, len(realm.Spec.IdentityProviders))
+	inventory := realmIdentityProviderInventory{
+		previous: append([]hankoshv1alpha1.ManagedRealmIdentityProviderReference(nil), realm.Status.ManagedIdentityProviders...),
+		managed:  make([]hankoshv1alpha1.ManagedRealmIdentityProviderReference, 0, len(realm.Spec.IdentityProviders)),
+		seen:     make(map[string]struct{}, len(realm.Spec.IdentityProviders)),
+	}
 
 	for _, provider := range realm.Spec.IdentityProviders {
-		providerRef, err := r.reconcileRealmIdentityProviderWithSecurity(ctx, realm, security, kc, provider, managed, previous, seenProviders)
+		providerRef, err := r.reconcileRealmIdentityProviderWithSecurity(ctx, realm, security, kc, provider, &inventory)
 		if err != nil {
 			return err
 		}
-		managed = append(managed, providerRef)
+		inventory.managed = append(inventory.managed, providerRef)
 	}
 
-	if err := deleteStaleRealmIdentityProviders(ctx, realm.Name, kc, previous, seenProviders); err != nil {
+	if err := deleteStaleRealmIdentityProviders(ctx, realm.Name, kc, inventory.previous, inventory.seen); err != nil {
 		return err
 	}
-	realm.Status.ManagedIdentityProviders = managed
+	realm.Status.ManagedIdentityProviders = inventory.managed
 	return nil
 }
 
-func (r *HankoRealmReconciler) reconcileRealmIdentityProviderWithSecurity(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, security *hankoshv1alpha1.RealmSecurityProfile, kc *keycloak.Client, provider hankoshv1alpha1.RealmIdentityProvider, managed, previous []hankoshv1alpha1.ManagedRealmIdentityProviderReference, seen map[string]struct{}) (hankoshv1alpha1.ManagedRealmIdentityProviderReference, error) { // NOSONAR -- parameters represent distinct trust inputs and immutable history.
-	if err := validateRealmIdentityProvider(provider, seen); err != nil {
+// realmIdentityProviderInventory carries the provider history of one realm
+// reconciliation: the checkpointed previous references, the references
+// converged so far and the aliases already declared.
+type realmIdentityProviderInventory struct {
+	managed, previous []hankoshv1alpha1.ManagedRealmIdentityProviderReference
+	seen              map[string]struct{}
+}
+
+func (r *HankoRealmReconciler) reconcileRealmIdentityProviderWithSecurity(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, security *hankoshv1alpha1.RealmSecurityProfile, kc *keycloak.Client, provider hankoshv1alpha1.RealmIdentityProvider, inventory *realmIdentityProviderInventory) (hankoshv1alpha1.ManagedRealmIdentityProviderReference, error) {
+	managed, previous := inventory.managed, inventory.previous
+	if err := validateRealmIdentityProvider(provider, inventory.seen); err != nil {
 		return hankoshv1alpha1.ManagedRealmIdentityProviderReference{}, err
 	}
 	desired, err := r.identityProviderForRealmWithSecurity(ctx, realm, security, provider)

@@ -81,13 +81,13 @@ func (r *HankoThemeReconciler) ensureThemeProject(ctx context.Context, theme *ap
 	var existing corev1.ConfigMap
 	err = r.Get(ctx, types.NamespacedName{Namespace: theme.Namespace, Name: name}, &existing)
 	if err == nil {
-		if !metav1.IsControlledBy(&existing, theme) || existing.Immutable == nil || !*existing.Immutable || len(existing.Data) != 0 || len(existing.BinaryData) != 1 || !bytes.Equal(existing.BinaryData["project.json.gz"], compressed) {
+		if !metav1.IsControlledBy(&existing, theme) || existing.Immutable == nil || !*existing.Immutable || len(existing.Data) != 0 || len(existing.BinaryData) != 1 || !bytes.Equal(existing.BinaryData[themeProjectFile], compressed) {
 			return fmt.Errorf("project ConfigMap conflicts with its immutable source contract")
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return err
 	} else {
-		input := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: theme.Namespace, Labels: map[string]string{themeLabel: theme.Name, themeProjectLabel: "true"}}, Immutable: boolPtr(true), BinaryData: map[string][]byte{"project.json.gz": compressed}}
+		input := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: theme.Namespace, Labels: map[string]string{themeLabel: theme.Name, themeProjectLabel: "true"}}, Immutable: boolPtr(true), BinaryData: map[string][]byte{themeProjectFile: compressed}}
 		if err := controllerutil.SetControllerReference(theme, input, r.Scheme); err != nil {
 			return err
 		}
@@ -110,7 +110,7 @@ func (r *HankoThemeReconciler) bindThemeProject(ctx context.Context, theme *api.
 	if err != nil {
 		return err
 	}
-	if input.Immutable == nil || !*input.Immutable || len(input.Data) != 0 || len(input.BinaryData) != 1 || !bytes.Equal(input.BinaryData["project.json.gz"], expected) {
+	if input.Immutable == nil || !*input.Immutable || len(input.Data) != 0 || len(input.BinaryData) != 1 || !bytes.Equal(input.BinaryData[themeProjectFile], expected) {
 		return fmt.Errorf("project source differs from its immutable contract")
 	}
 	if metav1.IsControlledBy(&input, job) {

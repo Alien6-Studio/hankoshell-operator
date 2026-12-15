@@ -72,6 +72,39 @@ def number(value):
     return value
 
 
+def condition_entry(condition, generation, reasons):
+    require(isinstance(condition, dict) and condition.get("status") in ("True", "False", "Unknown"))
+    kind_value, reason = condition.get("type"), condition.get("reason")
+    require(isinstance(kind_value, str) and isinstance(reason, str))
+    observed = number(condition.get("observedGeneration", 0))
+    return {"type": kind_value if kind_value in CONDITIONS else "Other",
+            "status": condition["status"], "reason": reason if reason in reasons else "Other",
+            "observedGeneration": observed, "current": observed == generation}
+
+
+def object_entry(index, obj, reasons):
+    require(isinstance(obj, dict) and isinstance(obj.get("kind"), str) and obj["kind"] in KINDS)
+    kind, version = obj["kind"], obj.get("apiVersion")
+    require(version == "hanko.sh/v1alpha1")
+    metadata, status = obj.get("metadata", {}), obj.get("status", {})
+    require(isinstance(metadata, dict) and isinstance(status, dict))
+    generation = number(metadata.get("generation", 0))
+    finalizers = metadata.get("finalizers", [])
+    require(isinstance(finalizers, list) and len(finalizers) <= 128 and all(isinstance(x, str) for x in finalizers))
+    phase = status.get("phase", "")
+    require(isinstance(phase, str))
+    entry = {"object": index, "kind": kind, "apiVersion": version, "generation": generation,
+             "deleting": bool(metadata.get("deletionTimestamp")), "finalizer_count": len(finalizers),
+             "phase": phase if phase in PHASES else "Other", "conditions": []}
+    for key in GENERATIONS:
+        if key in status:
+            entry[key] = number(status[key])
+    conditions = status.get("conditions", [])
+    require(isinstance(conditions, list) and len(conditions) <= 64)
+    entry["conditions"] = [condition_entry(condition, generation, reasons) for condition in conditions]
+    return entry
+
+
 def collect(value, contract):
     require(isinstance(value, dict))
     objects = value.get("items") if value.get("kind") == "List" else [value]
@@ -81,35 +114,7 @@ def collect(value, contract):
         "AuditRecorderUnavailable", "AdoptionRequired", "AdoptionConflict", "ApprovalRequired",
         "ReconcileFailed", "ProviderUnavailable", "PlanRejected", "Reconciled", "Succeeded",
     }
-    result = []
-    for index, obj in enumerate(objects, 1):
-        require(isinstance(obj, dict) and isinstance(obj.get("kind"), str) and obj["kind"] in KINDS)
-        kind, version = obj["kind"], obj.get("apiVersion")
-        require(version == "hanko.sh/v1alpha1")
-        metadata, status = obj.get("metadata", {}), obj.get("status", {})
-        require(isinstance(metadata, dict) and isinstance(status, dict))
-        generation = number(metadata.get("generation", 0))
-        finalizers = metadata.get("finalizers", [])
-        require(isinstance(finalizers, list) and len(finalizers) <= 128 and all(isinstance(x, str) for x in finalizers))
-        phase = status.get("phase", "")
-        require(isinstance(phase, str))
-        entry = {"object": index, "kind": kind, "apiVersion": version, "generation": generation,
-                 "deleting": bool(metadata.get("deletionTimestamp")), "finalizer_count": len(finalizers),
-                 "phase": phase if phase in PHASES else "Other", "conditions": []}
-        for key in GENERATIONS:
-            if key in status:
-                entry[key] = number(status[key])
-        conditions = status.get("conditions", [])
-        require(isinstance(conditions, list) and len(conditions) <= 64)
-        for condition in conditions:
-            require(isinstance(condition, dict) and condition.get("status") in ("True", "False", "Unknown"))
-            kind_value, reason = condition.get("type"), condition.get("reason")
-            require(isinstance(kind_value, str) and isinstance(reason, str))
-            observed = number(condition.get("observedGeneration", 0))
-            entry["conditions"].append({"type": kind_value if kind_value in CONDITIONS else "Other",
-                "status": condition["status"], "reason": reason if reason in reasons else "Other",
-                "observedGeneration": observed, "current": observed == generation})
-        result.append(entry)
+    result = [object_entry(index, obj, reasons) for index, obj in enumerate(objects, 1)]
     return {"schema_version": 1, "scope": "selected objects only; not cluster inventory or native-provider proof",
             "object_count": len(result), "objects": result}
 

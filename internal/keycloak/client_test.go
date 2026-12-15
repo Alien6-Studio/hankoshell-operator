@@ -540,8 +540,8 @@ func TestEnsureRealmRoleLeavesOmittedDescriptionUnmanaged(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/realms/master/protocol/openid-connect/token":
 			_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":60}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/A6_TRUNX_PLATFORM":
-			_, _ = w.Write([]byte(`{"id":"existing-id","name":"A6_TRUNX_PLATFORM","description":"Managed by Alien6"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/DEMO_PLATFORM":
+			_, _ = w.Write([]byte(`{"id":"existing-id","name":"DEMO_PLATFORM","description":"Managed by Alien6"}`))
 		case r.Method == http.MethodPut:
 			putCalls++
 			w.WriteHeader(http.StatusNoContent)
@@ -552,7 +552,7 @@ func TestEnsureRealmRoleLeavesOmittedDescriptionUnmanaged(t *testing.T) {
 	defer server.Close()
 
 	client := keycloak.New(server.URL, "client", "secret", keycloak.WithInsecureHTTP())
-	if err := client.EnsureRealmRole(context.Background(), "alien6", "A6_TRUNX_PLATFORM", ""); err != nil {
+	if err := client.EnsureRealmRole(context.Background(), "alien6", "DEMO_PLATFORM", ""); err != nil {
 		t.Fatalf("EnsureRealmRole: %v", err)
 	}
 	if putCalls != 0 {
@@ -566,15 +566,15 @@ func TestEnsureRealmRoleCompositesAddsOnlyMissingRoles(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/realms/master/protocol/openid-connect/token":
 			_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":60}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/A6_TRUNX_PLATFORM":
-			_, _ = w.Write([]byte(`{"id":"parent-id","name":"A6_TRUNX_PLATFORM"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/DEMO_PLATFORM":
+			_, _ = w.Write([]byte(`{"id":"parent-id","name":"DEMO_PLATFORM"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/A6_EXISTING":
 			_, _ = w.Write([]byte(`{"id":"existing-id","name":"A6_EXISTING"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/HANKO_PLATFORM":
 			_, _ = w.Write([]byte(`{"id":"hanko-id","name":"HANKO_PLATFORM"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/A6_TRUNX_PLATFORM/composites/realm":
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/roles/DEMO_PLATFORM/composites/realm":
 			_, _ = w.Write([]byte(`[{"id":"existing-id","name":"A6_EXISTING"}]`))
-		case r.Method == http.MethodPost && r.URL.Path == "/admin/realms/alien6/roles/A6_TRUNX_PLATFORM/composites":
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/realms/alien6/roles/DEMO_PLATFORM/composites":
 			if err := json.NewDecoder(r.Body).Decode(&added); err != nil {
 				t.Fatalf("decode composites: %v", err)
 			}
@@ -586,7 +586,7 @@ func TestEnsureRealmRoleCompositesAddsOnlyMissingRoles(t *testing.T) {
 	defer server.Close()
 
 	client := keycloak.New(server.URL, "client", "secret", keycloak.WithInsecureHTTP())
-	err := client.EnsureRealmRoleComposites(context.Background(), "alien6", "A6_TRUNX_PLATFORM", []string{
+	err := client.EnsureRealmRoleComposites(context.Background(), "alien6", "DEMO_PLATFORM", []string{
 		"A6_EXISTING",
 		"HANKO_PLATFORM",
 	})

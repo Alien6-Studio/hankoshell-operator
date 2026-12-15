@@ -44,14 +44,14 @@ func CanonicalProtocolMapper(mapper ProtocolMapper) ProtocolMapper {
 		}
 	}
 	switch mapper.ProtocolMapper {
-	case "oidc-audience-mapper":
+	case audienceMapperType:
 		if mapper.Config["included.client.audience"] == "" {
 			delete(mapper.Config, "included.client.audience")
 		}
 		if mapper.Config["userinfo.token.claim"] == "" {
 			mapper.Config["userinfo.token.claim"] = "false"
 		}
-	case "oidc-usermodel-realm-role-mapper":
+	case realmRoleMapperType:
 		if mapper.Config["usermodel.realmRoleMapping.rolePrefix"] == "" {
 			delete(mapper.Config, "usermodel.realmRoleMapping.rolePrefix")
 		}

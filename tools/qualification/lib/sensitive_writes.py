@@ -19,40 +19,64 @@ def credential_name(prefix, client_id):
     return value if exact_name(value) else prefix[:-1] + "." + hashlib.sha256(client_id.encode()).hexdigest()
 
 
+def credential_targets(kind, spec, namespace):
+    client_id = spec.get("clientID")
+    if not isinstance(client_id, str) or not client_id:
+        return
+    if kind == "HankoApplication" and spec.get("type") != "spa":
+        yield "secrets", credential_name("hanko-app-", client_id), namespace
+    if kind == "HankoServiceAccount" and (spec.get("authentication") or {}).get("mode", "Secret") == "Secret":
+        yield "secrets", credential_name("hanko-sa-", client_id), namespace
+
+
+def application_targets(metadata, spec, namespace):
+    for target in (spec.get("clientSecretProjections") or []):
+        yield "secrets", target.get("name"), target.get("namespace")
+    for target in (spec.get("runtimeBindings") or []):
+        yield "secrets", (target.get("credentials") or {}).get("secretRef"), (target.get("workload") or {}).get("namespace")
+
+
+def keycloak_targets(metadata, spec, namespace):
+    if spec.get("mode") == "managed":
+        yield "deployments", metadata.get("name"), namespace
+    if spec.get("rotateAdminCredentials") is True:
+        yield "secrets", (spec.get("adminRef") or {}).get("name"), namespace
+
+
+def tenant_targets(metadata, spec, namespace):
+    yield "secrets", (spec.get("hubTokenSecretRef") or {}).get("name"), namespace
+
+
+def operation_targets(metadata, spec, namespace):
+    if spec.get("type") == "Clone":
+        clone = spec.get("clone") or {}
+        yield "deployments", clone.get("targetName"), clone.get("targetNamespace", namespace)
+
+
+KIND_TARGETS = {"HankoApplication": application_targets, "HankoKeycloakInstance": keycloak_targets,
+                "HankoTenant": tenant_targets, "HankoOperation": operation_targets}
+
+
+def kind_targets(kind, metadata, spec, namespace):
+    return KIND_TARGETS[kind](metadata, spec, namespace) if isinstance(kind, str) and kind in KIND_TARGETS else ()
+
+
+def managed(obj, namespace):
+    if obj.get("apiVersion", "").split("/")[0] != "hanko.sh":
+        return False
+    metadata, spec = obj.get("metadata") or {}, obj.get("spec") or {}
+    if metadata.get("namespace", "default") != namespace:
+        return False
+    return spec.get("mode") != "Observe" and "hanko.sh/imported-by" not in (metadata.get("labels") or {})
+
+
 def declared_targets(objects, namespace="auth"):
     result = {"secrets": set(), "deployments": set()}
-
-    def approve(kind, name, target_namespace=namespace):
-        if target_namespace == namespace and exact_name(name):
-            result[kind].add(name)
-
     for obj in objects:
-        if obj.get("apiVersion", "").split("/")[0] != "hanko.sh":
+        if not managed(obj, namespace):
             continue
-        metadata, spec = obj.get("metadata") or {}, obj.get("spec") or {}
-        if metadata.get("namespace", "default") != namespace:
-            continue
-        if spec.get("mode") == "Observe" or "hanko.sh/imported-by" in (metadata.get("labels") or {}):
-            continue
-        kind, client_id = obj.get("kind"), spec.get("clientID")
-        if isinstance(client_id, str) and client_id:
-            if kind == "HankoApplication" and spec.get("type") != "spa":
-                approve("secrets", credential_name("hanko-app-", client_id))
-            if kind == "HankoServiceAccount" and (spec.get("authentication") or {}).get("mode", "Secret") == "Secret":
-                approve("secrets", credential_name("hanko-sa-", client_id))
-        if kind == "HankoApplication":
-            for target in (spec.get("clientSecretProjections") or []):
-                approve("secrets", target.get("name"), target.get("namespace"))
-            for target in (spec.get("runtimeBindings") or []):
-                approve("secrets", (target.get("credentials") or {}).get("secretRef"), (target.get("workload") or {}).get("namespace"))
-        if kind == "HankoKeycloakInstance":
-            if spec.get("mode") == "managed":
-                approve("deployments", metadata.get("name"))
-            if spec.get("rotateAdminCredentials") is True:
-                approve("secrets", (spec.get("adminRef") or {}).get("name"))
-        if kind == "HankoTenant":
-            approve("secrets", (spec.get("hubTokenSecretRef") or {}).get("name"))
-        if kind == "HankoOperation" and spec.get("type") == "Clone":
-            clone = spec.get("clone") or {}
-            approve("deployments", clone.get("targetName"), clone.get("targetNamespace", namespace))
+        metadata, spec, kind = obj.get("metadata") or {}, obj.get("spec") or {}, obj.get("kind")
+        for target, name, target_namespace in [*credential_targets(kind, spec, namespace), *kind_targets(kind, metadata, spec, namespace)]:
+            if target_namespace == namespace and exact_name(name):
+                result[target].add(name)
     return result
