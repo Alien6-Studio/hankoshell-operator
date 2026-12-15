@@ -1225,7 +1225,7 @@ class System:
         self.adoption_operator(namespace, realm,
             ["view-realm", "view-users", "view-organizations", "view-identity-providers", "view-clients"],
             ["view-realm", "manage-users", "manage-organizations", "view-identity-providers", "view-clients"])
-        self.api("POST", base + "/groups", {"name": name, "attributes": {"trunx_slug": [name], "locale": ["fr"]}})
+        self.api("POST", base + "/groups", {"name": name, "attributes": {"hanko_slug": [name], "locale": ["fr"]}})
         group = self.api("GET", base + "/group-by-path/" + name)
         group_path = base + "/groups/" + group["id"]
         self.api("POST", group_path + "/children", {"name": "foreign-child"})
