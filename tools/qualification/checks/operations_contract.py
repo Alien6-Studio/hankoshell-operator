@@ -108,7 +108,8 @@ def check(root=ROOT):
         raise ValueError("Operational docs cannot grant stable API maturity")
     check_metrics(root, contract)
     events = (root / "internal/observability/events.go").read_text()
-    reasons = set(re.findall(r'^\s*"([A-Za-z]+)":\s*"', events, re.M))
+    catalog = events.split("var eventMessages = map[string]string{", 1)[1].split("\n}", 1)[0]
+    reasons = set(re.findall(r'^\s*"([A-Za-z]+)":\s*(?:"|[a-z][A-Za-z]*Message,)', catalog, re.M))
     if reasons != set(contract["event_reasons"]):
         raise ValueError("Event catalog differs from operational inventory")
     check_tenant_reasons(root, reasons, events)
