@@ -405,8 +405,9 @@ class System:
              "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=keycloak.auth.svc",
              "-addext", "subjectAltName=DNS:keycloak.auth.svc,DNS:localhost",
              "-addext", "basicConstraints=critical,CA:true"])
-        self.http = ssl.create_default_context(cafile=str(cert))
-        self.http.minimum_version = ssl.TLSVersion.TLSv1_3
+        context = ssl.create_default_context(cafile=str(cert))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.http = context
         self.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "auth", "labels": {
             POD_SECURITY_KUBERNETES_IO_ENFORCE: "restricted", POD_SECURITY_KUBERNETES_IO_ENFORCE_VERSION: V1_37}}},
             {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other"}},

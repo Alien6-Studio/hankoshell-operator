@@ -21,8 +21,9 @@ class Campaign(observer.Observer):
     def __init__(self, args):
         super().__init__(args)
         self.config = json.loads(args.config.read_text())
-        self.provider_context = ssl.create_default_context(cafile=str(args.provider / "ca.crt"))
-        self.provider_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context = ssl.create_default_context(cafile=str(args.provider / "ca.crt"))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.provider_context = context
         self.provider_token, self.provider_token_at = "", 0
         self.report.update(layer="isolated-cluster-scale-soak", phase="provider_setup", ha={})
         self.report["limitations"] += [
