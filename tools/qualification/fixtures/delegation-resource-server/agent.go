@@ -102,12 +102,12 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 
 func (f *agentFixture) authenticate(r *http.Request, audience string) (jwt.MapClaims, error) {
 	header := r.Header.Values("Authorization")
-	if len(header) != 1 || !strings.HasPrefix(header[0], "Bearer ") || len(header[0]) > 65536 {
+	if len(header) != 1 || !strings.HasPrefix(header[0], bearerPrefix) || len(header[0]) > 65536 {
 		return nil, errors.New("authentication required")
 	}
 	v := f.resource
 	v.config.Audience = audience
-	return v.claims(strings.TrimPrefix(header[0], "Bearer "))
+	return v.claims(strings.TrimPrefix(header[0], bearerPrefix))
 }
 
 func (f *agentFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -128,11 +128,11 @@ func (f *agentFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		claims, err := f.authenticate(r, f.config.DownstreamAudience)
 		if err != nil || claims["sub"] != f.config.ActorSubject || claims["azp"] != f.config.ActorClient ||
 			!allowedPermission(claims, f.config.DownstreamResource, "read") || r.Method != http.MethodGet ||
-			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Fixture-Gateway")), []byte(f.proof)) != 1 {
+			subtle.ConstantTimeCompare([]byte(r.Header.Get(gatewayHeader)), []byte(f.proof)) != 1 {
 			writeJSON(w, 403, map[string]string{"error": "downstream_refused"})
 			return
 		}
-		writeJSON(w, 200, map[string]string{"invoice": "synthetic-read-only"})
+		writeJSON(w, 200, map[string]string{"invoice": syntheticReadOnly})
 	default:
 		writeJSON(w, 404, map[string]string{"error": "unknown_resource"})
 	}
@@ -192,12 +192,12 @@ func (f *agentFixture) a2a(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"task": map[string]any{"id": task.id, "contextId": trace,
 		"status": map[string]string{"state": "TASK_STATE_COMPLETED"}, "artifacts": []any{map[string]any{
-			"artifactId": randomReference(16), "parts": []any{map[string]string{"text": "synthetic-read-only"}}}}}})
+			"artifactId": randomReference(16), "parts": []any{map[string]string{"text": syntheticReadOnly}}}}}})
 }
 
 func (f *agentFixture) mcp(w http.ResponseWriter, r *http.Request) {
 	trace := randomReference(16)
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Fixture-Gateway")), []byte(f.proof)) == 1 {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get(gatewayHeader)), []byte(f.proof)) == 1 {
 		f.mu.Lock()
 		if task := f.tasks[r.Header.Get("X-Fixture-Task")]; task != nil {
 			trace = task.trace
@@ -250,7 +250,7 @@ func (f *agentFixture) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if !f.invokeMCPTool(w, r, claims, request.Params) {
 			return
 		}
-		result["content"] = []any{map[string]string{"type": "text", "text": "synthetic-read-only"}}
+		result["content"] = []any{map[string]string{"type": "text", "text": syntheticReadOnly}}
 	default:
 		writeJSON(w, 403, map[string]string{"error": "method_refused"})
 		return
@@ -353,7 +353,7 @@ func (f *agentFixture) hasMCPAuthority(r *http.Request, claims jwt.MapClaims) bo
 	actor, _ := claims["act"].(map[string]any)
 	return claims["sub"] == f.config.SubjectSubject && claims["azp"] == f.config.ActorClient && actor["sub"] == f.config.ActorSubject && actor["client_id"] == f.config.ActorClient &&
 		allowedPermission(claims, f.resource.config.Resources["/allowed"], "read") &&
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Fixture-Gateway")), []byte(f.proof)) == 1
+		subtle.ConstantTimeCompare([]byte(r.Header.Get(gatewayHeader)), []byte(f.proof)) == 1
 }
 func readMCPRequest(w http.ResponseWriter, r *http.Request) (rpcRequest, bool) {
 	if r.Method != http.MethodPost || r.Header.Get("MCP-Protocol-Version") != "2025-11-25" {
@@ -383,3 +383,9 @@ func readMCPRequest(w http.ResponseWriter, r *http.Request) (rpcRequest, bool) {
 	}
 	return request, true
 }
+
+const (
+	gatewayHeader     = "X-Fixture-Gateway"
+	bearerPrefix      = "Bearer "
+	syntheticReadOnly = "synthetic-read-only"
+)

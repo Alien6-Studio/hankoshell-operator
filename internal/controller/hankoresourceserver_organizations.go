@@ -223,34 +223,34 @@ func safeOrganizationSegment(s string) bool {
 
 func (r *organizationGrantResolver) descendants(root string) ([]string, error) {
 	names := []string{}
-	var walk func(string, []string) error
-	walk = func(parent string, visiting []string) error {
-		if slices.Contains(visiting, parent) {
-			return authorization.OrganizationFailure("OrganizationHierarchyCycle")
-		}
-		if len(visiting) > maxOrganizationDepth {
-			return authorization.OrganizationFailure("OrganizationHierarchyTooDeep")
-		}
-		children := []string{}
-		for name, o := range r.graph {
-			if o.Spec.ParentRef == parent {
-				children = append(children, name)
-			}
-		}
-		slices.Sort(children)
-		for _, name := range children {
-			names = append(names, name)
-			if len(names)+1 > 128 {
-				return authorization.OrganizationFailure("OrganizationExpansionTooLarge")
-			}
-			if err := walk(name, append(slices.Clone(visiting), parent)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	err := walk(root, nil)
+	err := r.walkDescendants(root, nil, &names)
 	return names, err
+}
+
+func (r *organizationGrantResolver) walkDescendants(parent string, visiting []string, names *[]string) error {
+	if slices.Contains(visiting, parent) {
+		return authorization.OrganizationFailure("OrganizationHierarchyCycle")
+	}
+	if len(visiting) > maxOrganizationDepth {
+		return authorization.OrganizationFailure("OrganizationHierarchyTooDeep")
+	}
+	children := []string{}
+	for name, o := range r.graph {
+		if o.Spec.ParentRef == parent {
+			children = append(children, name)
+		}
+	}
+	slices.Sort(children)
+	for _, name := range children {
+		*names = append(*names, name)
+		if len(*names)+1 > 128 {
+			return authorization.OrganizationFailure("OrganizationExpansionTooLarge")
+		}
+		if err := r.walkDescendants(name, append(slices.Clone(visiting), parent), names); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *HankoResourceServerReconciler) authorityReader() client.Reader {

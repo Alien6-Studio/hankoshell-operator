@@ -68,7 +68,7 @@ func allowed(method, path string, query url.Values) bool {
 	if !providerRoute.MatchString(path) && !appRoute.MatchString(path) {
 		return false
 	}
-	collection := path == "/api/v3/providers/oauth2/" || path == "/api/v3/core/applications/"
+	collection := path == oauth2ProvidersPath || path == coreApplicationsPath
 	if collection {
 		if method == http.MethodPost {
 			return len(query) == 0
@@ -151,9 +151,9 @@ func collectionQuery(path string, query url.Values) bool {
 		return false
 	}
 	switch path {
-	case "/api/v3/providers/oauth2/":
+	case oauth2ProvidersPath:
 		return query.Get("client_id") != "" && query.Get("slug") == ""
-	case "/api/v3/core/applications/":
+	case coreApplicationsPath:
 		return query.Get("slug") != "" && query.Get("client_id") == ""
 	default:
 		return false

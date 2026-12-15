@@ -714,14 +714,14 @@ func TestReconcile_Discovery403_NotOperational(t *testing.T) {
 
 func TestReconcile_Manage_ReconcilesIdentityMappingsAndTokenClaims(t *testing.T) {
 	kc := newMockKeycloak(t)
-	kc.addClient("alien6", "trunx", "client-uuid")
-	fixedAudience := "trunx"
+	kc.addClient("alien6", "demo", "client-uuid")
+	fixedAudience := "demo"
 	controlPlaneAudience := "hanko-control-plane"
 	app := &hankoshv1alpha1.HankoApplication{
-		ObjectMeta: metav1.ObjectMeta{Name: "trunx", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
 		Spec: hankoshv1alpha1.HankoApplicationSpec{
 			RealmRef: "alien6",
-			ClientID: "trunx",
+			ClientID: "demo",
 			Type:     "spa",
 			Mode:     controller.ExportModeManage,
 			Roles: []hankoshv1alpha1.ApplicationRole{
@@ -730,7 +730,7 @@ func TestReconcile_Manage_ReconcilesIdentityMappingsAndTokenClaims(t *testing.T)
 			IdentityMappings: []hankoshv1alpha1.ApplicationIdentityMapping{
 				{
 					Name: "platform-admins", IdentityProvider: "entra", Claim: "groups", MatchValue: "entra-admin-group",
-					Target: hankoshv1alpha1.ApplicationIdentityMappingTarget{RealmRole: "A6_TRUNX_PLATFORM"},
+					Target: hankoshv1alpha1.ApplicationIdentityMappingTarget{RealmRole: "DEMO_PLATFORM"},
 				},
 				{
 					Name: "developers", IdentityProvider: "entra", Claim: "groups", MatchValue: "entra-developer-group",
@@ -752,7 +752,7 @@ func TestReconcile_Manage_ReconcilesIdentityMappingsAndTokenClaims(t *testing.T)
 	kc.ownApplication(app)
 	r := newReconciler(t, c, kc.client())
 
-	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: "trunx", Namespace: "default"}}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: "demo", Namespace: "default"}}
 	if _, err := r.Reconcile(context.Background(), request); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -766,10 +766,10 @@ func TestReconcile_Manage_ReconcilesIdentityMappingsAndTokenClaims(t *testing.T)
 
 	idpMappers := kc.identityMappers("alien6", "entra")
 	assertIdentityMapper(t, idpMappers, "platform-admins", "oidc-role-idp-mapper", map[string]string{
-		"syncMode": "FORCE", "claim": "groups", "claim.value": "entra-admin-group", "role": "A6_TRUNX_PLATFORM", "hanko.sh/application-owner": string(app.UID),
+		"syncMode": "FORCE", "claim": "groups", "claim.value": "entra-admin-group", "role": "DEMO_PLATFORM", "hanko.sh/application-owner": string(app.UID),
 	})
 	assertIdentityMapper(t, idpMappers, "developers", "oidc-role-idp-mapper", map[string]string{
-		"syncMode": "FORCE", "claim": "groups", "claim.value": "entra-developer-group", "role": "trunx.developer", "hanko.sh/application-owner": string(app.UID),
+		"syncMode": "FORCE", "claim": "groups", "claim.value": "entra-developer-group", "role": "demo.developer", "hanko.sh/application-owner": string(app.UID),
 	})
 	assertIdentityMapper(t, idpMappers, "department", "oidc-user-attribute-idp-mapper", map[string]string{
 		"syncMode": "FORCE", "claim": "department", "user.attribute": "department", "hanko.sh/application-owner": string(app.UID),
@@ -780,7 +780,7 @@ func TestReconcile_Manage_ReconcilesIdentityMappingsAndTokenClaims(t *testing.T)
 	assertProtocolMapper(t, protocolMappers, "audience", "oidc-hardcoded-claim-mapper", "application")
 	assertAudienceProtocolMapper(t, protocolMappers, "control-plane-audience", controlPlaneAudience)
 
-	got := getApp(t, c, "trunx")
+	got := getApp(t, c, "demo")
 	if len(got.Status.ManagedIdentityMappings) != 3 || len(got.Status.ManagedTokenClaims) != 3 {
 		t.Fatalf("managed mapper status: identity=%+v token=%+v", got.Status.ManagedIdentityMappings, got.Status.ManagedTokenClaims)
 	}
@@ -879,14 +879,14 @@ func TestReconcile_Manage_RejectsReservedTokenClaimAtOperatorBoundary(t *testing
 
 func TestReconcile_Manage_RemovesMappingsDeletedFromSpec(t *testing.T) {
 	kc := newMockKeycloak(t)
-	kc.addClient("alien6", "trunx", "client-uuid")
+	kc.addClient("alien6", "demo", "client-uuid")
 	app := &hankoshv1alpha1.HankoApplication{
-		ObjectMeta: metav1.ObjectMeta{Name: "trunx-cleanup", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-cleanup", Namespace: "default"},
 		Spec: hankoshv1alpha1.HankoApplicationSpec{
-			RealmRef: "alien6", ClientID: "trunx", Type: "spa", Mode: controller.ExportModeManage,
+			RealmRef: "alien6", ClientID: "demo", Type: "spa", Mode: controller.ExportModeManage,
 			IdentityMappings: []hankoshv1alpha1.ApplicationIdentityMapping{{
 				Name: "admins", IdentityProvider: "entra", Claim: "groups", MatchValue: "admin-group",
-				Target: hankoshv1alpha1.ApplicationIdentityMappingTarget{RealmRole: "A6_TRUNX_PLATFORM"},
+				Target: hankoshv1alpha1.ApplicationIdentityMappingTarget{RealmRole: "DEMO_PLATFORM"},
 			}},
 			TokenClaims: []hankoshv1alpha1.ApplicationTokenClaim{{
 				Name: "department", Claim: "department", UserAttribute: "department",
@@ -896,12 +896,12 @@ func TestReconcile_Manage_RemovesMappingsDeletedFromSpec(t *testing.T) {
 	c := newFakeClient(t, app)
 	kc.ownApplication(app)
 	r := newReconciler(t, c, kc.client())
-	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: "trunx-cleanup", Namespace: "default"}}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: "demo-cleanup", Namespace: "default"}}
 	if _, err := r.Reconcile(context.Background(), request); err != nil {
 		t.Fatalf("initial Reconcile: %v", err)
 	}
 
-	updated := getApp(t, c, "trunx-cleanup")
+	updated := getApp(t, c, "demo-cleanup")
 	updated.Spec.IdentityMappings = nil
 	updated.Spec.TokenClaims = nil
 	if err := c.Update(context.Background(), updated); err != nil {
@@ -958,29 +958,29 @@ func TestReconcile_Observe_ReadsMappingsWithoutMutation(t *testing.T) {
 
 func TestReconcile_Manage_ExplicitKeycloakNameAdoptsExistingMapper(t *testing.T) {
 	kc := newMockKeycloak(t)
-	kc.addClient("alien6", "trunx", "client-uuid")
+	kc.addClient("alien6", "demo", "client-uuid")
 	kc.addIdentityMapper("alien6", "entra", keycloak.IdentityProviderMapper{
 		ID: "existing-mapper", Name: "platform-admin-role", IdentityProviderAlias: "entra",
 		IdentityProviderMapper: "oidc-role-idp-mapper",
 		Config: map[string]string{
-			"syncMode": "FORCE", "claim": "groups", "claim.value": "admin-group", "role": "A6_TRUNX_PLATFORM",
+			"syncMode": "FORCE", "claim": "groups", "claim.value": "admin-group", "role": "DEMO_PLATFORM",
 		},
 	})
 	app := &hankoshv1alpha1.HankoApplication{
-		ObjectMeta: metav1.ObjectMeta{Name: "trunx-adopt", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-adopt", Namespace: "default"},
 		Spec: hankoshv1alpha1.HankoApplicationSpec{
-			RealmRef: "alien6", ClientID: "trunx", Type: "spa", Mode: controller.ExportModeManage,
+			RealmRef: "alien6", ClientID: "demo", Type: "spa", Mode: controller.ExportModeManage,
 			IdentityMappings: []hankoshv1alpha1.ApplicationIdentityMapping{{
 				Name: "platform-admins", KeycloakName: "platform-admin-role", IdentityProvider: "entra",
 				Claim: "groups", MatchValue: "admin-group",
-				Target: hankoshv1alpha1.ApplicationIdentityMappingTarget{RealmRole: "A6_TRUNX_PLATFORM"},
+				Target: hankoshv1alpha1.ApplicationIdentityMappingTarget{RealmRole: "DEMO_PLATFORM"},
 			}},
 		},
 	}
 	c := newFakeClient(t, app)
 	kc.ownApplication(app)
 	r := newReconciler(t, c, kc.client())
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "trunx-adopt", Namespace: "default"}}); err != nil {
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "demo-adopt", Namespace: "default"}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	if got := kc.count("createIDPMapper"); got != 0 {
@@ -989,7 +989,7 @@ func TestReconcile_Manage_ExplicitKeycloakNameAdoptsExistingMapper(t *testing.T)
 	if got := kc.count("updateIDPMapper"); got != 1 {
 		t.Errorf("ownership marker update calls: got %d, want 1", got)
 	}
-	got := getApp(t, c, "trunx-adopt")
+	got := getApp(t, c, "demo-adopt")
 	if len(got.Status.ManagedIdentityMappings) != 1 || got.Status.ManagedIdentityMappings[0].KeycloakID != "existing-mapper" {
 		t.Fatalf("adopted mapper status: %+v", got.Status.ManagedIdentityMappings)
 	}
@@ -997,7 +997,7 @@ func TestReconcile_Manage_ExplicitKeycloakNameAdoptsExistingMapper(t *testing.T)
 	kc.mu.Lock()
 	kc.idpMappers["alien6|entra"][0].Config["claim.value"] = "drifted-group"
 	kc.mu.Unlock()
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "trunx-adopt", Namespace: "default"}}); err != nil {
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "demo-adopt", Namespace: "default"}}); err != nil {
 		t.Fatalf("drift Reconcile: %v", err)
 	}
 	if got := kc.count("updateIDPMapper"); got != 2 {

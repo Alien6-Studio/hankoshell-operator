@@ -94,7 +94,7 @@ func (v verifier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = fmt.Fprintf(w, "{\"allowed\":%t}\n", status == http.StatusOK)
 	}()
-	raw := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	raw := strings.TrimPrefix(r.Header.Get("Authorization"), bearerPrefix)
 	if raw == "" || len(raw) > 16384 || raw == r.Header.Get("Authorization") {
 		return
 	}

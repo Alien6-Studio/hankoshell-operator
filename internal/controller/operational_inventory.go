@@ -36,18 +36,69 @@ func (i *OperationalInventory) Start(ctx context.Context) error {
 		}
 	}
 }
+
+// listInventory lists every kind within the inventory limit. It reports false
+// when a list fails or is truncated.
+func (i *OperationalInventory) listInventory(ctx context.Context, lists ...client.ObjectList) bool {
+	opts := []client.ListOption{client.InNamespace(i.namespace), client.Limit(operationalInventoryLimit)}
+	for _, list := range lists {
+		if err := i.reader.List(ctx, list, opts...); err != nil || list.GetContinue() != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// instancePhaseState maps an instance phase to its inventory state.
+func instancePhaseState(phase string) string {
+	switch phase {
+	case "Ready":
+		return "ready"
+	case "Degraded", "Error":
+		return "degraded"
+	}
+	return "pending"
+}
+
+// recordRotation counts the rotation state of one object and tracks the
+// longest overdue delay per kind.
+func recordRotation(rotations map[string]map[string]int, overdue map[string]float64, now time.Time, kind string, enabled bool, next *metav1.Time, conditions []metav1.Condition) {
+	if !enabled {
+		return
+	}
+	if rotations[kind] == nil {
+		rotations[kind] = map[string]int{}
+	}
+	state := "scheduled"
+	if next != nil && now.After(next.Time) {
+		state = "overdue"
+		overdue[kind] = max(overdue[kind], now.Sub(next.Time).Seconds())
+	}
+	if rotationConditionFailed(conditions) {
+		state = "failed"
+	}
+	rotations[kind][state]++
+}
+
+// rotationConditionFailed reports whether a condition records a failed rotation.
+func rotationConditionFailed(conditions []metav1.Condition) bool {
+	for _, condition := range conditions {
+		if condition.Status == metav1.ConditionFalse && (condition.Type == "CredentialRotationReady" || condition.Reason == "SecretRotationFailed" || condition.Reason == "SecretRotationRecoveryRequired" || condition.Reason == "RotationFailed") {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *OperationalInventory) sample(parent context.Context, now time.Time) {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	instances := &api.HankoKeycloakInstanceList{}
 	apps := &api.HankoApplicationList{}
 	accounts := &api.HankoServiceAccountList{}
-	opts := []client.ListOption{client.InNamespace(i.namespace), client.Limit(operationalInventoryLimit)}
-	for _, list := range []client.ObjectList{instances, apps, accounts} {
-		if err := i.reader.List(ctx, list, opts...); err != nil || list.GetContinue() != "" {
-			observability.Default.Inventory(false, nil, nil, nil)
-			return
-		}
+	if !i.listInventory(ctx, instances, apps, accounts) {
+		observability.Default.Inventory(false, nil, nil, nil)
+		return
 	}
 	// Defend against readers ignoring Limit without processing a partial snapshot.
 	if len(instances.Items) > operationalInventoryLimit || len(apps.Items) > operationalInventoryLimit || len(accounts.Items) > operationalInventoryLimit {
@@ -58,34 +109,11 @@ func (i *OperationalInventory) sample(parent context.Context, now time.Time) {
 	rotations := map[string]map[string]int{}
 	overdue := map[string]float64{}
 	rotation := func(kind string, enabled bool, next *metav1.Time, conditions []metav1.Condition) {
-		if !enabled {
-			return
-		}
-		if rotations[kind] == nil {
-			rotations[kind] = map[string]int{}
-		}
-		state := "scheduled"
-		if next != nil && now.After(next.Time) {
-			state = "overdue"
-			overdue[kind] = max(overdue[kind], now.Sub(next.Time).Seconds())
-		}
-		for _, condition := range conditions {
-			if condition.Status == metav1.ConditionFalse && (condition.Type == "CredentialRotationReady" || condition.Reason == "SecretRotationFailed" || condition.Reason == "SecretRotationRecoveryRequired" || condition.Reason == "RotationFailed") {
-				state = "failed"
-			}
-		}
-		rotations[kind][state]++
+		recordRotation(rotations, overdue, now, kind, enabled, next, conditions)
 	}
 	for index := range instances.Items {
 		item := &instances.Items[index]
-		state := "pending"
-		switch item.Status.Phase {
-		case "Ready":
-			state = "ready"
-		case "Degraded", "Error":
-			state = "degraded"
-		}
-		states[state]++
+		states[instancePhaseState(item.Status.Phase)]++
 		rotation("HankoKeycloakInstance", item.Spec.RotateAdminCredentials, item.Status.NextCredentialRotation, item.Status.Conditions)
 	}
 	for index := range apps.Items {

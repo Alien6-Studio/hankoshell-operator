@@ -190,7 +190,7 @@ no universal remediation deadline. We publish an advisory with affected and
 fixed versions when a fix or mitigation is available, and credit reporters
 with their consent. Please coordinate disclosure so users can apply it first.
 
-Qualification window: [support policy](docs/support-window.md), [compatibility proposal](docs/compatibility-policy.md).
+Qualification window: [support policy](docs/support-window.md), [API compatibility](docs/api-support.md).
 
 <!-- support-window:start -->
 | Component | Exact qualification versions | Default |

@@ -119,71 +119,21 @@ func (r *HankoApplicationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return result, err
 	}
 	mode := effectiveMode(&app)
-	if mode == ModeObserve && app.Annotations[applicationbinding.JournalAnnotation] != "" {
-		return r.runtimeCleanupFailure(ctx, &app, &applicationbinding.Failure{Reason: "CleanupConflict"})
-	}
-	if !app.DeletionTimestamp.IsZero() && mode == ModeManage && app.Annotations[applicationbinding.JournalAnnotation] != "" {
-		if err := r.cleanupRuntimeApplication(ctx, &app); err != nil {
-			return r.runtimeCleanupFailure(ctx, &app, err)
-		}
-	}
-	if app.DeletionTimestamp.IsZero() {
-		if err := validateApplicationProtocol(&app); err != nil {
-			return r.applicationContractError(ctx, &app, client.MergeFrom(app.DeepCopy()), nil, nil, err)
-		}
+	if handled, result, err := r.checkApplicationRuntimeState(ctx, &app, mode); handled {
+		return result, err
 	}
 	protectedApplication := isProtectedControlPlaneApplication(r.ProtectedRealm, r.ProtectedClientIDs, &app)
 	if protectedApplication && !app.DeletionTimestamp.IsZero() {
 		return r.releaseProtectedApplication(ctx, &app)
 	}
 	if mode == ModeManage {
-		patch := client.MergeFrom(app.DeepCopy())
-		if protectedApplication && (app.Name != app.Spec.ClientID || !isProtectedControlPlaneClient(r.ProtectedRealm, r.ProtectedClientIDs, app.Spec.RealmRef, app.Name)) {
-			message := fmt.Sprintf("protected control-plane client %q must be owned by the canonical HankoApplication of the same name", app.Spec.ClientID)
-			return r.recordApplicationConflict(ctx, &app, patch, "ProtectedClientOwner", message)
-		}
-		if err := validateApplicationAuthorityRoles(&app, r.ProtectedRealm); err != nil {
-			if !app.DeletionTimestamp.IsZero() {
-				return r.releaseConflictingApplication(ctx, &app, err.Error())
-			}
-			return r.recordApplicationConflict(ctx, &app, patch, "ReservedAuthorityRole", err.Error())
-		}
-		if err := validateApplicationEffectiveAuthorityRoles(ctx, &app, r.ProtectedRealm, r.ProtectedClientIDs, kc); err != nil {
-			if !app.DeletionTimestamp.IsZero() {
-				if isReservedAuthorityRoleViolation(err) {
-					return r.releaseConflictingApplication(ctx, &app, err.Error())
-				}
-				return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify application authority roles before deletion: %w", err)
-			}
-			if isReservedAuthorityRoleViolation(err) {
-				return r.recordApplicationConflict(ctx, &app, patch, "ReservedAuthorityRole", err.Error())
-			}
-			app.Status.Phase = "Error"
-			app.Status.ObservedGeneration = app.Generation
-			markRuntimePending(&app, "ApplicationNotReady")
-			setCondition(&app.Status.Conditions, "Synced", metav1.ConditionFalse, "AuthorityRoleLookupFailed", err.Error())
-			if patchErr := r.Status().Patch(ctx, &app, patch); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify application authority roles: %w", err)
-		}
-		reason, ownershipConflict, err := r.applicationOwnershipConflict(ctx, &app, kc)
-		if err != nil {
-			return r.applicationContractError(ctx, &app, patch, nil, nil, err)
-		}
-		if ownershipConflict != "" {
-			if !app.DeletionTimestamp.IsZero() {
-				return r.releaseConflictingApplication(ctx, &app, ownershipConflict)
-			}
-			return r.recordApplicationConflict(ctx, &app, patch, reason, ownershipConflict)
+		if handled, result, err := r.checkManagedApplicationOwnership(ctx, &app, kc, protectedApplication); handled {
+			return result, err
 		}
 	}
 
-	if mode == ModeManage && app.DeletionTimestamp.IsZero() {
-		handled, result, err := r.reconcileApplicationConflicts(ctx, &app, client.MergeFrom(app.DeepCopy()))
-		if err != nil || handled {
-			return result, err
-		}
+	if handled, result, err := r.guardLiveApplicationConflicts(ctx, &app, mode); handled {
+		return result, err
 	}
 	if handled, result, err := reconcileOwnershipAcquisition(ctx, r.Client, r.OwnershipReader, &app, kc, r.applicationAcquisitionGuard); handled {
 		return result, err
@@ -193,12 +143,27 @@ func (r *HankoApplicationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if !app.DeletionTimestamp.IsZero() {
 		return r.reconcileApplicationDeletion(ctx, &app, kc, mode)
 	}
+	return r.reconcileLiveApplication(ctx, &app, kc, mode)
+}
 
+// guardLiveApplicationConflicts reports a duplicate Manage object before any
+// acquisition is attempted.
+func (r *HankoApplicationReconciler) guardLiveApplicationConflicts(ctx context.Context, app *hankoshv1alpha1.HankoApplication, mode string) (bool, ctrl.Result, error) {
+	if mode != ModeManage || !app.DeletionTimestamp.IsZero() {
+		return false, ctrl.Result{}, nil
+	}
+	handled, result, err := r.reconcileApplicationConflicts(ctx, app, client.MergeFrom(app.DeepCopy()))
+	return err != nil || handled, result, err
+}
+
+// reconcileLiveApplication converges a non-deleting application in Observe or
+// Manage mode.
+func (r *HankoApplicationReconciler) reconcileLiveApplication(ctx context.Context, app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client, mode string) (ctrl.Result, error) {
 	// ── Ensure finalizer is registered (Manage only — Observe must never gain
 	// the destructive finalizer, even implicitly) ────────────────────────────
-	if mode == ModeManage && !controllerutil.ContainsFinalizer(&app, finalizerName) {
-		controllerutil.AddFinalizer(&app, finalizerName)
-		if err := r.Update(ctx, &app); err != nil {
+	if mode == ModeManage && !controllerutil.ContainsFinalizer(app, finalizerName) {
+		controllerutil.AddFinalizer(app, finalizerName)
+		if err := r.Update(ctx, app); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add finalizer: %w", err)
 		}
 	}
@@ -208,7 +173,7 @@ func (r *HankoApplicationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// ── Conflict guard: two Manage objects must never both write the same
 	// (realmRef, clientID). No Keycloak mutation call is made while conflicting. ─
 	if mode == ModeManage {
-		handled, result, err := r.reconcileApplicationConflicts(ctx, &app, patch)
+		handled, result, err := r.reconcileApplicationConflicts(ctx, app, patch)
 		if err != nil || handled {
 			return result, err
 		}
@@ -216,17 +181,101 @@ func (r *HankoApplicationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	// ── Observe mode: read-only status reporting, no writes, no secret reads ──
 	if mode == ModeObserve {
-		if len(app.Spec.ClientSecretProjections) != 0 {
-			err := fmt.Errorf("client secret projections require Manage mode for %q", app.Spec.ClientID)
-			app.Status.Phase = "Error"
-			app.Status.ObservedGeneration = app.Generation
-			setCondition(&app.Status.Conditions, "SecretProjections", metav1.ConditionFalse, "Invalid", err.Error())
-			_ = r.Status().Patch(ctx, &app, patch)
-			return ctrl.Result{RequeueAfter: requeueOnError}, err
-		}
-		return r.reconcileObserve(ctx, &app, kc, patch)
+		return r.reconcileObserveApplication(ctx, app, kc, patch)
 	}
-	return r.reconcileManagedApplication(ctx, &app, kc, patch)
+	return r.reconcileManagedApplication(ctx, app, kc, patch)
+}
+
+// checkApplicationRuntimeState stops reconciliation while runtime bindings are
+// inconsistent with the mode and rejects an invalid protocol declaration.
+func (r *HankoApplicationReconciler) checkApplicationRuntimeState(ctx context.Context, app *hankoshv1alpha1.HankoApplication, mode string) (bool, ctrl.Result, error) {
+	if mode == ModeObserve && app.Annotations[applicationbinding.JournalAnnotation] != "" {
+		result, err := r.runtimeCleanupFailure(ctx, app, &applicationbinding.Failure{Reason: "CleanupConflict"})
+		return true, result, err
+	}
+	if !app.DeletionTimestamp.IsZero() && mode == ModeManage && app.Annotations[applicationbinding.JournalAnnotation] != "" {
+		if err := r.cleanupRuntimeApplication(ctx, app); err != nil {
+			result, failureErr := r.runtimeCleanupFailure(ctx, app, err)
+			return true, result, failureErr
+		}
+	}
+	if app.DeletionTimestamp.IsZero() {
+		if err := validateApplicationProtocol(app); err != nil {
+			result, contractErr := r.applicationContractError(ctx, app, client.MergeFrom(app.DeepCopy()), nil, nil, err)
+			return true, result, contractErr
+		}
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// checkManagedApplicationOwnership verifies, for a Manage object, that the
+// client is not protected, reserved or owned by another object.
+func (r *HankoApplicationReconciler) checkManagedApplicationOwnership(ctx context.Context, app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client, protectedApplication bool) (bool, ctrl.Result, error) {
+	patch := client.MergeFrom(app.DeepCopy())
+	if protectedApplication && (app.Name != app.Spec.ClientID || !isProtectedControlPlaneClient(r.ProtectedRealm, r.ProtectedClientIDs, app.Spec.RealmRef, app.Name)) {
+		message := fmt.Sprintf("protected control-plane client %q must be owned by the canonical HankoApplication of the same name", app.Spec.ClientID)
+		result, err := r.recordApplicationConflict(ctx, app, patch, "ProtectedClientOwner", message)
+		return true, result, err
+	}
+	if err := validateApplicationAuthorityRoles(app, r.ProtectedRealm); err != nil {
+		if !app.DeletionTimestamp.IsZero() {
+			result, releaseErr := r.releaseConflictingApplication(ctx, app, err.Error())
+			return true, result, releaseErr
+		}
+		result, conflictErr := r.recordApplicationConflict(ctx, app, patch, "ReservedAuthorityRole", err.Error())
+		return true, result, conflictErr
+	}
+	if err := validateApplicationEffectiveAuthorityRoles(ctx, app, r.ProtectedRealm, r.ProtectedClientIDs, kc); err != nil {
+		result, resultErr := r.recordApplicationEffectiveAuthorityFailure(ctx, app, patch, err)
+		return true, result, resultErr
+	}
+	reason, ownershipConflict, err := r.applicationOwnershipConflict(ctx, app, kc)
+	if err != nil {
+		result, contractErr := r.applicationContractError(ctx, app, patch, nil, nil, err)
+		return true, result, contractErr
+	}
+	if ownershipConflict != "" {
+		if !app.DeletionTimestamp.IsZero() {
+			result, releaseErr := r.releaseConflictingApplication(ctx, app, ownershipConflict)
+			return true, result, releaseErr
+		}
+		result, conflictErr := r.recordApplicationConflict(ctx, app, patch, reason, ownershipConflict)
+		return true, result, conflictErr
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (r *HankoApplicationReconciler) recordApplicationEffectiveAuthorityFailure(ctx context.Context, app *hankoshv1alpha1.HankoApplication, patch client.Patch, err error) (ctrl.Result, error) {
+	if !app.DeletionTimestamp.IsZero() {
+		if isReservedAuthorityRoleViolation(err) {
+			return r.releaseConflictingApplication(ctx, app, err.Error())
+		}
+		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify application authority roles before deletion: %w", err)
+	}
+	if isReservedAuthorityRoleViolation(err) {
+		return r.recordApplicationConflict(ctx, app, patch, "ReservedAuthorityRole", err.Error())
+	}
+	app.Status.Phase = "Error"
+	app.Status.ObservedGeneration = app.Generation
+	markRuntimePending(app, "ApplicationNotReady")
+	setCondition(&app.Status.Conditions, "Synced", metav1.ConditionFalse, "AuthorityRoleLookupFailed", err.Error())
+	if patchErr := r.Status().Patch(ctx, app, patch); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("verify application authority roles: %w", err)
+}
+
+// reconcileObserveApplication reports the provider state read-only.
+func (r *HankoApplicationReconciler) reconcileObserveApplication(ctx context.Context, app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client, patch client.Patch) (ctrl.Result, error) {
+	if len(app.Spec.ClientSecretProjections) != 0 {
+		err := fmt.Errorf("client secret projections require Manage mode for %q", app.Spec.ClientID)
+		app.Status.Phase = "Error"
+		app.Status.ObservedGeneration = app.Generation
+		setCondition(&app.Status.Conditions, "SecretProjections", metav1.ConditionFalse, "Invalid", err.Error())
+		_ = r.Status().Patch(ctx, app, patch)
+		return ctrl.Result{RequeueAfter: requeueOnError}, err
+	}
+	return r.reconcileObserve(ctx, app, kc, patch)
 }
 
 func isProtectedControlPlaneApplication(protectedRealm string, protectedClientIDs []string, app *hankoshv1alpha1.HankoApplication) bool {
@@ -315,18 +364,9 @@ func (r *HankoApplicationReconciler) reconcileApplicationDeletion(ctx context.Co
 	if !controllerutil.ContainsFinalizer(app, finalizerName) {
 		return ctrl.Result{}, nil
 	}
-	if mode == ModeManage {
-		preserve, err := acquiredProviderReceipt(ctx, kc, app)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if preserve {
-			if !explicitLeafManage(app) {
-				mode = ModeObserve
-			} else if err := kc.CheckAdoptedClientCleanup(ctx, app.Spec.RealmRef, app.Spec.ClientID, "HankoApplication", string(app.UID)); err != nil {
-				return adoptedCleanupConflict(ctx, r.Client, app)
-			}
-		}
+	mode, handled, result, err := r.applicationDeletionMode(ctx, app, kc, mode)
+	if handled {
+		return result, err
 	}
 	reader := r.OwnershipReader
 	if reader == nil {
@@ -337,27 +377,8 @@ func (r *HankoApplicationReconciler) reconcileApplicationDeletion(ctx context.Co
 	}
 	logger := log.FromContext(ctx)
 	if mode == ModeManage {
-		plan, err := applicationDeletionPlan(app)
-		if err != nil {
-			return ctrl.Result{RequeueAfter: requeueOnError}, err
-		}
-		driver := applications.NewKeycloakDriver(kc)
-		state, err := driver.CheckOwned(ctx, plan)
-		if err != nil {
-			return ctrl.Result{RequeueAfter: requeueOnError}, err
-		}
-		if state.Present && !state.Owned {
-			return r.releaseConflictingApplication(ctx, app, "provider UID ownership does not authorize deletion")
-		}
-		if err := r.cleanupSecretProjections(ctx, app); err != nil {
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("delete client secret projections: %w", err)
-		}
-		if err := r.cleanupApplicationMappings(ctx, app, kc); err != nil {
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("delete application mappers: %w", err)
-		}
-		logger.Info("deleting Keycloak client", "clientID", app.Spec.ClientID)
-		if err := driver.DeleteOwned(ctx, plan); err != nil {
-			return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("delete client %q from keycloak: %w", app.Spec.ClientID, err)
+		if handled, result, err := r.deleteManagedApplicationClient(ctx, app, kc); handled {
+			return result, err
 		}
 	} else {
 		logger.Info("Observe mode: dropping legacy finalizer without deleting Keycloak client", "clientID", app.Spec.ClientID)
@@ -368,6 +389,56 @@ func (r *HankoApplicationReconciler) reconcileApplicationDeletion(ctx context.Co
 	}
 	logger.Info("finalizer removed", "clientID", app.Spec.ClientID, "mode", mode)
 	return ctrl.Result{}, nil
+}
+
+// applicationDeletionMode downgrades deletion of an acquired provider client
+// to Observe unless the leaf explicitly manages it.
+func (r *HankoApplicationReconciler) applicationDeletionMode(ctx context.Context, app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client, mode string) (string, bool, ctrl.Result, error) {
+	if mode != ModeManage {
+		return mode, false, ctrl.Result{}, nil
+	}
+	preserve, err := acquiredProviderReceipt(ctx, kc, app)
+	if err != nil {
+		return mode, true, ctrl.Result{}, err
+	}
+	if preserve {
+		if !explicitLeafManage(app) {
+			mode = ModeObserve
+		} else if err := kc.CheckAdoptedClientCleanup(ctx, app.Spec.RealmRef, app.Spec.ClientID, "HankoApplication", string(app.UID)); err != nil {
+			result, conflictErr := adoptedCleanupConflict(ctx, r.Client, app)
+			return mode, true, result, conflictErr
+		}
+	}
+	return mode, false, ctrl.Result{}, nil
+}
+
+// deleteManagedApplicationClient removes the projections, mappers and the
+// provider client owned by the application.
+func (r *HankoApplicationReconciler) deleteManagedApplicationClient(ctx context.Context, app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client) (bool, ctrl.Result, error) {
+	plan, err := applicationDeletionPlan(app)
+	if err != nil {
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, err
+	}
+	driver := applications.NewKeycloakDriver(kc)
+	state, err := driver.CheckOwned(ctx, plan)
+	if err != nil {
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, err
+	}
+	if state.Present && !state.Owned {
+		result, releaseErr := r.releaseConflictingApplication(ctx, app, "provider UID ownership does not authorize deletion")
+		return true, result, releaseErr
+	}
+	if err := r.cleanupSecretProjections(ctx, app); err != nil {
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("delete client secret projections: %w", err)
+	}
+	if err := r.cleanupApplicationMappings(ctx, app, kc); err != nil {
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("delete application mappers: %w", err)
+	}
+	log.FromContext(ctx).Info("deleting Keycloak client", "clientID", app.Spec.ClientID)
+	if err := driver.DeleteOwned(ctx, plan); err != nil {
+		return true, ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("delete client %q from keycloak: %w", app.Spec.ClientID, err)
+	}
+	return false, ctrl.Result{}, nil
 }
 
 func (r *HankoApplicationReconciler) reconcileApplicationConflicts(ctx context.Context, app *hankoshv1alpha1.HankoApplication, patch client.Patch) (bool, ctrl.Result, error) {
@@ -387,24 +458,52 @@ func (r *HankoApplicationReconciler) reconcileApplicationConflicts(ctx context.C
 
 func (r *HankoApplicationReconciler) applicationOwnershipConflict(ctx context.Context, app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client) (string, string, error) {
 	clientID := strings.TrimSpace(app.Spec.ClientID)
-	if keycloakInternalClients[clientID] {
-		return "ReservedClient", fmt.Sprintf("client %q is a built-in Keycloak client and cannot be governed by HankoApplication", app.Spec.ClientID), nil
-	}
-	if kc != nil {
-		credentialClientID := strings.TrimSpace(kc.CredentialClientID())
-		if credentialClientID != "" && clientID == credentialClientID {
-			return "ReservedClient", fmt.Sprintf("client %q authorizes this operator and cannot be governed by HankoApplication", app.Spec.ClientID), nil
-		}
+	if reason, message, reserved := reservedApplicationClient(app, kc, clientID); reserved {
+		return reason, message, nil
 	}
 
 	reader := client.Reader(r.Client)
 	if r.OwnershipReader != nil {
 		reader = r.OwnershipReader
 	}
+	candidates, err := r.applicationOwnershipCandidates(ctx, reader, app, clientID)
+	if err != nil {
+		return "", "", err
+	}
+
+	winner := clientOwnershipWinner(candidates)
+	if winner.kind == "HankoApplication" && winner.name == app.Name {
+		return "", "", nil
+	}
+	reason := "CrossKindOwnershipConflict"
+	if winner.kind == "HankoApplication" {
+		reason = "DuplicateManager"
+	}
+	return reason, fmt.Sprintf("%s %q is the deterministic owner of realm %q client %q", winner.kind, winner.name, app.Spec.RealmRef, app.Spec.ClientID), nil
+}
+
+// reservedApplicationClient reports a client the operator itself relies on,
+// which no HankoApplication may govern.
+func reservedApplicationClient(app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client, clientID string) (string, string, bool) {
+	if keycloakInternalClients[clientID] {
+		return "ReservedClient", fmt.Sprintf("client %q is a built-in Keycloak client and cannot be governed by HankoApplication", app.Spec.ClientID), true
+	}
+	if kc != nil {
+		credentialClientID := strings.TrimSpace(kc.CredentialClientID())
+		if credentialClientID != "" && clientID == credentialClientID {
+			return "ReservedClient", fmt.Sprintf("client %q authorizes this operator and cannot be governed by HankoApplication", app.Spec.ClientID), true
+		}
+	}
+	return "", "", false
+}
+
+// applicationOwnershipCandidates lists every object that claims the realm
+// client of the application.
+func (r *HankoApplicationReconciler) applicationOwnershipCandidates(ctx context.Context, reader client.Reader, app *hankoshv1alpha1.HankoApplication, clientID string) ([]clientOwnershipCandidate, error) {
 	candidates := []clientOwnershipCandidate{newClientOwnershipCandidate("HankoApplication", app)}
 	var applications hankoshv1alpha1.HankoApplicationList
 	if err := reader.List(ctx, &applications, ownershipCandidatesInRealm(app.Namespace, app.Spec.RealmRef)); err != nil {
-		return "", "", fmt.Errorf("list HankoApplication ownership candidates: %w", err)
+		return nil, fmt.Errorf("list HankoApplication ownership candidates: %w", err)
 	}
 	for i := range applications.Items {
 		other := &applications.Items[i]
@@ -416,7 +515,7 @@ func (r *HankoApplicationReconciler) applicationOwnershipConflict(ctx context.Co
 
 	var accounts hankoshv1alpha1.HankoServiceAccountList
 	if err := reader.List(ctx, &accounts, ownershipCandidatesInRealm(app.Namespace, app.Spec.RealmRef)); err != nil {
-		return "", "", fmt.Errorf("list HankoServiceAccount ownership candidates: %w", err)
+		return nil, fmt.Errorf("list HankoServiceAccount ownership candidates: %w", err)
 	}
 	// Fleet-authority clients are application-owned by definition. The service
 	// account reconciler rejects them, so a stale or legacy HSA must not displace
@@ -431,16 +530,7 @@ func (r *HankoApplicationReconciler) applicationOwnershipConflict(ctx context.Co
 			candidates = append(candidates, newClientOwnershipCandidate("HankoServiceAccount", account))
 		}
 	}
-
-	winner := clientOwnershipWinner(candidates)
-	if winner.kind == "HankoApplication" && winner.name == app.Name {
-		return "", "", nil
-	}
-	reason := "CrossKindOwnershipConflict"
-	if winner.kind == "HankoApplication" {
-		reason = "DuplicateManager"
-	}
-	return reason, fmt.Sprintf("%s %q is the deterministic owner of realm %q client %q", winner.kind, winner.name, app.Spec.RealmRef, app.Spec.ClientID), nil
+	return candidates, nil
 }
 
 func (r *HankoApplicationReconciler) releaseConflictingApplication(ctx context.Context, app *hankoshv1alpha1.HankoApplication, message string) (ctrl.Result, error) {
@@ -780,10 +870,7 @@ func (r *HankoApplicationReconciler) reconcileIdentityMappings(ctx context.Conte
 		return err
 	}
 	previousMappings := append([]hankoshv1alpha1.ManagedIdentityMappingReference(nil), app.Status.ManagedIdentityMappings...)
-	roleNames := make(map[string]struct{}, len(app.Spec.Roles))
-	for _, role := range app.Spec.Roles {
-		roleNames[role.Name] = struct{}{}
-	}
+	roleNames := declaredApplicationRoleNames(app)
 	seen := make(map[string]struct{}, len(app.Spec.IdentityMappings))
 	managed := make([]hankoshv1alpha1.ManagedIdentityMappingReference, 0, len(app.Spec.IdentityMappings))
 	for _, mapping := range app.Spec.IdentityMappings {
@@ -793,28 +880,17 @@ func (r *HankoApplicationReconciler) reconcileIdentityMappings(ctx context.Conte
 			mapperStatus.IdentityProvider = mapping.IdentityProvider
 		}
 		if _, duplicate := seen[mapping.Name]; duplicate {
-			err := fmt.Errorf("duplicate identity mapping name %q", mapping.Name)
-			setMapperCondition(&mapperStatus.Conditions, app.Generation, metav1.ConditionFalse, "Invalid", err.Error())
-			managed = append(managed, mapperStatus)
-			app.Status.ManagedIdentityMappings = checkpointIdentityMappings(managed, previousMappings)
-			return err
+			return failIdentityMapping(app, managed, previousMappings, mapperStatus, "Invalid", fmt.Errorf("duplicate identity mapping name %q", mapping.Name))
 		}
 		seen[mapping.Name] = struct{}{}
 		desired, err := identityProviderMapperForApplication(app, mapping, roleNames)
 		if err != nil {
-			setMapperCondition(&mapperStatus.Conditions, app.Generation, metav1.ConditionFalse, "Invalid", err.Error())
-			managed = append(managed, mapperStatus)
-			app.Status.ManagedIdentityMappings = checkpointIdentityMappings(managed, previousMappings)
-			return err
+			return failIdentityMapping(app, managed, previousMappings, mapperStatus, "Invalid", err)
 		}
 		desired.Config[applications.OwnerAttribute] = string(app.UID)
 		actual, err := kc.EnsureIdentityProviderMapper(ctx, app.Spec.RealmRef, desired)
 		if err != nil {
-			err = fmt.Errorf("ensure identity mapping %q: %w", mapping.Name, err)
-			setMapperCondition(&mapperStatus.Conditions, app.Generation, metav1.ConditionFalse, "EnsureFailed", err.Error())
-			managed = append(managed, mapperStatus)
-			app.Status.ManagedIdentityMappings = checkpointIdentityMappings(managed, previousMappings)
-			return err
+			return failIdentityMapping(app, managed, previousMappings, mapperStatus, "EnsureFailed", fmt.Errorf("ensure identity mapping %q: %w", mapping.Name, err))
 		}
 		mapperStatus.Name = mapping.Name
 		mapperStatus.IdentityProvider = mapping.IdentityProvider
@@ -826,20 +902,40 @@ func (r *HankoApplicationReconciler) reconcileIdentityMappings(ctx context.Conte
 		// on error, allowing the finalizer to clean up partial progress.
 		app.Status.ManagedIdentityMappings = checkpointIdentityMappings(managed, previousMappings)
 	}
+	if err := deleteStaleIdentityMappings(ctx, app, kc, managed, previousMappings); err != nil {
+		return err
+	}
+	app.Status.ManagedIdentityMappings = managed
+	return nil
+}
+
+func declaredApplicationRoleNames(app *hankoshv1alpha1.HankoApplication) map[string]struct{} {
+	roleNames := make(map[string]struct{}, len(app.Spec.Roles))
+	for _, role := range app.Spec.Roles {
+		roleNames[role.Name] = struct{}{}
+	}
+	return roleNames
+}
+
+func deleteStaleIdentityMappings(ctx context.Context, app *hankoshv1alpha1.HankoApplication, kc *keycloak.Client, managed, previousMappings []hankoshv1alpha1.ManagedIdentityMappingReference) error {
 	for _, previous := range previousMappings {
 		if currentIdentityMapperID(managed, previous) {
 			continue
 		}
 		if err := deleteOwnedApplicationIdentityMapper(ctx, app, kc, previous.IdentityProvider, previous.KeycloakID); err != nil {
-			err = fmt.Errorf("delete stale identity mapping %q: %w", previous.Name, err)
-			setMapperCondition(&previous.Conditions, app.Generation, metav1.ConditionFalse, "DeleteFailed", err.Error())
-			managed = append(managed, previous)
-			app.Status.ManagedIdentityMappings = checkpointIdentityMappings(managed, previousMappings)
-			return err
+			return failIdentityMapping(app, managed, previousMappings, previous, "DeleteFailed", fmt.Errorf("delete stale identity mapping %q: %w", previous.Name, err))
 		}
 	}
-	app.Status.ManagedIdentityMappings = managed
 	return nil
+}
+
+// failIdentityMapping records a failed identity mapping on its status entry and
+// checkpoints the inventory so partial progress stays represented.
+func failIdentityMapping(app *hankoshv1alpha1.HankoApplication, managed, previous []hankoshv1alpha1.ManagedIdentityMappingReference, status hankoshv1alpha1.ManagedIdentityMappingReference, reason string, err error) error {
+	setMapperCondition(&status.Conditions, app.Generation, metav1.ConditionFalse, reason, err.Error())
+	managed = append(managed, status)
+	app.Status.ManagedIdentityMappings = checkpointIdentityMappings(managed, previous)
+	return err
 }
 
 func identityProviderMapperForApplication(app *hankoshv1alpha1.HankoApplication, mapping hankoshv1alpha1.ApplicationIdentityMapping, roleNames map[string]struct{}) (keycloak.IdentityProviderMapper, error) {
@@ -1043,27 +1139,27 @@ func protocolMapperForClient(ownerNamespace, ownerName string, claim hankoshv1al
 		}
 		return keycloak.ProtocolMapper{
 			Name:           tokenClaimKeycloakName(ownerNamespace, ownerName, claim),
-			Protocol:       "openid-connect",
+			Protocol:       keycloakProtocolOIDC,
 			ProtocolMapper: "oidc-audience-mapper",
 			Config: map[string]string{
-				"included.client.audience":  "",
-				"included.custom.audience":  audience,
-				"id.token.claim":            fmt.Sprintf("%t", boolOrDefault(claim.AddToIDToken, false)),
-				"access.token.claim":        fmt.Sprintf("%t", accessToken),
-				"introspection.token.claim": fmt.Sprintf("%t", boolOrDefault(claim.AddToIntrospection, accessToken)),
+				"included.client.audience":     "",
+				"included.custom.audience":     audience,
+				keycloakMapperIDTokenClaim:     fmt.Sprintf("%t", boolOrDefault(claim.AddToIDToken, false)),
+				keycloakMapperAccessTokenClaim: fmt.Sprintf("%t", accessToken),
+				keycloakMapperIntrospectClaim:  fmt.Sprintf("%t", boolOrDefault(claim.AddToIntrospection, accessToken)),
 			},
 		}, nil
 	}
 	config := map[string]string{
-		"claim.name":                claim.Claim,
-		"jsonType.label":            jsonType,
-		"id.token.claim":            fmt.Sprintf("%t", boolOrDefault(claim.AddToIDToken, true)),
-		"access.token.claim":        fmt.Sprintf("%t", accessToken),
-		"userinfo.token.claim":      fmt.Sprintf("%t", boolOrDefault(claim.AddToUserInfo, true)),
-		"introspection.token.claim": fmt.Sprintf("%t", boolOrDefault(claim.AddToIntrospection, accessToken)),
+		"claim.name":                   claim.Claim,
+		"jsonType.label":               jsonType,
+		keycloakMapperIDTokenClaim:     fmt.Sprintf("%t", boolOrDefault(claim.AddToIDToken, true)),
+		keycloakMapperAccessTokenClaim: fmt.Sprintf("%t", accessToken),
+		keycloakMapperUserInfoClaim:    fmt.Sprintf("%t", boolOrDefault(claim.AddToUserInfo, true)),
+		keycloakMapperIntrospectClaim:  fmt.Sprintf("%t", boolOrDefault(claim.AddToIntrospection, accessToken)),
 	}
 	mapper := keycloak.ProtocolMapper{
-		Name: tokenClaimKeycloakName(ownerNamespace, ownerName, claim), Protocol: "openid-connect", Config: config,
+		Name: tokenClaimKeycloakName(ownerNamespace, ownerName, claim), Protocol: keycloakProtocolOIDC, Config: config,
 	}
 	if claim.UserAttribute != "" {
 		mapper.ProtocolMapper = "oidc-usermodel-attribute-mapper"
@@ -1110,22 +1206,22 @@ func tokenClaimSourceCount(claim hankoshv1alpha1.ApplicationTokenClaim) int {
 
 // realmRoleProtocolMapper builds a Keycloak realm-role user-model mapper that
 // projects the caller's realm roles into a multivalued claim. This is the
-// projection substrate for HKX-09: a member inherits realm roles from their
+// projection substrate for hierarchical organizations: a member inherits realm roles from their
 // organization group and the consuming application reads them from this claim.
 func realmRoleProtocolMapper(ownerNamespace, ownerName string, claim hankoshv1alpha1.ApplicationTokenClaim, jsonType string, accessToken bool) keycloak.ProtocolMapper {
 	return keycloak.ProtocolMapper{
 		Name:           tokenClaimKeycloakName(ownerNamespace, ownerName, claim),
-		Protocol:       "openid-connect",
+		Protocol:       keycloakProtocolOIDC,
 		ProtocolMapper: "oidc-usermodel-realm-role-mapper",
 		Config: map[string]string{
 			"claim.name":                            claim.Claim,
 			"jsonType.label":                        jsonType,
 			"multivalued":                           "true",
 			"usermodel.realmRoleMapping.rolePrefix": claim.RealmRolePrefix,
-			"id.token.claim":                        fmt.Sprintf("%t", boolOrDefault(claim.AddToIDToken, true)),
-			"access.token.claim":                    fmt.Sprintf("%t", accessToken),
-			"userinfo.token.claim":                  fmt.Sprintf("%t", boolOrDefault(claim.AddToUserInfo, true)),
-			"introspection.token.claim":             fmt.Sprintf("%t", boolOrDefault(claim.AddToIntrospection, accessToken)),
+			keycloakMapperIDTokenClaim:              fmt.Sprintf("%t", boolOrDefault(claim.AddToIDToken, true)),
+			keycloakMapperAccessTokenClaim:          fmt.Sprintf("%t", accessToken),
+			keycloakMapperUserInfoClaim:             fmt.Sprintf("%t", boolOrDefault(claim.AddToUserInfo, true)),
+			keycloakMapperIntrospectClaim:           fmt.Sprintf("%t", boolOrDefault(claim.AddToIntrospection, accessToken)),
 		},
 	}
 }

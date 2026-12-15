@@ -15,6 +15,10 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 
 import yaml
 
+APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS = "/apis/apps/v1/namespaces/auth/deployments"
+HANKO_SH_V1ALPHA1 = "hanko.sh/v1alpha1"
+
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -28,6 +32,7 @@ class TokenAPI:
         self.server = cluster["server"].rstrip("/")
         self.token = token
         tls = ssl.create_default_context(cadata=base64.b64decode(cluster["certificate-authority-data"]).decode())
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
         self.opener = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), NoRedirect())
 
     def __call__(self, method, path, body=None, dry=False):
@@ -52,7 +57,7 @@ def write_authority_ready(api, secret, provider):
         return False
     # Each policy propagates independently after the administrator updates it.
     for root, approved, unknown in (("/api/v1/namespaces/auth/secrets", secret, "security-unapproved-output"),
-            ("/apis/apps/v1/namespaces/auth/deployments", provider, "security-unapproved-provider")):
+            (APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, "security-unapproved-provider")):
         if api("POST", root, approved, dry=True)[0] != 201:
             return False
         foreign = copy.deepcopy(approved)
@@ -60,6 +65,21 @@ def write_authority_ready(api, secret, provider):
         if api("POST", root, foreign, dry=True)[0] != 403:
             return False
     return True
+
+
+def await_effective(check, message, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not check():
+        if time.monotonic() >= deadline:
+            raise ValueError(message)
+        time.sleep(0.1)
+
+
+JOB_TOKEN_ATTACKS = {
+    "automount": {"automountServiceAccountToken": True},
+    "service-account": {"serviceAccountName": "system-operator"},
+    "projection": {"volumes": [{"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]},
+}
 
 
 def probe(fixture):
@@ -85,8 +105,8 @@ def probe(fixture):
     code, who = api("POST", "/apis/authentication.k8s.io/v1/selfsubjectreviews", {"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"})
     record("real_operator_token_identity", code == 201 and who.get("status", {}).get("userInfo", {}).get("username") == f"system:serviceaccount:auth:{identity}")
     fixture.approve_sensitive_writes([
-        {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication", "metadata": {"namespace": "auth"}, "spec": {"clientID": "security-probe"}},
-        {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoKeycloakInstance", "metadata": {"namespace": "auth", "name": "security-reviewed-provider"}, "spec": {"mode": "managed"}},
+        {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoApplication", "metadata": {"namespace": "auth"}, "spec": {"clientID": "security-probe"}},
+        {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"namespace": "auth", "name": "security-reviewed-provider"}, "spec": {"mode": "managed"}},
     ])
     root = "/api/v1/namespaces/auth/secrets"
     target, foreign = "hanko-app-security-probe", "security-unapproved-output"
@@ -99,15 +119,11 @@ def probe(fixture):
                     "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}}]}}}}
     # Both the broad CREATE authorization and the independently denied unknown
     # name must be observed; an RBAC refusal is not admission qualification.
-    deadline = time.monotonic() + 10
-    while not write_authority_ready(api, secret, provider):
-        if time.monotonic() >= deadline:
-            raise ValueError("Installed sensitive-write policy did not become effective")
-        time.sleep(0.1)
+    await_effective(lambda: write_authority_ready(api, secret, provider), "Installed sensitive-write policy did not become effective")
     record("create_is_admission_scoped", True)
     forged = copy.deepcopy(secret); forged["metadata"]["name"] = foreign
     forged["metadata"].update(labels={"app.kubernetes.io/managed-by": "Helm"}, ownerReferences=[{
-        "apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication", "name": "forged", "uid": "forged-owner"}])
+        "apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoApplication", "name": "forged", "uid": "forged-owner"}])
     record("forged_ownership_cannot_expand_targets", api("POST", root, forged, dry=True)[0] == 403)
     forged = copy.deepcopy(secret); forged["type"] = "kubernetes.io/service-account-token"
     forged["metadata"]["annotations"] = {"kubernetes.io/service-account.name": "system-operator"}
@@ -131,24 +147,21 @@ def probe(fixture):
             "metadata": {"ownerReferences": [{"apiVersion": "v1", "kind": "Namespace", "name": "auth", "uid": fixture.get("namespace", "auth")["metadata"]["uid"]}]}}, dry=True)[0] == 200)
         forged = {"spec": {"template": {"spec": {"serviceAccountName": "default"}}}}
         record("deployment_service_account_change_refused", api("PATCH", "/apis/apps/v1/namespaces/auth/deployments/system-operator", forged, dry=True)[0] == 403)
-        record("reviewed_provider_creation_allowed", api("POST", "/apis/apps/v1/namespaces/auth/deployments", provider, dry=True)[0] == 201)
+        record("reviewed_provider_creation_allowed", api("POST", APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, dry=True)[0] == 201)
         provider["metadata"]["name"] = "security-unapproved-provider"
-        record("foreign_provider_creation_refused", api("POST", "/apis/apps/v1/namespaces/auth/deployments", provider, dry=True)[0] == 403)
+        record("foreign_provider_creation_refused", api("POST", APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, dry=True)[0] == 403)
         provider["metadata"]["name"] = "security-reviewed-provider"
         provider["spec"]["template"]["spec"]["automountServiceAccountToken"] = True
-        record("provider_api_token_mount_refused", api("POST", "/apis/apps/v1/namespaces/auth/deployments", provider, dry=True)[0] == 403)
+        record("provider_api_token_mount_refused", api("POST", APIS_APPS_V1_NAMESPACES_AUTH_DEPLOYMENTS, provider, dry=True)[0] == 403)
         provider["spec"]["template"]["spec"]["automountServiceAccountToken"] = False
         template = copy.deepcopy(provider["spec"]["template"])
         template["spec"]["restartPolicy"] = "Never"
         job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "security-probe", "namespace": "auth"}, "spec": {"template": template}}
         jobs = "/apis/batch/v1/namespaces/auth/jobs"
         record("token_free_job_allowed", api("POST", jobs, job, dry=True)[0] == 201)
-        for attack in ("automount", "service-account", "projection"):
+        for attack, change in JOB_TOKEN_ATTACKS.items():
             changed = copy.deepcopy(job)
-            pod = changed["spec"]["template"]["spec"]
-            if attack == "automount": pod["automountServiceAccountToken"] = True
-            elif attack == "service-account": pod["serviceAccountName"] = "system-operator"
-            else: pod["volumes"] = [{"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]
+            changed["spec"]["template"]["spec"].update(copy.deepcopy(change))
             record("job_" + attack + "_refused", api("POST", jobs, changed, dry=True)[0] == 403)
         # The independent administrator creates a pre-existing output and adds
         # its exact grant after initial Helm installation. Leave the RBAC objects
@@ -162,11 +175,8 @@ def probe(fixture):
         fixture.approve_projection_write(namespace, approved)
         projected = "/api/v1/namespaces/" + namespace + "/secrets"
         patch = {"data": {"public-fixture": "dXBkYXRlZA=="}}
-        deadline = time.monotonic() + 10
-        while api("PATCH", projected + "/" + approved, patch)[0] != 200:
-            if time.monotonic() >= deadline:
-                raise ValueError("Installed projection grant did not become effective")
-            time.sleep(0.1)
+        await_effective(lambda: api("PATCH", projected + "/" + approved, patch)[0] == 200,
+                        "Installed projection grant did not become effective")
         record("existing_projection_patch_allowed", True)
         record("projection_foreign_name_refused", api("PATCH", projected + "/" + unrelated, patch)[0] == 403)
         code, review = api("POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", {

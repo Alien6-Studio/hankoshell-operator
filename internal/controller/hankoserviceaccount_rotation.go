@@ -75,105 +75,36 @@ func (r *HankoServiceAccountReconciler) durableServiceAccountRotation(ctx contex
 	if reader == nil {
 		reader = r.Client
 	}
-	var current api.HankoServiceAccount
-	if reader.Get(ctx, client.ObjectKeyFromObject(sa), &current) != nil || current.UID != sa.UID {
-		return keycloak.ErrApplicationPrecondition
+	j, err := loadServiceAccountRotationJournal(ctx, reader, sa, kc)
+	if err != nil {
+		return err
 	}
-	var j serviceAccountRotationJournal
-	if value := current.Annotations[saRotationJournalKey]; value != "" {
-		if workloadauth.Decode(value, &j) != nil || j.Schema != saRotationSchema || j.OwnerUID != string(sa.UID) || j.Source != kc.BaseURL() || (j.Step != "Prepared" && j.Step != "OutputPrepared" && j.Step != "Committed") {
-			return keycloak.ErrApplicationPrecondition
-		}
-		at, err := time.Parse(time.RFC3339Nano, j.RotatedAt)
-		if err != nil {
-			return keycloak.ErrApplicationPrecondition
-		}
-		if j.Step == "Committed" {
-			recovered := metav1.NewTime(at)
-			if sa.Status.LastRotated == nil || sa.Status.LastRotated.Before(&recovered) {
-				sa.Status.LastRotated = &recovered
-			}
-		}
+	j, skip, err := planServiceAccountRotation(sa, p, now, j)
+	if err != nil || skip {
+		return err
 	}
-	if j.Step == "Committed" || j.Step == "" {
-		if p == nil || !p.Enabled || !serviceAccountRotationDue(sa, p, now) {
-			setServiceAccountNextRotation(sa, p)
-			return nil
-		}
-		j = serviceAccountRotationJournal{}
-	} else if j.Generation != sa.Generation || authenticationMode(sa) != "Secret" || p == nil || !p.Enabled {
-		return keycloak.ErrApplicationPrecondition
-	}
-	if r.validateServiceAccountExecution(ctx, sa, kc, true) != nil {
-		return keycloak.ErrApplicationPrecondition
-	}
-	native, err := kc.GetApplication(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
-	if err != nil || native == nil {
-		return keycloak.ErrApplicationPrecondition
-	}
-	var secret corev1.Secret
-	key := client.ObjectKey{Namespace: sa.Namespace, Name: saSecretName(sa.Spec.ClientID)}
-	if reader.Get(ctx, key, &secret) != nil || !metav1.IsControlledBy(&secret, sa) || !secret.DeletionTimestamp.IsZero() || canonicalServiceAccountSecret(&secret) == "" {
-		return keycloak.ErrApplicationPrecondition
+	clientUUID, secret, key, err := r.readRotationTargets(ctx, reader, sa, kc)
+	if err != nil {
+		return err
 	}
 	if j.Schema == "" {
-		j = serviceAccountRotationJournal{Schema: saRotationSchema, OwnerUID: string(sa.UID), Generation: sa.Generation, ClientUUID: native.ID, Source: kc.BaseURL(), SecretUID: string(secret.UID), RequestID: workloadauth.Hash("rotation-request", struct{ UID, ClientID, At string }{string(sa.UID), native.ID, now.UTC().Format(time.RFC3339Nano)}), RotatedAt: now.UTC().Format(time.RFC3339Nano), Step: "Prepared"}
+		j = newServiceAccountRotationJournal(sa, kc, clientUUID, &secret, now)
 		if err := r.saveServiceAccountRotation(ctx, sa, kc, j); err != nil {
 			return err
 		}
 	}
-	if native.ID != j.ClientUUID || string(secret.UID) != j.SecretUID {
+	if clientUUID != j.ClientUUID || string(secret.UID) != j.SecretUID {
 		return keycloak.ErrApplicationPrecondition
 	}
 	if secret.Annotations[saRotationOutputKey] != j.RequestID {
-		old := canonicalServiceAccountSecret(&secret)
-		if !j.Attempted {
-			// Persist intent before the non-idempotent native rotation.
-			j.Attempted = true
-			if err := r.saveServiceAccountRotation(ctx, sa, kc, j); err != nil {
-				return err
-			}
-			_, _ = kc.RotateServiceAccountSecretIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID))
-		}
-		value, err := kc.GetServiceAccountSecretIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID))
-		if err != nil {
-			return keycloak.ErrApplicationPrecondition
-		}
-		if value == "" || value == old {
-			return keycloak.ErrApplicationPrecondition
-		}
-		if r.validateServiceAccountExecution(ctx, sa, kc, true) != nil {
-			return keycloak.ErrApplicationPrecondition
-		}
-		patch := client.MergeFromWithOptions(secret.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		secret.Data = maps.Clone(secret.Data)
-		if secret.Data == nil {
-			secret.Data = map[string][]byte{}
-		}
-		secret.Data["client_secret"] = []byte(value)
-		secret.StringData = nil
-		secret.Annotations = maps.Clone(secret.Annotations)
-		if secret.Annotations == nil {
-			secret.Annotations = map[string]string{}
-		}
-		secret.Annotations[saRotationOutputKey] = j.RequestID
-		_ = r.Patch(ctx, &secret, patch)
-	}
-	if reader.Get(ctx, key, &secret) != nil || !metav1.IsControlledBy(&secret, sa) || string(secret.UID) != j.SecretUID || secret.Annotations[saRotationOutputKey] != j.RequestID || canonicalServiceAccountSecret(&secret) == "" {
-		return keycloak.ErrApplicationPrecondition
-	}
-	value, err := kc.GetServiceAccountSecretIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID))
-	if err != nil || value != canonicalServiceAccountSecret(&secret) {
-		return keycloak.ErrApplicationPrecondition
-	}
-	if j.Step == "Prepared" {
-		j.Step = "OutputPrepared"
-		if err := r.saveServiceAccountRotation(ctx, sa, kc, j); err != nil {
+		if err := r.rotateServiceAccountOutput(ctx, sa, kc, &j, &secret); err != nil {
 			return err
 		}
 	}
-	j.Step = "Committed"
-	if err := r.saveServiceAccountRotation(ctx, sa, kc, j); err != nil {
+	if err := confirmRotatedServiceAccountOutput(ctx, reader, sa, kc, key, &j, &secret); err != nil {
+		return err
+	}
+	if err := r.commitServiceAccountRotation(ctx, sa, kc, &j); err != nil {
 		return err
 	}
 	at, _ := time.Parse(time.RFC3339Nano, j.RotatedAt)
@@ -181,4 +112,139 @@ func (r *HankoServiceAccountReconciler) durableServiceAccountRotation(ctx contex
 	setServiceAccountSecretStatus(sa, &rotated)
 	setServiceAccountNextRotation(sa, p)
 	return nil
+}
+
+// readRotationTargets validates the execution context and reads the native
+// client identifier and the owned output secret.
+func (r *HankoServiceAccountReconciler) readRotationTargets(ctx context.Context, reader client.Reader, sa *api.HankoServiceAccount, kc *keycloak.Client) (string, corev1.Secret, client.ObjectKey, error) {
+	var secret corev1.Secret
+	key := client.ObjectKey{Namespace: sa.Namespace, Name: saSecretName(sa.Spec.ClientID)}
+	if r.validateServiceAccountExecution(ctx, sa, kc, true) != nil {
+		return "", secret, key, keycloak.ErrApplicationPrecondition
+	}
+	native, err := kc.GetApplication(ctx, sa.Spec.RealmRef, sa.Spec.ClientID)
+	if err != nil || native == nil {
+		return "", secret, key, keycloak.ErrApplicationPrecondition
+	}
+	if reader.Get(ctx, key, &secret) != nil || !metav1.IsControlledBy(&secret, sa) || !secret.DeletionTimestamp.IsZero() || canonicalServiceAccountSecret(&secret) == "" {
+		return "", secret, key, keycloak.ErrApplicationPrecondition
+	}
+	return native.ID, secret, key, nil
+}
+
+// planServiceAccountRotation decides whether a rotation must start, resume or
+// be skipped; skip reports that nothing is due.
+func planServiceAccountRotation(sa *api.HankoServiceAccount, p *api.SecretRotationPolicy, now *metav1.Time, j serviceAccountRotationJournal) (serviceAccountRotationJournal, bool, error) {
+	if j.Step == "Committed" || j.Step == "" {
+		if p == nil || !p.Enabled || !serviceAccountRotationDue(sa, p, now) {
+			setServiceAccountNextRotation(sa, p)
+			return j, true, nil
+		}
+		return serviceAccountRotationJournal{}, false, nil
+	}
+	if j.Generation != sa.Generation || authenticationMode(sa) != "Secret" || p == nil || !p.Enabled {
+		return j, false, keycloak.ErrApplicationPrecondition
+	}
+	return j, false, nil
+}
+
+func newServiceAccountRotationJournal(sa *api.HankoServiceAccount, kc *keycloak.Client, clientUUID string, secret *corev1.Secret, now *metav1.Time) serviceAccountRotationJournal {
+	at := now.UTC().Format(time.RFC3339Nano)
+	return serviceAccountRotationJournal{Schema: saRotationSchema, OwnerUID: string(sa.UID), Generation: sa.Generation, ClientUUID: clientUUID, Source: kc.BaseURL(), SecretUID: string(secret.UID), RequestID: workloadauth.Hash("rotation-request", struct{ UID, ClientID, At string }{string(sa.UID), clientUUID, at}), RotatedAt: at, Step: "Prepared"}
+}
+
+// loadServiceAccountRotationJournal re-reads the account and recovers its
+// persisted rotation journal.
+func loadServiceAccountRotationJournal(ctx context.Context, reader client.Reader, sa *api.HankoServiceAccount, kc *keycloak.Client) (serviceAccountRotationJournal, error) {
+	var current api.HankoServiceAccount
+	if reader.Get(ctx, client.ObjectKeyFromObject(sa), &current) != nil || current.UID != sa.UID {
+		return serviceAccountRotationJournal{}, keycloak.ErrApplicationPrecondition
+	}
+	return recoverServiceAccountRotationJournal(sa, &current, kc)
+}
+
+// recoverServiceAccountRotationJournal decodes the persisted rotation journal
+// and restores the last committed rotation time into the status.
+func recoverServiceAccountRotationJournal(sa, current *api.HankoServiceAccount, kc *keycloak.Client) (serviceAccountRotationJournal, error) {
+	var j serviceAccountRotationJournal
+	value := current.Annotations[saRotationJournalKey]
+	if value == "" {
+		return j, nil
+	}
+	if workloadauth.Decode(value, &j) != nil || j.Schema != saRotationSchema || j.OwnerUID != string(sa.UID) || j.Source != kc.BaseURL() || (j.Step != "Prepared" && j.Step != "OutputPrepared" && j.Step != "Committed") {
+		return j, keycloak.ErrApplicationPrecondition
+	}
+	at, err := time.Parse(time.RFC3339Nano, j.RotatedAt)
+	if err != nil {
+		return j, keycloak.ErrApplicationPrecondition
+	}
+	if j.Step == "Committed" {
+		recovered := metav1.NewTime(at)
+		if sa.Status.LastRotated == nil || sa.Status.LastRotated.Before(&recovered) {
+			sa.Status.LastRotated = &recovered
+		}
+	}
+	return j, nil
+}
+
+// rotateServiceAccountOutput performs the native rotation once, then writes the
+// fresh credential into the owned output secret with an optimistic lock.
+func (r *HankoServiceAccountReconciler) rotateServiceAccountOutput(ctx context.Context, sa *api.HankoServiceAccount, kc *keycloak.Client, j *serviceAccountRotationJournal, secret *corev1.Secret) error {
+	old := canonicalServiceAccountSecret(secret)
+	if !j.Attempted {
+		// Persist intent before the non-idempotent native rotation.
+		j.Attempted = true
+		if err := r.saveServiceAccountRotation(ctx, sa, kc, *j); err != nil {
+			return err
+		}
+		_, _ = kc.RotateServiceAccountSecretIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID))
+	}
+	value, err := kc.GetServiceAccountSecretIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID))
+	if err != nil {
+		return keycloak.ErrApplicationPrecondition
+	}
+	if value == "" || value == old {
+		return keycloak.ErrApplicationPrecondition
+	}
+	if r.validateServiceAccountExecution(ctx, sa, kc, true) != nil {
+		return keycloak.ErrApplicationPrecondition
+	}
+	patch := client.MergeFromWithOptions(secret.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	secret.Data = maps.Clone(secret.Data)
+	if secret.Data == nil {
+		secret.Data = map[string][]byte{}
+	}
+	secret.Data["client_secret"] = []byte(value)
+	secret.StringData = nil
+	secret.Annotations = maps.Clone(secret.Annotations)
+	if secret.Annotations == nil {
+		secret.Annotations = map[string]string{}
+	}
+	secret.Annotations[saRotationOutputKey] = j.RequestID
+	_ = r.Patch(ctx, secret, patch)
+	return nil
+}
+
+// confirmRotatedServiceAccountOutput proves by fresh reads that the output
+// secret carries exactly the credential now held by the native client.
+func confirmRotatedServiceAccountOutput(ctx context.Context, reader client.Reader, sa *api.HankoServiceAccount, kc *keycloak.Client, key client.ObjectKey, j *serviceAccountRotationJournal, secret *corev1.Secret) error {
+	if reader.Get(ctx, key, secret) != nil || !metav1.IsControlledBy(secret, sa) || string(secret.UID) != j.SecretUID || secret.Annotations[saRotationOutputKey] != j.RequestID || canonicalServiceAccountSecret(secret) == "" {
+		return keycloak.ErrApplicationPrecondition
+	}
+	value, err := kc.GetServiceAccountSecretIfOwned(ctx, sa.Spec.RealmRef, sa.Spec.ClientID, string(sa.UID))
+	if err != nil || value != canonicalServiceAccountSecret(secret) {
+		return keycloak.ErrApplicationPrecondition
+	}
+	return nil
+}
+
+func (r *HankoServiceAccountReconciler) commitServiceAccountRotation(ctx context.Context, sa *api.HankoServiceAccount, kc *keycloak.Client, j *serviceAccountRotationJournal) error {
+	if j.Step == "Prepared" {
+		j.Step = "OutputPrepared"
+		if err := r.saveServiceAccountRotation(ctx, sa, kc, *j); err != nil {
+			return err
+		}
+	}
+	j.Step = "Committed"
+	return r.saveServiceAccountRotation(ctx, sa, kc, *j)
 }

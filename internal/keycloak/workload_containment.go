@@ -18,7 +18,7 @@ func FederatedWorkloadOwned(a *Application, uid, alias, subject string) bool {
 		return false
 	}
 	for key := range a.Attributes {
-		if strings.HasPrefix(key, "jwt.credential.") && key != "jwt.credential.issuer" && key != "jwt.credential.sub" || strings.HasPrefix(key, "hanko.sh/workload-") {
+		if strings.HasPrefix(key, "jwt.credential.") && key != jwtIssuerAttribute && key != jwtSubjectAttribute || strings.HasPrefix(key, "hanko.sh/workload-") {
 			return false
 		}
 	}
@@ -26,17 +26,18 @@ func FederatedWorkloadOwned(a *Application, uid, alias, subject string) bool {
 }
 
 func FederatedWorkloadMapping(a *Application, alias, subject string) bool {
-	return a != nil && federatedWorkloadEnvelope(a) && a.Attributes["jwt.credential.issuer"] == alias && a.Attributes["jwt.credential.sub"] == subject
+	return a != nil && federatedWorkloadEnvelope(a) && a.Attributes[jwtIssuerAttribute] == alias && a.Attributes[jwtSubjectAttribute] == subject
 }
 
 func federatedWorkloadEnvelope(a *Application) bool {
-	return a.ID != "" && a.Protocol == "openid-connect" && a.ClientAuthenticatorType == "federated-jwt" && !a.PublicClient && a.ServiceAccountsEnabled && !a.StandardFlowEnabled && !a.DirectAccessGrantsEnabled && !a.ImplicitFlowEnabled && !a.FullScopeAllowed && len(a.RedirectURIs) == 0 && len(a.WebOrigins) == 0
+	return a.ID != "" && a.Protocol == openIDConnectProtocol && a.ClientAuthenticatorType == federatedJWTMethod && !a.PublicClient && a.ServiceAccountsEnabled && !a.StandardFlowEnabled && !a.DirectAccessGrantsEnabled && !a.ImplicitFlowEnabled && !a.FullScopeAllowed && len(a.RedirectURIs) == 0 && len(a.WebOrigins) == 0
 }
 
 // DisableFederatedWorkloadIfOwned only submits an enabled=false partial native
 // update. No credential endpoint, adoption, deletion or automatic reactivation
 // is available through this boundary. Callers recheck local authority around it.
-func (c *Client) DisableFederatedWorkloadIfOwned(ctx context.Context, realm, clientID, uid, alias, subject string, expected *Application, verify func(context.Context) error) error {
+func (c *Client) DisableFederatedWorkloadIfOwned(ctx context.Context, workload FederatedWorkload, expected *Application, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if expected == nil || verify == nil || verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}

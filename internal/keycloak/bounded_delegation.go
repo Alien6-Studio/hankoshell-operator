@@ -77,7 +77,7 @@ func (c *Client) BoundedDelegationCapability(ctx context.Context, realm string) 
 
 func validBoundedCapability(capability BoundedDelegationCapability) bool {
 	return capability.Contract == "bounded-delegation/software-v1" &&
-		slices.Contains([]string{"0.1.0-rc.2", "0.1.0", "0.1.1"}, capability.ExtensionVersion) && capability.Experimental && capability.Enabled && capability.MaxDepth == 4 && capability.MaxTTLSeconds == 600 &&
+		slices.Contains([]string{"0.1.0-rc.2", "0.1.0", "0.1.1", "0.1.2"}, capability.ExtensionVersion) && capability.Experimental && capability.Enabled && capability.MaxDepth == 4 && capability.MaxTTLSeconds == 600 &&
 		keycloakversion.BoundedDelegation(capability.KeycloakVersion)
 }
 
@@ -185,9 +185,9 @@ func validateBoundedDelegationRead(request *http.Request, path string) error {
 		if witness.userID == "" {
 			return errors.New("delegation read lacks a verified service account")
 		}
-		expected = base + "/users/" + url.PathEscape(witness.userID) + "/role-mappings/realm/composite"
+		expected = base + usersPathSegment + url.PathEscape(witness.userID) + "/role-mappings/realm/composite"
 		if groupsRead {
-			expected = base + "/users/" + url.PathEscape(witness.userID) + "/groups"
+			expected = base + usersPathSegment + url.PathEscape(witness.userID) + "/groups"
 		}
 	}
 	if path != expected {
@@ -238,23 +238,10 @@ func (c *Client) PrepareBoundedDelegation(ctx context.Context, model Authorizati
 		result.Document.Version, result.Document.Profile = 2, "task-bound-software"
 	}
 	members := map[BoundedDelegationIdentity]boundedDelegationMember{}
-	resolve := func(identity BoundedDelegationIdentity) (boundedDelegationMember, error) {
-		if member, found := members[identity]; found {
-			return member, nil
-		}
-		member, err := c.boundedDelegationMember(ctx, model.Realm, identity, true)
-		if err == nil {
-			members[identity] = member
-		}
-		return member, err
-	}
-	conditions := map[string][]BoundedDelegationCondition{}
-	for name, principals := range ordinary {
-		value, err := c.boundedDelegationConditions(ctx, model.Realm, principals)
-		if err != nil {
-			return result, err
-		}
-		conditions[name] = value
+	resolve := c.memoizedBoundedResolver(ctx, model.Realm, members)
+	conditions, err := c.ordinaryBoundedConditions(ctx, model.Realm, ordinary)
+	if err != nil {
+		return result, err
 	}
 	for _, permission := range permissions {
 		grant, err := c.prepareBoundedGrant(ctx, model, audience.binding, permission, conditions, realm.AccessTokenLifespan, resolve)
@@ -276,6 +263,32 @@ func (c *Client) PrepareBoundedDelegation(ctx context.Context, model Authorizati
 	data, _ := json.Marshal([]any{capability, realm, boundedMemberSnapshots(members), conditions, closures, result.Document})
 	result.Runtime = boundedTaskRuntime(data, taskCapability)
 	return result, nil
+}
+
+// memoizedBoundedResolver resolves identities once and caches successes.
+func (c *Client) memoizedBoundedResolver(ctx context.Context, realm string, members map[BoundedDelegationIdentity]boundedDelegationMember) func(BoundedDelegationIdentity) (boundedDelegationMember, error) {
+	return func(identity BoundedDelegationIdentity) (boundedDelegationMember, error) {
+		if member, found := members[identity]; found {
+			return member, nil
+		}
+		member, err := c.boundedDelegationMember(ctx, realm, identity, true)
+		if err == nil {
+			members[identity] = member
+		}
+		return member, err
+	}
+}
+
+func (c *Client) ordinaryBoundedConditions(ctx context.Context, realm string, ordinary map[string][]BoundedDelegationPrincipal) (map[string][]BoundedDelegationCondition, error) {
+	conditions := map[string][]BoundedDelegationCondition{}
+	for name, principals := range ordinary {
+		value, err := c.boundedDelegationConditions(ctx, realm, principals)
+		if err != nil {
+			return nil, err
+		}
+		conditions[name] = value
+	}
+	return conditions, nil
 }
 
 func uniqueBoundedPairs(grants []BoundedDelegationGrant) error {
@@ -394,7 +407,7 @@ func (c *Client) boundedDelegationMember(ctx context.Context, realm string, iden
 	if err != nil {
 		return member, err
 	}
-	if app == nil || identity.UID == "" || !app.Enabled || app.PublicClient || app.Protocol != "openid-connect" || !app.ServiceAccountsEnabled || app.Attributes[adoption.ReceiptKey] != "" {
+	if app == nil || identity.UID == "" || !app.Enabled || app.PublicClient || app.Protocol != openIDConnectProtocol || !app.ServiceAccountsEnabled || app.Attributes[adoption.ReceiptKey] != "" {
 		return member, ErrBoundedDelegationUnsupported
 	}
 	key := adoption.ApplicationOwnerKey
@@ -433,7 +446,7 @@ func (c *Client) boundedSoftwareAuthority(ctx context.Context, realm string, mem
 	}
 	member.userID = user.ID
 	ctx = context.WithValue(ctx, boundedDelegationReadKey{}, boundedDelegationRead{realm: realm, clientID: clientID, userID: user.ID})
-	base := adminRealmsPath + url.PathEscape(realm) + "/users/" + url.PathEscape(user.ID)
+	base := adminRealmsPath + url.PathEscape(realm) + usersPathSegment + url.PathEscape(user.ID)
 	var roles []RealmRole
 	if err := c.get(ctx, base+"/role-mappings/realm/composite", &roles); err != nil {
 		return member, err
@@ -503,21 +516,7 @@ func (c *Client) boundedPrincipalConditions(ctx context.Context, realm string, p
 		}
 		return []BoundedDelegationCondition{{Kind: "role", ID: role.ID}}, nil
 	case "organization":
-		conditions := []BoundedDelegationCondition{}
-		for _, binding := range principal.Groups {
-			var group struct {
-				ID         string              `json:"id"`
-				Attributes map[string][]string `json:"attributes"`
-			}
-			if err := c.get(ctx, adminRealmsPath+url.PathEscape(realm)+"/groups/"+url.PathEscape(binding.ID), &group); err != nil {
-				return nil, err
-			}
-			if binding.Attribute != "hanko.sh/organization-uid" || binding.Value == "" || group.ID != binding.ID || !slices.Equal(group.Attributes[binding.Attribute], []string{binding.Value}) {
-				return nil, ErrAuthorizationOwnershipConflict
-			}
-			conditions = append(conditions, BoundedDelegationCondition{Kind: "group", ID: binding.ID, Attribute: binding.Attribute, Value: binding.Value})
-		}
-		return conditions, nil
+		return c.organizationGroupConditions(ctx, realm, principal.Groups)
 	default:
 		return nil, ErrBoundedDelegationUnsupported
 	}
@@ -550,4 +549,22 @@ func boundedDelegationStrings(values []string) []string {
 func boundedDigest(value []byte) string {
 	digest := sha256.Sum256(value)
 	return "sha256:" + hex.EncodeToString(digest[:])
+}
+
+func (c *Client) organizationGroupConditions(ctx context.Context, realm string, bindings []BoundedDelegationBinding) ([]BoundedDelegationCondition, error) {
+	conditions := []BoundedDelegationCondition{}
+	for _, binding := range bindings {
+		var group struct {
+			ID         string              `json:"id"`
+			Attributes map[string][]string `json:"attributes"`
+		}
+		if err := c.get(ctx, adminRealmsPath+url.PathEscape(realm)+"/groups/"+url.PathEscape(binding.ID), &group); err != nil {
+			return nil, err
+		}
+		if binding.Attribute != "hanko.sh/organization-uid" || binding.Value == "" || group.ID != binding.ID || !slices.Equal(group.Attributes[binding.Attribute], []string{binding.Value}) {
+			return nil, ErrAuthorizationOwnershipConflict
+		}
+		conditions = append(conditions, BoundedDelegationCondition{Kind: "group", ID: binding.ID, Attribute: binding.Attribute, Value: binding.Value})
+	}
+	return conditions, nil
 }

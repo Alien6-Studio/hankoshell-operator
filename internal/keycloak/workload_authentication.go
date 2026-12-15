@@ -40,15 +40,15 @@ func (s *ClientOwnershipSnapshot) AuthenticationTargetHash(method, alias, subjec
 	if enable {
 		d["enabled"], a.Enabled = true, true
 	}
-	if method == "federated-jwt" {
-		a.Attributes["jwt.credential.issuer"], a.Attributes["jwt.credential.sub"] = alias, subject
+	if method == federatedJWTMethod {
+		a.Attributes[jwtIssuerAttribute], a.Attributes[jwtSubjectAttribute] = alias, subject
 		if legacyOrigin {
 			a.WebOrigins = []string{}
 			d["webOrigins"] = []string{}
 		}
 	} else {
-		delete(a.Attributes, "jwt.credential.issuer")
-		delete(a.Attributes, "jwt.credential.sub")
+		delete(a.Attributes, jwtIssuerAttribute)
+		delete(a.Attributes, jwtSubjectAttribute)
 	}
 	attrs := map[string]any{}
 	for k, v := range a.Attributes {
@@ -58,9 +58,30 @@ func (s *ClientOwnershipSnapshot) AuthenticationTargetHash(method, alias, subjec
 	return (&ClientOwnershipSnapshot{Application: a, document: d, mappers: s.mappers}).AuthenticationStateHash()
 }
 
+// FederatedWorkload names the Keycloak client of a federated service account
+// and the Kubernetes identity its federated authenticator trusts.
+type FederatedWorkload struct {
+	Realm    string
+	ClientID string
+	UID      string
+	Alias    string
+	Subject  string
+}
+
+// AuthenticatorChange is the exact before/after transition of a service
+// account authenticator.
+type AuthenticatorChange struct {
+	Method     string
+	Expected   *ClientOwnershipSnapshot
+	BeforeHash string
+	AfterHash  string
+	Enable     bool
+}
+
 // CreateFederatedServiceAccount never retrieves a native client credential.
 // A reserved UUID and durable Attempted checkpoint precede this boundary.
-func (c *Client) CreateFederatedServiceAccount(ctx context.Context, realm, clientID, uuid, uid, alias, subject string, attributes map[string]string, verify func(context.Context) error) error {
+func (c *Client) CreateFederatedServiceAccount(ctx context.Context, workload FederatedWorkload, uuid string, attributes map[string]string, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if !validFederatedCreate(uuid, uid, alias, subject, attributes) || verify == nil || verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}
@@ -73,8 +94,8 @@ func (c *Client) CreateFederatedServiceAccount(ctx context.Context, realm, clien
 		attrs = map[string]string{}
 	}
 	attrs[adoption.ClientOwnerKindKey], attrs[adoption.ClientOwnerUIDKey] = "HankoServiceAccount", uid
-	attrs["jwt.credential.issuer"], attrs["jwt.credential.sub"] = alias, subject
-	payload := Application{ID: uuid, ClientID: clientID, Name: clientID, Protocol: "openid-connect", Enabled: true, ServiceAccountsEnabled: true, ClientAuthenticatorType: "federated-jwt", Attributes: attrs, RedirectURIs: []string{}, WebOrigins: []string{}}
+	attrs[jwtIssuerAttribute], attrs[jwtSubjectAttribute] = alias, subject
+	payload := Application{ID: uuid, ClientID: clientID, Name: clientID, Protocol: openIDConnectProtocol, Enabled: true, ServiceAccountsEnabled: true, ClientAuthenticatorType: federatedJWTMethod, Attributes: attrs, RedirectURIs: []string{}, WebOrigins: []string{}}
 	if verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}
@@ -82,11 +103,11 @@ func (c *Client) CreateFederatedServiceAccount(ctx context.Context, realm, clien
 	if verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}
-	return c.verifyCreatedFederatedServiceAccount(ctx, realm, clientID, uuid, uid, alias, subject, attrs)
+	return c.verifyCreatedFederatedServiceAccount(ctx, realm, clientID, uuid, federatedWorkload{uid: uid, alias: alias, subject: subject}, attrs)
 }
 
 func validFederatedCreate(uuid, uid, alias, subject string, attributes map[string]string) bool {
-	if uuid == "" || uid == "" || !qualifiedFederatedAttribute("jwt.credential.issuer", alias) || !qualifiedFederatedAttribute("jwt.credential.sub", subject) {
+	if uuid == "" || uid == "" || !qualifiedFederatedAttribute(jwtIssuerAttribute, alias) || !qualifiedFederatedAttribute(jwtSubjectAttribute, subject) {
 		return false
 	}
 	for key := range attributes {
@@ -96,9 +117,15 @@ func validFederatedCreate(uuid, uid, alias, subject string, attributes map[strin
 	}
 	return true
 }
-func (c *Client) verifyCreatedFederatedServiceAccount(ctx context.Context, realm, clientID, uuid, uid, alias, subject string, attrs map[string]string) error {
+
+// federatedWorkload is the ownership and federation identity a workload client must carry.
+type federatedWorkload struct {
+	uid, alias, subject string
+}
+
+func (c *Client) verifyCreatedFederatedServiceAccount(ctx context.Context, realm, clientID, uuid string, workload federatedWorkload, attrs map[string]string) error {
 	after, err := c.GetApplication(ctx, realm, clientID)
-	if err != nil || after == nil || after.ID != uuid || !after.Enabled || !FederatedWorkloadOwned(after, uid, alias, subject) {
+	if err != nil || after == nil || after.ID != uuid || !after.Enabled || !FederatedWorkloadOwned(after, workload.uid, workload.alias, workload.subject) {
 		return ErrApplicationPrecondition
 	}
 	for key, value := range attrs {
@@ -112,8 +139,10 @@ func (c *Client) verifyCreatedFederatedServiceAccount(ctx context.Context, realm
 // ApplyServiceAccountAuthenticator issues a partial update after exact before
 // state checks. All scopes, grants, mapper documents and unrelated attributes
 // remain untouched. Resending serviceAccountsEnabled would add a native scope.
-func (c *Client) ApplyServiceAccountAuthenticator(ctx context.Context, realm, clientID, uid, alias, subject, method string, expected *ClientOwnershipSnapshot, beforeHash, afterHash string, enable bool, verify func(context.Context) error) error {
-	if expected == nil || verify == nil || verify(ctx) != nil || (method != "federated-jwt" && method != "client-secret") {
+func (c *Client) ApplyServiceAccountAuthenticator(ctx context.Context, workload FederatedWorkload, change AuthenticatorChange, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
+	method, expected, beforeHash, afterHash, enable := change.Method, change.Expected, change.BeforeHash, change.AfterHash, change.Enable
+	if expected == nil || verify == nil || verify(ctx) != nil || (method != federatedJWTMethod && method != clientSecretMethod) {
 		return ErrApplicationPrecondition
 	}
 	current, err := c.readOwnedAuthenticationMutation(ctx, realm, clientID, uid, expected.Application.ID)
@@ -128,7 +157,7 @@ func (c *Client) ApplyServiceAccountAuthenticator(ctx context.Context, realm, cl
 		return ErrApplicationPrecondition
 	}
 	if h == beforeHash && h != afterHash {
-		if err := c.putOwnedServiceAccountAuthenticator(ctx, realm, clientID, alias, subject, method, afterHash, current, enable, verify); err != nil {
+		if err := c.putOwnedServiceAccountAuthenticator(ctx, realm, clientID, authenticatorTarget{alias: alias, subject: subject, method: method, afterHash: afterHash, enable: enable}, current, verify); err != nil {
 			return err
 		}
 	}
@@ -155,7 +184,15 @@ func (c *Client) readOwnedAuthenticationMutation(ctx context.Context, realm, cli
 	}
 	return current, nil
 }
-func (c *Client) putOwnedServiceAccountAuthenticator(ctx context.Context, realm, clientID, alias, subject, method, afterHash string, current *ClientOwnershipSnapshot, enable bool, verify func(context.Context) error) error {
+
+// authenticatorTarget is the desired authenticator state of a service account client.
+type authenticatorTarget struct {
+	alias, subject, method, afterHash string
+	enable                            bool
+}
+
+func (c *Client) putOwnedServiceAccountAuthenticator(ctx context.Context, realm, clientID string, target authenticatorTarget, current *ClientOwnershipSnapshot, verify func(context.Context) error) error {
+	alias, subject, method, afterHash, enable := target.alias, target.subject, target.method, target.afterHash, target.enable
 	predicted, err := current.AuthenticationTargetHash(method, alias, subject, enable)
 	if err != nil || predicted != afterHash {
 		return ErrApplicationPrecondition
@@ -163,13 +200,13 @@ func (c *Client) putOwnedServiceAccountAuthenticator(ctx context.Context, realm,
 	// Keycloak merges the supplied attributes. Explicit null removes only our
 	// mapping keys; omitting them would retain an inactive federated mapping.
 	attrs := map[string]any{}
-	if method == "federated-jwt" {
-		attrs["jwt.credential.issuer"], attrs["jwt.credential.sub"] = alias, subject
+	if method == federatedJWTMethod {
+		attrs[jwtIssuerAttribute], attrs[jwtSubjectAttribute] = alias, subject
 	} else {
-		attrs["jwt.credential.issuer"], attrs["jwt.credential.sub"] = nil, nil
+		attrs[jwtIssuerAttribute], attrs[jwtSubjectAttribute] = nil, nil
 	}
 	payload := map[string]any{"id": current.Application.ID, "clientId": clientID, "clientAuthenticatorType": method, "attributes": attrs}
-	if method == "federated-jwt" && legacyM2MOrigin(&current.Application) {
+	if method == federatedJWTMethod && legacyM2MOrigin(&current.Application) {
 		payload["webOrigins"] = []string{}
 	}
 	if enable {
@@ -183,7 +220,7 @@ func (c *Client) putOwnedServiceAccountAuthenticator(ctx context.Context, realm,
 }
 
 func m2mAuthenticationEnvelope(a *Application) bool {
-	return a != nil && a.ID != "" && a.Protocol == "openid-connect" && !a.PublicClient && a.ServiceAccountsEnabled && !a.StandardFlowEnabled && !a.DirectAccessGrantsEnabled && !a.ImplicitFlowEnabled && !a.FullScopeAllowed && len(a.RedirectURIs) == 0 && (len(a.WebOrigins) == 0 || legacyM2MOrigin(a)) && (a.ClientAuthenticatorType == "client-secret" || a.ClientAuthenticatorType == "federated-jwt")
+	return a != nil && a.ID != "" && a.Protocol == openIDConnectProtocol && !a.PublicClient && a.ServiceAccountsEnabled && !a.StandardFlowEnabled && !a.DirectAccessGrantsEnabled && !a.ImplicitFlowEnabled && !a.FullScopeAllowed && len(a.RedirectURIs) == 0 && (len(a.WebOrigins) == 0 || legacyM2MOrigin(a)) && (a.ClientAuthenticatorType == clientSecretMethod || a.ClientAuthenticatorType == federatedJWTMethod)
 }
 
 // RecoverServiceAccountTransitionSecret is exclusive to explicitly approved
@@ -232,7 +269,8 @@ func (c *Client) CheckFederatedServiceAccountOwned(ctx context.Context, realm, c
 // SyncFederatedServiceAccountAttributesIfOwned updates only explicitly desired,
 // qualified generic attributes. Native authentication, ownership, scopes and
 // generated credential metadata are never included in the partial payload.
-func (c *Client) SyncFederatedServiceAccountAttributesIfOwned(ctx context.Context, realm, clientID, uid, alias, subject string, attrs map[string]string, verify func(context.Context) error) error {
+func (c *Client) SyncFederatedServiceAccountAttributesIfOwned(ctx context.Context, workload FederatedWorkload, attrs map[string]string, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if len(attrs) == 0 {
 		return nil
 	}
@@ -275,7 +313,8 @@ func qualifiedFederatedAttributeTarget(s *ClientOwnershipSnapshot, uid, alias, s
 }
 
 // DeleteFederatedServiceAccountIfOwned preserves foreign/adopted dependencies.
-func (c *Client) DeleteFederatedServiceAccountIfOwned(ctx context.Context, realm, clientID, uid, alias, subject string, expected *Application, verify func(context.Context) error) error {
+func (c *Client) DeleteFederatedServiceAccountIfOwned(ctx context.Context, workload FederatedWorkload, expected *Application, verify func(context.Context) error) error {
+	realm, clientID, uid, alias, subject := workload.Realm, workload.ClientID, workload.UID, workload.Alias, workload.Subject
 	if expected == nil || verify == nil || verify(ctx) != nil {
 		return ErrApplicationPrecondition
 	}
@@ -315,5 +354,5 @@ func (c *Client) federatedServiceAccountDeletionQualified(ctx context.Context, r
 }
 
 func legacyM2MOrigin(a *Application) bool {
-	return a != nil && a.ClientAuthenticatorType == "client-secret" && len(a.WebOrigins) == 1 && a.WebOrigins[0] == "+"
+	return a != nil && a.ClientAuthenticatorType == clientSecretMethod && len(a.WebOrigins) == 1 && a.WebOrigins[0] == "+"
 }

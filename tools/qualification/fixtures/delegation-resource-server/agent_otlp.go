@@ -77,7 +77,7 @@ func (f *agentFixture) exportTrace(record auditRecord) bool {
 		return false
 	}
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-Fixture-Gateway", f.proof)
+	request.Header.Set(gatewayHeader, f.proof)
 	response, err := f.client.Do(request)
 	if err != nil {
 		return false
@@ -96,7 +96,7 @@ func (f *agentFixture) exportTrace(record auditRecord) bool {
 }
 
 func (f *agentFixture) collectTrace(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Fixture-Gateway")), []byte(f.proof)) != 1 {
+	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || subtle.ConstantTimeCompare([]byte(r.Header.Get(gatewayHeader)), []byte(f.proof)) != 1 {
 		writeJSON(w, 403, map[string]string{"error": "collector_refused"})
 		return
 	}

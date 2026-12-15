@@ -39,7 +39,7 @@ func Authorize(target *corev1.ConfigMap, sa *api.HankoServiceAccount, w api.Kube
 	if _, exists := target.BinaryData[MetadataKey]; exists {
 		return Failure("OutputConflict")
 	}
-	if _, exists := target.Data[MetadataKey]; exists && target.Annotations[ConsentPrefix+"source-uid"] != string(sa.UID) {
+	if _, exists := target.Data[MetadataKey]; exists && target.Annotations[sourceUIDAnnotation] != string(sa.UID) {
 		return Failure("OutputConflict")
 	}
 	return nil
@@ -191,7 +191,7 @@ func (r Record) sameTarget(other *Record) bool {
 }
 
 func (d *Delivery) writeMetadata(ctx context.Context, sa *api.HankoServiceAccount, r *Record, target *corev1.ConfigMap, data string) error {
-	if target.Data[MetadataKey] != data || target.Annotations[ConsentPrefix+"binding-revision"] != r.Revision || target.Annotations[ConsentPrefix+"metadata-hash"] != r.MetadataHash {
+	if target.Data[MetadataKey] != data || target.Annotations[bindingRevisionAnnotation] != r.Revision || target.Annotations[metadataHashAnnotation] != r.MetadataHash {
 		if target.Immutable != nil && *target.Immutable {
 			return Failure("TargetImmutable")
 		}
@@ -212,9 +212,9 @@ func (d *Delivery) writeMetadata(ctx context.Context, sa *api.HankoServiceAccoun
 		}
 		target.Data[MetadataKey] = data
 		target.Annotations[ConsentPrefix+"schema"] = Schema
-		target.Annotations[ConsentPrefix+"source-uid"] = string(sa.UID)
-		target.Annotations[ConsentPrefix+"binding-revision"] = r.Revision
-		target.Annotations[ConsentPrefix+"metadata-hash"] = r.MetadataHash
+		target.Annotations[sourceUIDAnnotation] = string(sa.UID)
+		target.Annotations[bindingRevisionAnnotation] = r.Revision
+		target.Annotations[metadataHashAnnotation] = r.MetadataHash
 		// Read back even if a successful patch lost its acknowledgement.
 		_ = d.Client.Patch(ctx, target, patch)
 	}
@@ -222,7 +222,7 @@ func (d *Delivery) writeMetadata(ctx context.Context, sa *api.HankoServiceAccoun
 }
 
 func (d *Delivery) deliveredCurrent(ctx context.Context, target *corev1.ConfigMap, sa *api.HankoServiceAccount, r *Record) bool {
-	return Authorize(target, sa, r.Workload, r.UID) == nil && d.workloadCurrent(ctx, r.Workload) && target.Annotations[ConsentPrefix+"source-uid"] == string(sa.UID) && target.Annotations[ConsentPrefix+"binding-revision"] == r.Revision && target.Annotations[ConsentPrefix+"metadata-hash"] == r.MetadataHash
+	return Authorize(target, sa, r.Workload, r.UID) == nil && d.workloadCurrent(ctx, r.Workload) && target.Annotations[sourceUIDAnnotation] == string(sa.UID) && target.Annotations[bindingRevisionAnnotation] == r.Revision && target.Annotations[metadataHashAnnotation] == r.MetadataHash
 }
 func (d *Delivery) workloadCurrent(ctx context.Context, w api.KubernetesWorkloadBinding) bool {
 	var sa corev1.ServiceAccount
@@ -280,7 +280,7 @@ func (d *Delivery) prepareCleanup(ctx context.Context, target *corev1.ConfigMap,
 	if string(target.UID) != r.UID || Authorize(target, sa, r.Workload, r.UID) != nil {
 		return false, Failure("CleanupConflict")
 	}
-	if target.Data[MetadataKey] == "" && target.Annotations[ConsentPrefix+"source-uid"] == "" {
+	if target.Data[MetadataKey] == "" && target.Annotations[sourceUIDAnnotation] == "" {
 		return false, nil
 	}
 	if !d.deliveredCurrent(ctx, target, sa, r) || target.Immutable != nil && *target.Immutable {
@@ -291,5 +291,11 @@ func (d *Delivery) prepareCleanup(ctx context.Context, target *corev1.ConfigMap,
 
 func (d *Delivery) cleanedCurrent(ctx context.Context, key client.ObjectKey, sa *api.HankoServiceAccount, r *Record) bool {
 	var target corev1.ConfigMap
-	return d.Reader.Get(ctx, key, &target) == nil && Authorize(&target, sa, r.Workload, r.UID) == nil && d.workloadCurrent(ctx, r.Workload) && target.Data[MetadataKey] == "" && target.Annotations[ConsentPrefix+"source-uid"] == ""
+	return d.Reader.Get(ctx, key, &target) == nil && Authorize(&target, sa, r.Workload, r.UID) == nil && d.workloadCurrent(ctx, r.Workload) && target.Data[MetadataKey] == "" && target.Annotations[sourceUIDAnnotation] == ""
 }
+
+const (
+	sourceUIDAnnotation       = ConsentPrefix + "source-uid"
+	metadataHashAnnotation    = ConsentPrefix + "metadata-hash"
+	bindingRevisionAnnotation = ConsentPrefix + "binding-revision"
+)

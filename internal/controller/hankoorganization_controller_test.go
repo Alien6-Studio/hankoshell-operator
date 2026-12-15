@@ -22,7 +22,7 @@ func TestDeriveSlug(t *testing.T) {
 		{name: "spaces to hyphens", in: "Demo Org", want: "demo-org"},
 		{name: "collapse separators", in: "Demo   Org", want: "demo-org"},
 		{name: "trim leading and trailing", in: "  Demo!  ", want: "demo"},
-		{name: "punctuation runs collapse", in: "A6 / Trunx", want: "a6-trunx"},
+		{name: "punctuation runs collapse", in: "A6 / Demo", want: "a6-demo"},
 		{name: "digits kept", in: "team42", want: "team42"},
 		{name: "already slug", in: "alien6-demo", want: "alien6-demo"},
 		{name: "empty", in: "", want: ""},

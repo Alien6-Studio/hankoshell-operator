@@ -20,9 +20,12 @@ import xml.etree.ElementTree as ET
 from tools import versions
 from tools.qualification.lib import keycloak_extension_source as extension
 
+JUNIT_XML = "junit.xml"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
-ROOT_NAME = re.compile(r"(?:Test|Example|Fuzz)[A-Za-z0-9_]+")
+ROOT_NAME = re.compile(r"(?a)(?:Test|Example|Fuzz)\w+")
 SHARDS = ("core", "adoption", "protocols")
 EXTENSION_ROOTS = ("TestRealKeycloakBoundedDelegationExtension",)
 
@@ -39,7 +42,7 @@ def test_inventory(tagged, extension=False):
 
 
 def partition(tagged, ordinary, manifest):
-    if set(manifest) != set(SHARDS) or not ordinary or not ordinary <= tagged:
+    if set(manifest) != set(SHARDS) or not ordinary or ordinary - tagged:
         raise ValueError("Invalid shard groups or compiled test inventories")
     assigned = []
     for names in manifest.values():
@@ -70,7 +73,28 @@ def extension_selection():
     return list(EXTENSION_ROOTS)
 
 
-def parse_junit(path):
+def junit_case(case, suite, seen):
+    name, package = case.get("name", ""), case.get("classname", "")
+    # gotestsum represents a package build failure as TestMain with
+    # an empty classname; the containing suite supplies its identity.
+    if not package and name == "TestMain" and case.find("failure") is not None:
+        package = suite.get("name", "")
+    identity = (package, name)
+    if not name or not package or identity in seen or len(name) > 4096 or len(package) > 512:
+        raise ValueError("Missing, duplicate or oversized JUnit test identity")
+    seen.add(identity)
+    elapsed = float(case.get("time", "0"))
+    if not math.isfinite(elapsed) or elapsed < 0:
+        raise ValueError("Invalid JUnit duration")
+    outcome = "passed"
+    if case.find("failure") is not None or case.find("error") is not None:
+        outcome = "failed"
+    elif case.find("skipped") is not None:
+        outcome = "skipped"
+    return {"package": package, "name": name, "outcome": outcome, "seconds": elapsed}
+
+
+def junit_root(path):
     if path.stat().st_size > 32 * 1024 * 1024:
         raise ValueError("JUnit exceeds the report budget")
     data = path.read_bytes().decode("utf-8")
@@ -79,6 +103,11 @@ def parse_junit(path):
     root = ET.fromstring(data)
     if root.tag != "testsuites" or not list(root):
         raise ValueError("Missing JUnit test suites")
+    return root
+
+
+def parse_junit(path):
+    root = junit_root(path)
     root_errors = int(root.get("errors", "0"))
     cases, seen, suite_errors = [], set(), 0
     for suite in root:
@@ -86,24 +115,7 @@ def parse_junit(path):
             raise ValueError("Invalid JUnit suite")
         suite_errors += int(suite.get("errors", "0"))
         for case in suite.findall("testcase"):
-            name, package = case.get("name", ""), case.get("classname", "")
-            # gotestsum represents a package build failure as TestMain with
-            # an empty classname; the containing suite supplies its identity.
-            if not package and name == "TestMain" and case.find("failure") is not None:
-                package = suite.get("name", "")
-            identity = (package, name)
-            if not name or not package or identity in seen or len(name) > 4096 or len(package) > 512:
-                raise ValueError("Missing, duplicate or oversized JUnit test identity")
-            seen.add(identity)
-            elapsed = float(case.get("time", "0"))
-            if not math.isfinite(elapsed) or elapsed < 0:
-                raise ValueError("Invalid JUnit duration")
-            outcome = "passed"
-            if case.find("failure") is not None or case.find("error") is not None:
-                outcome = "failed"
-            elif case.find("skipped") is not None:
-                outcome = "skipped"
-            cases.append({"package": package, "name": name, "outcome": outcome, "seconds": elapsed})
+            cases.append(junit_case(case, suite, seen))
             if len(cases) > 50000:
                 raise ValueError("JUnit exceeds the test count budget")
     if root_errors < 0 or suite_errors < 0:
@@ -122,12 +134,26 @@ def checkout_identity():
     return revision, dirty
 
 
+def summary_lines(report, failures):
+    counts = report["counts"]
+    lines = [f"### Go tests: {html.escape(report['suite'])}", "",
+             f"Exit code: {report['returncode']}. Passed: {counts['passed']}; failed: {counts['failed']}; "
+             f"skipped: {counts['skipped']}; package errors: {report['suite_errors']}.", ""]
+    lines += [f"Revision: `{report['revision']}`; checkout: {'modified' if report['worktree_dirty'] else 'clean'}.", ""]
+    if report["source_changed"]:
+        lines += ["Checkout changed during execution; this is not qualification of the ending revision.", ""]
+    for case in failures[:100]:
+        identity = html.escape(case["package"] + " / " + case["name"]).replace("\n", " ").replace("\r", " ")
+        lines.append(f"- <code>{identity}</code>")
+    if len(failures) > 100:
+        lines.append(f"- {len(failures) - 100} additional failures in the JUnit artifact.")
+    return lines
+
+
 def write_summary(output, label, returncode, selected=None, source=None, require_all_pass=False):
-    cases, suite_errors = parse_junit(output / "junit.xml")
-    if selected is not None and returncode == 0:
-        roots = {c["name"].split("/", 1)[0] for c in cases}
-        if roots != set(selected):
-            raise ValueError("Successful shard did not report every selected test root")
+    cases, suite_errors = parse_junit(output / JUNIT_XML)
+    if selected is not None and returncode == 0 and {c["name"].split("/", 1)[0] for c in cases} != set(selected):
+        raise ValueError("Successful shard did not report every selected test root")
     failures = [c for c in cases if c["outcome"] == "failed"]
     if returncode == 0 and (failures or suite_errors):
         raise ValueError("Go exit status contradicts JUnit failures")
@@ -142,18 +168,7 @@ def write_summary(output, label, returncode, selected=None, source=None, require
     report = {"schema": 1, "suite": label, "revision": revision, "returncode": returncode,
               "worktree_dirty": dirty, "source_changed": changed, "suite_errors": suite_errors, "counts": counts, "tests": cases}
     (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
-    lines = [f"### Go tests: {html.escape(label)}", "",
-             f"Exit code: {returncode}. Passed: {counts['passed']}; failed: {counts['failed']}; "
-             f"skipped: {counts['skipped']}; package errors: {suite_errors}.", ""]
-    lines += [f"Revision: `{revision}`; checkout: {'modified' if dirty else 'clean'}.", ""]
-    if changed:
-        lines += ["Checkout changed during execution; this is not qualification of the ending revision.", ""]
-    for case in failures[:100]:
-        identity = html.escape(case["package"] + " / " + case["name"]).replace("\n", " ").replace("\r", " ")
-        lines.append(f"- <code>{identity}</code>")
-    if len(failures) > 100:
-        lines.append(f"- {len(failures) - 100} additional failures in the JUnit artifact.")
-    summary = "\n".join(lines) + "\n"
+    summary = "\n".join(summary_lines(report, failures)) + "\n"
     (output / "summary.md").write_text(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
@@ -161,49 +176,56 @@ def write_summary(output, label, returncode, selected=None, source=None, require
     return changed
 
 
+def keycloak_arguments(suite, shard):
+    version = os.environ.get("KEYCLOAK_VERSION", versions.get("keycloak", "default"))
+    if version not in versions.get("keycloak", "versions"):
+        raise ValueError("Unsupported Keycloak version")
+    if suite == "keycloak-extension":
+        jar = Path(os.environ.get("KEYCLOAK_EXTENSION_JAR", ""))
+        extension.verify_artifact(version, jar)
+        selected = extension_selection()
+        label = suite + "/" + version
+        deadline = "8m"
+        tags = "keycloak_integration,keycloak_extension_integration"
+    else:
+        label = suite + "/" + version + "/" + shard
+        selected = keycloak_selection(shard)
+        deadline = "25m" if shard == "all" else "10m"
+        tags = "keycloak_integration"
+    expression = "^(" + "|".join(selected) + ")$"
+    return label, selected, ["-tags=" + tags, "-timeout=" + deadline, "-run", expression, "./internal/controller"]
+
+
+def suite_arguments(suite, output, shard):
+    args = ["-race", "-count=1"]
+    if suite in ("unit", "kubernetes"):
+        args += ["-covermode=atomic", "-coverprofile=" + str((output / "coverage.out").resolve())]
+    if suite == "unit":
+        return suite, None, args + ["./..."]
+    if suite == "kubernetes":
+        version = os.environ["KUBERNETES_VERSION"]
+        if version not in versions.get("kubernetes", "versions") or not os.environ.get("KUBEBUILDER_ASSETS"):
+            raise ValueError("Kubernetes tests require reviewed envtest assets and version")
+        return suite + "/" + version, None, args + ["-tags=integration", "-timeout=5m", "./api/v1alpha1"]
+    label, selected, extra = keycloak_arguments(suite, shard)
+    return label, selected, args + extra
+
+
 def run(suite, gotestsum, output, shard="all"):
     output.mkdir(parents=True, exist_ok=True)
     # Never publish stale success from an earlier local invocation.
-    for name in ("junit.xml", "results.json", "summary.md", "coverage.out", "coverage-functions.txt", "coverage-summary.md", "coverage.json"):
+    for name in (JUNIT_XML, "results.json", "summary.md", "coverage.out", "coverage-functions.txt", "coverage-summary.md", "coverage.json"):
         (output / name).unlink(missing_ok=True)
     actual = subprocess.check_output([gotestsum, "--version"], text=True, timeout=10).strip()
     if actual != "gotestsum version " + versions.get("tools", "gotestsum"):
         raise ValueError("gotestsum does not match its reviewed version pin")
     source = checkout_identity()
-    selected = None
-    args = ["-race", "-count=1"]
-    if suite in ("unit", "kubernetes"):
-        args += ["-covermode=atomic", "-coverprofile=" + str((output / "coverage.out").resolve())]
-    label = suite
-    if suite == "unit":
-        args += ["./..."]
-    elif suite == "kubernetes":
-        version = os.environ["KUBERNETES_VERSION"]
-        if version not in versions.get("kubernetes", "versions") or not os.environ.get("KUBEBUILDER_ASSETS"):
-            raise ValueError("Kubernetes tests require reviewed envtest assets and version")
-        label += "/" + version
-        args += ["-tags=integration", "-timeout=5m", "./api/v1alpha1"]
-    else:
-        version = os.environ.get("KEYCLOAK_VERSION", versions.get("keycloak", "default"))
-        if version not in versions.get("keycloak", "versions"):
-            raise ValueError("Unsupported Keycloak version")
-        if suite == "keycloak-extension":
-            jar = Path(os.environ.get("KEYCLOAK_EXTENSION_JAR", ""))
-            extension.verify_artifact(version, jar)
-            selected = extension_selection()
-            label += "/" + version
-        else:
-            label += "/" + version + "/" + shard
-            selected = keycloak_selection(shard)
-        expression = "^(" + "|".join(selected) + ")$"
-        deadline = "8m" if suite == "keycloak-extension" else "25m" if shard == "all" else "10m"
-        tags = "keycloak_integration,keycloak_extension_integration" if suite == "keycloak-extension" else "keycloak_integration"
-        args += ["-tags=" + tags, "-timeout=" + deadline, "-run", expression, "./internal/controller"]
-    result = subprocess.run([gotestsum, "--format=standard-verbose", "--junitfile", str(output / "junit.xml"), "--", *args], cwd=ROOT, check=False)
+    label, selected, args = suite_arguments(suite, output, shard)
+    result = subprocess.run([gotestsum, "--format=standard-verbose", "--junitfile", str(output / JUNIT_XML), "--", *args], cwd=ROOT, check=False)
     try:
         changed = write_summary(output, label, result.returncode, selected, source, suite == "keycloak-extension")
         if suite == "keycloak-extension" and result.returncode == 0:
-            cases, errors = parse_junit(output / "junit.xml")
+            cases, errors = parse_junit(output / JUNIT_XML)
             if errors or any(c["outcome"] != "passed" for c in cases):
                 raise ValueError("Extension qualification requires every selected test to pass without skips")
     except (OSError, ValueError, ET.ParseError) as error:

@@ -48,6 +48,23 @@ def changes(before, after):
     return result
 
 
+def published_failures(root, policy, current):
+    """Unapproved changes against the authentic published Go API baseline."""
+    public_raw = gate.local_file(root, policy["baseline"]["path"]).read_bytes()
+    if hashlib.sha256(public_raw).hexdigest() != policy["baseline"]["sha256"]:
+        raise ValueError("Published Go API baseline was altered")
+    public = json.loads(public_raw)
+    if (public.get("published") is not True or not public.get("go_api")
+            or public.get("version") not in {release["version"] for release in policy.get("public_releases", [])}):
+        raise ValueError("Published compatibility baseline must include its authentic Go API surface")
+    failures = []
+    for failure in changes(public["go_api"], current):
+        change = {key: value for key, value in failure.items() if key != "schema"}
+        if not gate.approved(change, failure["schema"], policy, root, date.today()):
+            failures.append(failure)
+    return failures
+
+
 def check(root=ROOT, current=None):
     config = json.loads((root / CONFIG).read_text())
     if config["schema"] != 1 or config["state"] != "development-fixture-contract":
@@ -63,17 +80,7 @@ def check(root=ROOT, current=None):
     failures = changes(baseline["go_api"], current)
     policy = json.loads((root / gate.POLICY).read_text())
     if policy["baseline"]:
-        public_raw = gate.local_file(root, policy["baseline"]["path"]).read_bytes()
-        if hashlib.sha256(public_raw).hexdigest() != policy["baseline"]["sha256"]:
-            raise ValueError("Published Go API baseline was altered")
-        public = json.loads(public_raw)
-        if (public.get("published") is not True or not public.get("go_api")
-                or public.get("version") not in {release["version"] for release in policy.get("public_releases", [])}):
-            raise ValueError("Published compatibility baseline must include its authentic Go API surface")
-        for failure in changes(public["go_api"], current):
-            change = {key: value for key, value in failure.items() if key != "schema"}
-            if not gate.approved(change, failure["schema"], policy, root, date.today()):
-                failures.append(failure)
+        failures += published_failures(root, policy, current)
     if failures:
         raise ValueError("Go API compatibility refused: " + json.dumps(failures, sort_keys=True))
     return {"state": config["state"], "packages": len(current), "exports": sum(map(len, current.values()))}

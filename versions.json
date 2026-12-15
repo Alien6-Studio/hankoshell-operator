@@ -1,6 +1,6 @@
 {
   "release": {
-    "version": "1.2.4",
+    "version": "1.2.5",
     "status": "ready"
   },
   "go": {
@@ -136,6 +136,6 @@
     "version": "v0.46.0"
   },
   "chart": {
-    "version": "1.2.4"
+    "version": "1.2.5"
   }
 }

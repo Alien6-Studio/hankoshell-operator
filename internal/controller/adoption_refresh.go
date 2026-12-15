@@ -39,136 +39,195 @@ func readTargetCandidate(ctx context.Context, kube client.Client, reader client.
 	if err != nil {
 		return incompleteTargetCandidate(object)
 	}
-	importName := object.GetLabels()[importedByLabel]
+	read := &candidateRead{kube: kube, reader: reader, object: object, source: source, normalize: normalizeAcquisition, importName: object.GetLabels()[importedByLabel]}
+	read.target = adoption.TargetIdentity{Namespace: object.GetNamespace(), Name: object.GetName(), UID: string(object.GetUID()), Generation: object.GetGeneration(), ImportRef: read.importName, TenantRef: object.GetLabels()["hanko.sh/tenant"]}
+	read.describe(ctx)
+	return read.build(ctx)
+}
 
-	target := adoption.TargetIdentity{Namespace: object.GetNamespace(), Name: object.GetName(), UID: string(object.GetUID()), Generation: object.GetGeneration(), ImportRef: importName, TenantRef: object.GetLabels()["hanko.sh/tenant"]}
-	realmName, clientID, kind := "", "", ""
-	switch o := object.(type) {
+// candidateRead carries the state of one current-target candidate read.
+type candidateRead struct {
+	kube       client.Client
+	reader     client.Reader
+	object     client.Object
+	source     *api.HankoKeycloakInstance
+	normalize  bool
+	importName string
+	target     adoption.TargetIdentity
+	realmName  string
+	clientID   string
+	kind       string
+	kc         *keycloak.Client
+	realm      *keycloak.Realm
+	provider   adoption.ProviderIdentity
+}
+
+// describe resolves the provider coordinates of the target kind.
+func (c *candidateRead) describe(ctx context.Context) {
+	switch o := c.object.(type) {
 	case *api.HankoApplication:
-		target.Kind = "HankoApplication"
-		realmName = o.Spec.RealmRef
-		clientID = o.Spec.ClientID
-		kind = "application"
+		c.target.Kind = "HankoApplication"
+		c.realmName = o.Spec.RealmRef
+		c.clientID = o.Spec.ClientID
+		c.kind = "application"
 	case *api.HankoServiceAccount:
-		target.Kind = "HankoServiceAccount"
-		realmName = o.Spec.RealmRef
-		clientID = o.Spec.ClientID
-		kind = "service-account"
+		c.target.Kind = "HankoServiceAccount"
+		c.realmName = o.Spec.RealmRef
+		c.clientID = o.Spec.ClientID
+		c.kind = adoptionKindServiceAccount
 	case *api.HankoRole:
-		target.Kind = "HankoRole"
-		realmName = o.Spec.RealmRef
-		clientID = o.Spec.Name
-		kind = "role"
+		c.target.Kind = "HankoRole"
+		c.realmName = o.Spec.RealmRef
+		c.clientID = o.Spec.Name
+		c.kind = "role"
 	case *api.HankoResourceServer:
-		target.Kind = "HankoResourceServer"
-		realmName = o.Spec.RealmRef
+		c.target.Kind = "HankoResourceServer"
+		c.realmName = o.Spec.RealmRef
 		var app api.HankoApplication
-		if reader.Get(ctx, types.NamespacedName{Namespace: o.Namespace, Name: o.Spec.ApplicationRef}, &app) == nil && app.Spec.RealmRef == o.Spec.RealmRef {
-			clientID = app.Spec.ClientID
+		if c.reader.Get(ctx, types.NamespacedName{Namespace: o.Namespace, Name: o.Spec.ApplicationRef}, &app) == nil && app.Spec.RealmRef == o.Spec.RealmRef {
+			c.clientID = app.Spec.ClientID
 		}
-		kind = "resource-server"
+		c.kind = "resource-server"
 	case *api.HankoOrganization:
-		target.Kind = "HankoOrganization"
-		realmName = o.Spec.RealmRef
-		kind = "organization"
+		c.target.Kind = "HankoOrganization"
+		c.realmName = o.Spec.RealmRef
+		c.kind = "organization"
 	}
-	failed := func() *api.AdoptionCandidateStatus {
-		return candidateStatus(adoption.Build(target, adoption.ProviderIdentity{}, adoption.Observation{Complete: false, Findings: []adoption.Finding{{Code: "current_inventory_unreadable", Domain: kind, Message: "current target, sourceRef identity or bounded provider observation could not be verified", Blocking: true}}}, nil))
-	}
-	operation := api.HankoImport{}
-	operation.Namespace = object.GetNamespace()
-	operation.Name = importName
+}
 
-	kc, err := buildKCClientForInstance(ctx, reader, source, false)
+func (c *candidateRead) failed() *api.AdoptionCandidateStatus {
+	return candidateStatus(adoption.Build(c.target, adoption.ProviderIdentity{}, adoption.Observation{Complete: false, Findings: []adoption.Finding{{Code: "current_inventory_unreadable", Domain: c.kind, Message: "current target, sourceRef identity or bounded provider observation could not be verified", Blocking: true}}}, nil))
+}
+
+func (c *candidateRead) build(ctx context.Context) *api.AdoptionCandidateStatus {
+	kc, err := buildKCClientForInstance(ctx, c.reader, c.source, false)
 	if err != nil {
-		return failed()
+		return c.failed()
 	}
 	kc.RestrictToInventory()
-	realm, err := kc.GetRealm(ctx, realmName)
+	realm, err := kc.GetRealm(ctx, c.realmName)
 	if err != nil {
-		return failed()
+		return c.failed()
 	}
-	p, err := adoptionSourceIdentity(ctx, reader, source, kc, realm.ID)
+	p, err := adoptionSourceIdentity(ctx, c.reader, c.source, kc, realm.ID)
 	if err != nil {
-		return failed()
+		return c.failed()
 	}
-	if org, ok := object.(*api.HankoOrganization); ok {
-		candidate := readOrganizationCandidate(ctx, reader, kc, org, p, normalizeAcquisition)
-		identity := &realmAdoptionInventory{provider: p, complete: true}
-		(&HankoImportReconciler{Client: kube, APIReader: reader}).verifyInventoryIdentity(ctx, identity, source, kc, *realm)
-		if !identity.complete || !acquisitionTargetUnchanged(ctx, reader, object) {
-			return failed()
-		}
-		return candidate
+	c.kc, c.realm, c.provider = kc, realm, p
+	switch o := c.object.(type) {
+	case *api.HankoOrganization:
+		return c.organization(ctx, o)
+	case *api.HankoResourceServer:
+		return c.resourceServer(ctx, o)
 	}
-	if server, ok := object.(*api.HankoResourceServer); ok {
-		state, err := readResourceServerAdoption(ctx, kube, reader, kc, server)
-		if err != nil {
-			return failed()
-		}
-		identity := &realmAdoptionInventory{provider: p, complete: true}
-		(&HankoImportReconciler{Client: kube, APIReader: reader}).verifyInventoryIdentity(ctx, identity, source, kc, *realm)
-		if !identity.complete || !acquisitionTargetUnchanged(ctx, reader, object) {
-			return failed()
-		}
-		return resourceServerCandidate(server, p, state)
+	return c.inventoryItem(ctx)
+}
+
+// identityVerified re-verifies the provider identity and that the target did
+// not change while the provider was observed.
+func (c *candidateRead) identityVerified(ctx context.Context) bool {
+	identity := &realmAdoptionInventory{provider: c.provider, complete: true}
+	(&HankoImportReconciler{Client: c.kube, APIReader: c.reader}).verifyInventoryIdentity(ctx, identity, c.source, c.kc, *c.realm)
+	return identity.complete && acquisitionTargetUnchanged(ctx, c.reader, c.object)
+}
+
+func (c *candidateRead) organization(ctx context.Context, org *api.HankoOrganization) *api.AdoptionCandidateStatus {
+	candidate := readOrganizationCandidate(ctx, c.reader, c.kc, org, c.provider, c.normalize)
+	if !c.identityVerified(ctx) {
+		return c.failed()
 	}
-	reconciler := &HankoImportReconciler{Client: kube, APIReader: reader}
-	inventory := &realmAdoptionInventory{provider: p, complete: true}
-	switch kind {
-	case "application", "service-account":
-		got, err := kc.ReadClientOwnership(ctx, realmName, clientID)
+	return candidate
+}
+
+func (c *candidateRead) resourceServer(ctx context.Context, server *api.HankoResourceServer) *api.AdoptionCandidateStatus {
+	state, err := readResourceServerAdoption(ctx, c.kube, c.reader, c.kc, server)
+	if err != nil {
+		return c.failed()
+	}
+	if !c.identityVerified(ctx) {
+		return c.failed()
+	}
+	return resourceServerCandidate(server, c.provider, state)
+}
+
+// discover reads the single target into the inventory and reports whether the
+// provider object could be read.
+func (c *candidateRead) discover(ctx context.Context, reconciler *HankoImportReconciler, inventory *realmAdoptionInventory) bool {
+	switch c.kind {
+	case "application", adoptionKindServiceAccount:
+		got, err := c.kc.ReadClientOwnership(ctx, c.realmName, c.clientID)
 		if err != nil || got == nil {
-			return failed()
+			return false
 		}
 		inventory.clients = []keycloak.InventoryClient{{Application: got.Application, AuthorizationServicesEnabled: got.AuthorizationEnabled(), UnqualifiedNative: !got.QualifiedLeaf()}}
-		reconciler.discoverClientInventory(ctx, kc, inventory, realmName, false)
+		reconciler.discoverClientInventory(ctx, c.kc, inventory, c.realmName, false)
 	case "role":
-		got, err := kc.GetRealmRole(ctx, realmName, clientID)
+		got, err := c.kc.GetRealmRole(ctx, c.realmName, c.clientID)
 		if err != nil || got == nil {
-			return failed()
+			return false
 		}
 		inventory.roles = []keycloak.RealmRole{*got}
-		reconciler.discoverInventoryRoles(ctx, kc, inventory, realmName)
+		reconciler.discoverInventoryRoles(ctx, c.kc, inventory, c.realmName)
 	case "resource-server":
-		got, err := kc.GetApplication(ctx, realmName, clientID)
+		got, err := c.kc.GetApplication(ctx, c.realmName, c.clientID)
 		if err != nil || got == nil {
-			return failed()
+			return false
 		}
-		reconciler.discoverInventoryAuthorization(ctx, kc, inventory, realmName, keycloak.InventoryClient{Application: *got})
+		reconciler.discoverInventoryAuthorization(ctx, c.kc, inventory, c.realmName, keycloak.InventoryClient{Application: *got})
 	}
-	reconciler.verifyInventoryIdentity(ctx, inventory, source, kc, *realm)
+	return true
+}
+
+func (c *candidateRead) inventoryItem(ctx context.Context) *api.AdoptionCandidateStatus {
+	reconciler := &HankoImportReconciler{Client: c.kube, APIReader: c.reader}
+	inventory := &realmAdoptionInventory{provider: c.provider, complete: true}
+	if !c.discover(ctx, reconciler, inventory) {
+		return c.failed()
+	}
+	reconciler.verifyInventoryIdentity(ctx, inventory, c.source, c.kc, *c.realm)
+	operation := api.HankoImport{}
+	operation.Namespace = c.object.GetNamespace()
+	operation.Name = c.importName
 	for _, item := range inventory.items {
-		if kind == "application" && item.kind == "service-account" {
-			item.kind = "application"
-			for i := range item.observation.Facts {
-				if item.observation.Facts[i].Domain == "service-account" {
-					item.observation.Facts[i].Domain = "application"
-				}
-			}
+		if c.kind == "application" && item.kind == adoptionKindServiceAccount {
+			relabelInventoryItemApplication(item)
 		}
-		if item.kind != kind {
+		if item.kind != c.kind {
 			continue
 		}
-		if normalizeAcquisition {
-			item.ownerID = ""
+		return c.itemCandidate(ctx, reconciler, &operation, inventory, item)
+	}
+	return c.failed()
+}
+
+func relabelInventoryItemApplication(item *adoptionInventoryItem) {
+	item.kind = "application"
+	for i := range item.observation.Facts {
+		if item.observation.Facts[i].Domain == adoptionKindServiceAccount {
+			item.observation.Facts[i].Domain = "application"
 		}
-		current, desired := reconciler.currentInventoryTarget(ctx, &operation, item, object)
-		if current.UID != target.UID || current.ImportRef != importName {
-			return failed()
-		}
-		if normalizeAcquisition {
-			for i, f := range item.observation.Facts {
-				if f.Identity == item.id && f.Field == "owner" {
-					item.observation.Facts[i].Value = textValue("unmarked")
-					item.observation.Facts[i].Classification = adoption.Supported
-				}
+	}
+}
+
+func (c *candidateRead) itemCandidate(ctx context.Context, reconciler *HankoImportReconciler, operation *api.HankoImport, inventory *realmAdoptionInventory, item *adoptionInventoryItem) *api.AdoptionCandidateStatus {
+	if c.normalize {
+		item.ownerID = ""
+	}
+	current, desired := reconciler.currentInventoryTarget(ctx, operation, item, c.object)
+	if current.UID != c.target.UID || current.ImportRef != c.importName {
+		return c.failed()
+	}
+	if c.normalize {
+		for i, f := range item.observation.Facts {
+			if f.Identity == item.id && f.Field == "owner" {
+				item.observation.Facts[i].Value = textValue("unmarked")
+				item.observation.Facts[i].Classification = adoption.Supported
 			}
 		}
-		p.ObjectIDs = item.ids
-		item.observation.Complete = item.observation.Complete && inventory.complete
-		item.observation.Findings = append(item.observation.Findings, inventory.findings...)
-		return candidateStatus(adoption.Build(current, p, item.observation, desired))
 	}
-	return failed()
+	p := c.provider
+	p.ObjectIDs = item.ids
+	item.observation.Complete = item.observation.Complete && inventory.complete
+	item.observation.Findings = append(item.observation.Findings, inventory.findings...)
+	return candidateStatus(adoption.Build(current, p, item.observation, desired))
 }

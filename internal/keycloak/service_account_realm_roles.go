@@ -33,7 +33,7 @@ func validateServiceAccountGrant(request *http.Request, path string) (bool, erro
 		if witness.userID == "" {
 			return true, errors.New("service-account role mappings lack a verified service account")
 		}
-		expected = base + "/users/" + url.PathEscape(witness.userID) + realmRoleMapSeg
+		expected = base + usersPathSegment + url.PathEscape(witness.userID) + realmRoleMapSeg
 	} else if request.Method != http.MethodGet {
 		return true, errors.New("service-account lookup is read-only")
 	}
@@ -56,7 +56,7 @@ func (c *Client) serviceAccountRealmRoles(ctx context.Context, realm, clientUUID
 		return nil, "", nil, ErrServiceAccountUnavailable
 	}
 	ctx = context.WithValue(ctx, serviceAccountGrantKey{}, serviceAccountGrant{realm: realm, clientUUID: clientUUID, userID: user.ID})
-	path := adminRealmsPath + url.PathEscape(realm) + "/users/" + url.PathEscape(user.ID) + realmRoleMapSeg
+	path := adminRealmsPath + url.PathEscape(realm) + usersPathSegment + url.PathEscape(user.ID) + realmRoleMapSeg
 	var current []RealmRole
 	if err := c.get(ctx, path, &current); err != nil {
 		return nil, "", nil, err

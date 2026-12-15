@@ -912,7 +912,7 @@ func (c *Client) SyncRealmRole(ctx context.Context, realm string, role RealmRole
 		return c.writeRealmRole(ctx, http.MethodPost, adminRealmsPath+realm+rolesPath, role,
 			http.StatusCreated, http.StatusConflict)
 	}
-	if _, exists := existing.Attributes["hanko.sh/adoption-receipt"]; exists {
+	if _, exists := existing.Attributes[adoptionReceiptAttribute]; exists {
 		return ErrAdoptionPrecondition // Receipt-backed roles require SyncRealmRoleIfOwned.
 	}
 	role.ID = existing.ID
@@ -1234,7 +1234,7 @@ var reservedAppAttributeKeys = map[string]struct{}{
 	"hanko.sh/role-owner":          {},
 	"hanko.sh/client-owner-kind":   {},
 	"hanko.sh/client-owner-uid":    {},
-	"hanko.sh/adoption-receipt":    {},
+	adoptionReceiptAttribute:       {},
 	"login_theme":                  {},
 	postLogoutRedirectURIAttribute: {},
 	hankoAppAttribute:              {},
@@ -1252,35 +1252,8 @@ func mergeAppAttributes(dst map[string]any, attrs map[string]string) {
 
 // CreateApp creates an OIDC client in Keycloak. Returns the client secret for confidential clients.
 func (c *Client) CreateApp(ctx context.Context, realm string, spec CreateAppSpec) (string, error) {
-	attributes := map[string]any{"login_theme": spec.Theme}
-	if spec.Type == "m2m" {
-		attributes[hankoServiceAttribute] = "true"
-	} else {
-		attributes[hankoAppAttribute] = "true"
-	}
-	payload := map[string]any{
-		"clientId":                  spec.ClientID,
-		"name":                      spec.Name,
-		"enabled":                   true,
-		"protocol":                  openIDConnectProtocol,
-		"publicClient":              spec.Type == "spa",
-		"standardFlowEnabled":       spec.Type != "m2m",
-		"serviceAccountsEnabled":    spec.Type == "m2m",
-		"directAccessGrantsEnabled": false,
-		"fullScopeAllowed":          false, // prevent scope escalation to other realm clients
-		"redirectUris":              spec.RedirectURIs,
-		// "+" tells Keycloak to allow the origins of the registered redirect
-		// URIs. Sending the redirect URIs themselves would break SPA CORS:
-		// Keycloak compares the Origin header literally, and a path-bearing
-		// entry never matches.
-		"webOrigins": []string{"+"},
-		"attributes": attributes,
-	}
-	if len(spec.PostLogoutRedirectURIs) > 0 {
-		attributes[postLogoutRedirectURIAttribute] = joinURIs(spec.PostLogoutRedirectURIs)
-	}
-	mergeAppAttributes(attributes, spec.Attributes)
-	if err := setNewServiceAccountOwner(attributes, spec); err != nil {
+	payload, err := buildCreateAppPayload(spec)
+	if err != nil {
 		return "", err
 	}
 
@@ -1313,25 +1286,64 @@ func (c *Client) CreateApp(ctx context.Context, realm string, spec CreateAppSpec
 
 	// Confidential clients: resolve internal UUID then fetch the generated secret.
 	if spec.Type != "spa" {
-		uuid, err := c.resolveClientUUID(ctx, realm, spec.ClientID)
-		if err != nil || uuid == "" {
-			return "", fmt.Errorf("resolve UUID after create for %q: %w", spec.ClientID, err)
-		}
-		if spec.ServiceAccountOwnerUID != "" {
-			owned, err := c.getOwnedServiceAccount(ctx, realm, spec.ClientID, spec.ServiceAccountOwnerUID)
-			if err != nil || owned.ID != uuid {
-				return "", ErrApplicationPrecondition
-			}
-		}
-		var secret struct {
-			Value string `json:"value"`
-		}
-		if err := c.get(ctx, adminRealmsPath+realm+clientsPath+uuid+clientSecretPath, &secret); err != nil {
-			return "", fmt.Errorf("fetch client secret: %w", err)
-		}
-		return secret.Value, nil
+		return c.fetchCreatedClientSecret(ctx, realm, spec)
 	}
 	return "", nil
+}
+
+func buildCreateAppPayload(spec CreateAppSpec) (map[string]any, error) {
+	attributes := map[string]any{"login_theme": spec.Theme}
+	if spec.Type == "m2m" {
+		attributes[hankoServiceAttribute] = "true"
+	} else {
+		attributes[hankoAppAttribute] = "true"
+	}
+	payload := map[string]any{
+		"clientId":                  spec.ClientID,
+		"name":                      spec.Name,
+		"enabled":                   true,
+		"protocol":                  openIDConnectProtocol,
+		"publicClient":              spec.Type == "spa",
+		"standardFlowEnabled":       spec.Type != "m2m",
+		"serviceAccountsEnabled":    spec.Type == "m2m",
+		"directAccessGrantsEnabled": false,
+		"fullScopeAllowed":          false, // prevent scope escalation to other realm clients
+		"redirectUris":              spec.RedirectURIs,
+		// "+" tells Keycloak to allow the origins of the registered redirect
+		// URIs. Sending the redirect URIs themselves would break SPA CORS:
+		// Keycloak compares the Origin header literally, and a path-bearing
+		// entry never matches.
+		"webOrigins": []string{"+"},
+		"attributes": attributes,
+	}
+	if len(spec.PostLogoutRedirectURIs) > 0 {
+		attributes[postLogoutRedirectURIAttribute] = joinURIs(spec.PostLogoutRedirectURIs)
+	}
+	mergeAppAttributes(attributes, spec.Attributes)
+	if err := setNewServiceAccountOwner(attributes, spec); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+func (c *Client) fetchCreatedClientSecret(ctx context.Context, realm string, spec CreateAppSpec) (string, error) {
+	uuid, err := c.resolveClientUUID(ctx, realm, spec.ClientID)
+	if err != nil || uuid == "" {
+		return "", fmt.Errorf("resolve UUID after create for %q: %w", spec.ClientID, err)
+	}
+	if spec.ServiceAccountOwnerUID != "" {
+		owned, err := c.getOwnedServiceAccount(ctx, realm, spec.ClientID, spec.ServiceAccountOwnerUID)
+		if err != nil || owned.ID != uuid {
+			return "", ErrApplicationPrecondition
+		}
+	}
+	var secret struct {
+		Value string `json:"value"`
+	}
+	if err := c.get(ctx, adminRealmsPath+realm+clientsPath+uuid+clientSecretPath, &secret); err != nil {
+		return "", fmt.Errorf("fetch client secret: %w", err)
+	}
+	return secret.Value, nil
 }
 
 // CreateAppSpec holds the fields needed to create an OIDC client.
@@ -1433,6 +1445,24 @@ func (c *Client) UpdateApp(ctx context.Context, realm string, spec CreateAppSpec
 func (c *Client) SyncClientAttributes(ctx context.Context, realm, clientID string, attrs map[string]string) error {
 	return c.syncClientAttributes(ctx, realm, clientID, "", attrs)
 }
+
+// nextClientAttributes builds the attribute map for an update: reserved and
+// adopted service attributes of the current client survive, caller attributes
+// are merged on top.
+func nextClientAttributes(payload map[string]any, attrs map[string]string) map[string]any {
+	next := make(map[string]any, len(attrs)+len(reservedAppAttributeKeys))
+	if current, ok := payload["attributes"].(map[string]any); ok {
+		preserveAdoptedServiceAttributes(payload, current, next)
+		for key := range reservedAppAttributeKeys {
+			if value, exists := current[key]; exists {
+				next[key] = value
+			}
+		}
+	}
+	mergeAppAttributes(next, attrs)
+	return next
+}
+
 func (c *Client) syncClientAttributes(ctx context.Context, realm, clientID, ownerUID string, attrs map[string]string) error {
 	uuid, err := c.resolveClientUUID(ctx, realm, clientID)
 	if err != nil {
@@ -1454,17 +1484,7 @@ func (c *Client) syncClientAttributes(ctx context.Context, realm, clientID, owne
 		}
 	}
 	delete(payload, "secret")
-	nextAttributes := make(map[string]any, len(attrs)+len(reservedAppAttributeKeys))
-	if current, ok := payload["attributes"].(map[string]any); ok {
-		preserveAdoptedServiceAttributes(payload, current, nextAttributes)
-		for key := range reservedAppAttributeKeys {
-			if value, exists := current[key]; exists {
-				nextAttributes[key] = value
-			}
-		}
-	}
-	mergeAppAttributes(nextAttributes, attrs)
-	payload["attributes"] = nextAttributes
+	payload["attributes"] = nextClientAttributes(payload, attrs)
 
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -1973,7 +1993,7 @@ func (c *Client) SyncRealmRoleIfOwned(ctx context.Context, realm string, role Re
 	if len(values) != 1 || values[0] != owner {
 		return ErrRoleOwnershipConflict
 	}
-	if _, exists := existing.Attributes["hanko.sh/adoption-receipt"]; exists {
+	if _, exists := existing.Attributes[adoptionReceiptAttribute]; exists {
 		if !QualifiedRoleAttributes(role.Attributes) {
 			return ErrAdoptionPrecondition
 		}

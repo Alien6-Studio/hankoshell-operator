@@ -11,10 +11,18 @@ import tarfile
 import tempfile
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from tools.qualification.checks import release_contract as contract
 from tools.release import attest_release as attest
+
+CHECKPOINT_JSON = "checkpoint.json"
+IMAGE_TAR = "image.tar"
+DELIVERY_TAR = "delivery.tar"
+ATTEST_YAML = "attest.yaml"
+APPLICATION_OCTET_STREAM = "application/octet-stream"
+ARTIFACTHUB_REPO_YML = "artifacthub-repo.yml"
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -103,7 +111,7 @@ def hashes(root):
     for path in sorted(root.rglob("*")):
         if path.is_symlink() or (not path.is_dir() and not path.is_file()):
             raise ValueError("Unexpected delivery filesystem entry")
-        if path.is_file() and path.name != "checkpoint.json":
+        if path.is_file() and path.name != CHECKPOINT_JSON:
             result[path.relative_to(root).as_posix()] = contract.security.sha256(path)
     return result
 
@@ -117,16 +125,16 @@ def checkpoint(root, version, revision, image):
 
 
 def verify_checkpoint(root, version, revision):
-    record = json.loads((root / "checkpoint.json").read_text())
+    record = json.loads((root / CHECKPOINT_JSON).read_text())
     if record != checkpoint(root, version, revision, record["image"]):
         raise ValueError("Release checkpoint content or identity changed")
-    expected = {"image.tar"} | {"dist/" + name for name in attest.delivery_files(
+    expected = {IMAGE_TAR} | {"dist/" + name for name in attest.delivery_files(
         root / "dist", version, revision, record["image"], fresh_scan=False)} | {
         "release-evidence/attest-verification.json", "release-evidence/hankoshell-operator-attest.tar.gz"}
     if set(record["files"]) != expected:
         raise ValueError("Unexpected checkpoint artifacts")
     contract.security.verify(root / "dist", revision, version, record["image"].split("@")[1],
-                             root / "image.tar", fresh=False)
+                             root / IMAGE_TAR, fresh=False)
     return record
 
 
@@ -157,15 +165,15 @@ def restore(registry, reference, output, version, revision):
         # Resolve once, then pull by immutable digest, never by a moving tag.
         repository = reference.split("@", 1)[0] if "@" in reference else reference.rsplit(":", 1)[0]
         registry.pull(repository + "@" + digest, downloaded)
-        if {path.name for path in downloaded.iterdir()} != {"delivery.tar"}:
+        if {path.name for path in downloaded.iterdir()} != {DELIVERY_TAR}:
             raise ValueError("Unexpected checkpoint OCI layers")
-        extract(downloaded / "delivery.tar", output)
+        extract(downloaded / DELIVERY_TAR, output)
     return verify_checkpoint(output, version, revision)
 
 
 def save(registry, reference, root, version, revision, image):
     record = checkpoint(root, version, revision, image)
-    (root / "checkpoint.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+    (root / CHECKPOINT_JSON).write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
     verify_checkpoint(root, version, revision)
     # Workflow concurrency serializes cooperating releases. Never overwrite an
     # already committed candidate, including after a lost push acknowledgement.
@@ -175,9 +183,9 @@ def save(registry, reference, root, version, revision, image):
             if existing != record:
                 raise ValueError("Another delivery is already committed for this version")
             return
-        archive = Path(temp) / "delivery.tar"
+        archive = Path(temp) / DELIVERY_TAR
         with tarfile.open(archive, "w") as package:
-            for name in ["checkpoint.json", *sorted(record["files"])]:
+            for name in [CHECKPOINT_JSON, *sorted(record["files"])]:
                 package.add(root / name, arcname=name, recursive=False)
         registry.push_file(reference, archive, "application/vnd.hankoshell.release.checkpoint.v1.tar")
         stored = restore(registry, reference, Path(temp) / "stored", version, revision)
@@ -187,7 +195,7 @@ def save(registry, reference, root, version, revision, image):
 
 def verify_attest(root, tool, config):
     attest.validate_public_identity(config, tool)
-    record = verify_checkpoint(root, contract.VERSION, json.loads((root / "checkpoint.json").read_text())["revision"])
+    record = verify_checkpoint(root, contract.VERSION, json.loads((root / CHECKPOINT_JSON).read_text())["revision"])
     if (root / "dist" / attest.PUBLIC_KEY_FILE).read_text() != attest.public_key_pem(config["PUBLIC_KEY"]):
         raise ValueError("Checkpoint signer is not the configured trusted Attest signer")
     with tempfile.TemporaryDirectory() as temp:
@@ -195,7 +203,7 @@ def verify_attest(root, tool, config):
         # The delivery evidence tar contains directories as well as files.
         with tarfile.open(root / "release-evidence/hankoshell-operator-attest.tar.gz") as package:
             members = package.getmembers()
-            allowed = {"attest.yaml", "receipt.yaml", "delivery", "delivery/manifest.json"} | {
+            allowed = {ATTEST_YAML, "receipt.yaml", "delivery", "delivery/manifest.json"} | {
                 "delivery/" + path.name for path in (root / "dist").iterdir()}
             if {member.name for member in members} != allowed:
                 raise ValueError("Unexpected files or private material in the Attest workspace")
@@ -204,10 +212,10 @@ def verify_attest(root, tool, config):
             if sum(m.size for m in members) > 64 * 1024**2 or len({m.name for m in members}) != len(members):
                 raise ValueError("Invalid Attest workspace size or duplicate entries")
             package.extractall(workspace, filter="data")
-        if (workspace / "attest.yaml").read_bytes() != (ROOT / "attest.yaml").read_bytes():
+        if (workspace / ATTEST_YAML).read_bytes() != (ROOT / ATTEST_YAML).read_bytes():
             raise ValueError("Checkpoint uses a different Attest verification pipeline")
         delivery = workspace / "delivery"
-        if set(path.name for path in delivery.iterdir()) != set(path.name for path in (root / "dist").iterdir()) | {"manifest.json"}:
+        if {path.name for path in delivery.iterdir()} != {path.name for path in (root / "dist").iterdir()} | {"manifest.json"}:
             raise ValueError("Unexpected Attest delivery artifacts")
         for path in (root / "dist").iterdir():
             if (delivery / path.name).read_bytes() != path.read_bytes():
@@ -228,50 +236,60 @@ def verify_attest(root, tool, config):
         attest.validate_verdict(verdict, config["PUBLIC_KEY"], receipt)
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def check_destination(url):
+    endpoint = urlsplit(url)
+    if (endpoint.scheme != "https" or endpoint.hostname not in ("api.github.com", "uploads.github.com")
+            or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443)):
+        raise ValueError("Unexpected GitHub credential destination")
+
+
+def fetch_redirect(location, budget):
+    redirect = urlsplit(location)
+    if redirect.scheme != "https" or redirect.username or redirect.password or redirect.fragment:
+        raise ValueError("Unsafe release asset redirect")
+    with build_opener(NoRedirect()).open(location, timeout=120) as response:
+        body = response.read(budget + 1)
+    if len(body) > budget:
+        raise ValueError("GitHub asset exceeds the size budget")
+    return body
+
+
 class GitHub:
     def __init__(self, token, api="https://api.github.com"):
         self.token, self.api = token, api
 
     def request(self, method, path, data=None, content_type="application/json"):
         url = path if path.startswith("https://") else self.api + path
-        endpoint = urlsplit(url)
-        if (endpoint.scheme != "https" or endpoint.hostname not in ("api.github.com", "uploads.github.com")
-                or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443)):
-            raise ValueError("Unexpected GitHub credential destination")
+        check_destination(url)
         # Never follow redirects carrying the administrative GitHub credential.
         # Asset verification uses its API endpoint with Accept: octet-stream;
         # the redirect is fetched separately, without the Authorization header.
         headers = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "Content-Type": content_type}
-        if content_type == "application/octet-stream" and method == "GET":
+        if content_type == APPLICATION_OCTET_STREAM and method == "GET":
             headers["Accept"] = content_type
-        budget = 64 * 1024**2 if headers["Accept"] == "application/octet-stream" else 1024**2
-        from urllib.request import HTTPRedirectHandler, build_opener
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, *_args, **_kwargs):
-                return None
+        budget = 64 * 1024**2 if headers["Accept"] == APPLICATION_OCTET_STREAM else 1024**2
         request = Request(url, data=data, headers=headers, method=method)
         try:
             response = build_opener(NoRedirect()).open(request, timeout=120)
         except HTTPError as error:
             if method == "GET" and error.code == 404:
                 return None
-            if method == "GET" and error.code == 302 and headers["Accept"] == "application/octet-stream":
-                location = error.headers["Location"]
-                redirect = urlsplit(location)
-                if redirect.scheme != "https" or redirect.username or redirect.password or redirect.fragment:
-                    raise ValueError("Unsafe release asset redirect")
-                with build_opener(NoRedirect()).open(location, timeout=120) as response:
-                    body = response.read(budget + 1)
-                if len(body) > budget:
-                    raise ValueError("GitHub asset exceeds the size budget")
-                return body
+            if method == "GET" and error.code == 302 and headers["Accept"] == APPLICATION_OCTET_STREAM:
+                return fetch_redirect(error.headers["Location"], budget)
             raise RuntimeError("GitHub API request failed") from None
         with response:
             body = response.read(budget + 1)
         if len(body) > budget:
             raise ValueError("GitHub API response exceeds the size budget")
-        return body if headers["Accept"] == "application/octet-stream" else json.loads(body) if body else None
+        if headers["Accept"] == APPLICATION_OCTET_STREAM:
+            return body
+        return json.loads(body) if body else None
 
     def release(self, tag):
         contract.versioning.from_tag(tag)
@@ -290,7 +308,7 @@ class GitHub:
                 raise ValueError("Unexpected release asset count")
 
     def asset(self, asset):
-        return self.request("GET", f'/repos/{REPOSITORY}/releases/assets/{asset["id"]}', content_type="application/octet-stream")
+        return self.request("GET", f'/repos/{REPOSITORY}/releases/assets/{asset["id"]}', content_type=APPLICATION_OCTET_STREAM)
 
     def create(self, tag, revision, notes):
         version = contract.versioning.from_tag(tag)
@@ -302,7 +320,7 @@ class GitHub:
     def upload(self, release, path):
         from urllib.parse import quote
         url = release["upload_url"].split("{")[0] + "?name=" + quote(path.name)
-        self.request("POST", url, path.read_bytes(), "application/octet-stream")
+        self.request("POST", url, path.read_bytes(), APPLICATION_OCTET_STREAM)
 
     def delete_incomplete(self, release, asset):
         if not release["draft"] or asset.get("state") != "starter" or asset.get("size") != 0:
@@ -327,7 +345,7 @@ def rehearse_promotion(registry, github, root, *, image_repository, chart_reposi
     # Rehearsals share retry logic, but cannot target GHCR or a real GitHub API.
     if (not isinstance(github, NonpublishableGitHubFixture) or isinstance(github, GitHub)
             or registry.flags != ["--plain-http"]
-            or not all(re.fullmatch(r"127\.0\.0\.1:[0-9]+/[a-z0-9/-]+", value)
+            or not all(re.fullmatch(r"(?a)127\.0\.0\.1:\d+/[a-z0-9/-]+", value)
                        for value in (image_repository, chart_repository))
             or image_repository.split("/")[0] != chart_repository.split("/")[0]):
         raise ValueError("Nonpublishable rehearsal requires loopback registry and in-memory GitHub storage")
@@ -341,64 +359,41 @@ def promote(registry, github, root, *, image_repository=IMAGE, chart_repository=
                     chart_repository=chart_repository, fresh_evidence=fresh_evidence)
 
 
-def _promote(registry, github, root, *, image_repository, chart_repository, fresh_evidence):
-    record = verify_checkpoint(root, contract.VERSION, json.loads((root / "checkpoint.json").read_text())["revision"])
-    # A historical signed report is not a current security gate. Every attempt
-    # must also pass a fresh scan of the committed archive under today's policy.
-    digest = record["image"].split("@")[1]
-    contract.security.verify(fresh_evidence or root.parent / "fresh-scan", record["revision"], record["version"], digest, root / "image.tar")
-    version, dist = record["version"], root / "dist"
-    tag = contract.versioning.public_tag(version)
-    chart = contract.metadata.chart_file(dist, version)
-    chart_version = contract.metadata.chart_metadata(chart)["version"]
-    image_tag, chart_tag = image_repository + ":" + version, chart_repository + ":" + chart_version
-    metadata_tag = chart_repository + ":artifacthub.io"
-    files = {path.name: path for directory in (dist, root / "release-evidence") for path in directory.iterdir()}
-    # Complete preflight before the first publication write. An existing,
-    # conflicting artifact or release is an error, not permission to overwrite.
-    existing_image = registry.resolve(image_tag)
-    if existing_image not in (None, digest):
-        raise ValueError("Existing versioned image has a different digest")
-    chart_exists = matching_file(registry, chart_tag, chart)
-    metadata_exists = matching_file(registry, metadata_tag, dist / "artifacthub-repo.yml")
-    release = github.release(tag)
-    existing_assets = {}
-    incomplete_assets = {}
-    if release:
-        if (release["tag_name"] != tag or release["target_commitish"] != record["revision"] or release["name"] != "v" + version
-                or release["body"] != contract.notes(version) or release["prerelease"] is not ("-" in version)):
-            raise ValueError("Existing release metadata differs")
-        for asset in github.assets(release):
-            if asset["name"] not in files or asset["name"] in existing_assets or asset["name"] in incomplete_assets:
-                raise ValueError("Unexpected release asset")
-            if release["draft"] and asset.get("state") == "starter" and asset.get("size") == 0:
-                incomplete_assets[asset["name"]] = asset
-                continue
-            if asset.get("state") != "uploaded" or asset.get("size") != files[asset["name"]].stat().st_size:
-                raise ValueError("Existing release asset is incomplete or has a conflicting size")
-            if hashlib.sha256(github.asset(asset)).hexdigest() != contract.security.sha256(files[asset["name"]]):
-                raise ValueError("Existing release asset differs")
-            existing_assets[asset["name"]] = asset
-        if not release["draft"]:
-            if set(existing_assets) != set(files) or not (existing_image and chart_exists and metadata_exists):
-                raise ValueError("A published release is incomplete; automatic mutation is forbidden")
-            return
-    if existing_image is None:
-        registry.tag(image_repository + "@" + digest, version)
-    if registry.resolve(image_tag) != digest:
-        raise ValueError("Image promotion did not retain the scanned digest")
-    if not chart_exists:
-        registry.push_chart(chart, chart_repository)
-        if not matching_file(registry, chart_tag, chart):
-            raise ValueError("Chart publication was not acknowledged")
-    if not metadata_exists:
-        registry.push_file(metadata_tag, dist / "artifacthub-repo.yml",
-            "application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml",
-            "/dev/null:application/vnd.cncf.artifacthub.config.v1+yaml")
-        if not matching_file(registry, metadata_tag, dist / "artifacthub-repo.yml"):
-            raise ValueError("Catalog metadata publication was not acknowledged")
-    if release is None:
-        release = github.create(tag, record["revision"], contract.notes(version))
+def check_release_metadata(release, tag, revision, version):
+    if (release["tag_name"] != tag or release["target_commitish"] != revision or release["name"] != "v" + version
+            or release["body"] != contract.notes(version) or release["prerelease"] is not ("-" in version)):
+        raise ValueError("Existing release metadata differs")
+
+
+def classify_release_assets(github, release, files, existing_assets, incomplete_assets):
+    for asset in github.assets(release):
+        if asset["name"] not in files or asset["name"] in existing_assets or asset["name"] in incomplete_assets:
+            raise ValueError("Unexpected release asset")
+        if release["draft"] and asset.get("state") == "starter" and asset.get("size") == 0:
+            incomplete_assets[asset["name"]] = asset
+            continue
+        if asset.get("state") != "uploaded" or asset.get("size") != files[asset["name"]].stat().st_size:
+            raise ValueError("Existing release asset is incomplete or has a conflicting size")
+        if hashlib.sha256(github.asset(asset)).hexdigest() != contract.security.sha256(files[asset["name"]]):
+            raise ValueError("Existing release asset differs")
+        existing_assets[asset["name"]] = asset
+
+
+def publish_chart(registry, chart, chart_repository, chart_tag):
+    registry.push_chart(chart, chart_repository)
+    if not matching_file(registry, chart_tag, chart):
+        raise ValueError("Chart publication was not acknowledged")
+
+
+def publish_catalog_metadata(registry, metadata_tag, path):
+    registry.push_file(metadata_tag, path,
+        "application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml",
+        "/dev/null:application/vnd.cncf.artifacthub.config.v1+yaml")
+    if not matching_file(registry, metadata_tag, path):
+        raise ValueError("Catalog metadata publication was not acknowledged")
+
+
+def upload_release_assets(github, release, files, existing_assets, incomplete_assets):
     for name, path in sorted(files.items()):
         if name in incomplete_assets:
             # GitHub documents this empty starter state after a failed upload.
@@ -413,6 +408,63 @@ def _promote(registry, github, root, *, image_repository, chart_repository, fres
         raise ValueError("Incomplete release assets")
     if any(hashlib.sha256(github.asset(asset)).hexdigest() != contract.security.sha256(files[asset["name"]]) for asset in assets):
         raise ValueError("Release asset upload changed content")
+
+
+def _promote(registry, github, root, *, image_repository, chart_repository, fresh_evidence):
+    record = verify_checkpoint(root, contract.VERSION, json.loads((root / CHECKPOINT_JSON).read_text())["revision"])
+    # A historical signed report is not a current security gate. Every attempt
+    # must also pass a fresh scan of the committed archive under today's policy.
+    digest = record["image"].split("@")[1]
+    contract.security.verify(fresh_evidence or root.parent / "fresh-scan", record["revision"], record["version"], digest, root / IMAGE_TAR)
+    version, dist = record["version"], root / "dist"
+    tag = contract.versioning.public_tag(version)
+    chart = contract.metadata.chart_file(dist, version)
+    chart_version = contract.metadata.chart_metadata(chart)["version"]
+    image_tag, chart_tag = image_repository + ":" + version, chart_repository + ":" + chart_version
+    metadata_tag = chart_repository + ":artifacthub.io"
+    files = {path.name: path for directory in (dist, root / "release-evidence") for path in directory.iterdir()}
+    # Complete preflight before the first publication write. An existing,
+    # conflicting artifact or release is an error, not permission to overwrite.
+    existing_image = registry.resolve(image_tag)
+    if existing_image not in (None, digest):
+        raise ValueError("Existing versioned image has a different digest")
+    chart_exists = matching_file(registry, chart_tag, chart)
+    metadata_exists = matching_file(registry, metadata_tag, dist / ARTIFACTHUB_REPO_YML)
+    release = github.release(tag)
+    existing_assets = {}
+    incomplete_assets = {}
+    if release:
+        check_release_metadata(release, tag, record["revision"], version)
+        classify_release_assets(github, release, files, existing_assets, incomplete_assets)
+        if not release["draft"]:
+            if set(existing_assets) != set(files) or not (existing_image and chart_exists and metadata_exists):
+                raise ValueError("A published release is incomplete; automatic mutation is forbidden")
+            return
+    if existing_image is None:
+        registry.tag(image_repository + "@" + digest, version)
+    if registry.resolve(image_tag) != digest:
+        raise ValueError("Image promotion did not retain the scanned digest")
+    if not chart_exists:
+        publish_chart(registry, chart, chart_repository, chart_tag)
+    if not metadata_exists:
+        publish_catalog_metadata(registry, metadata_tag, dist / ARTIFACTHUB_REPO_YML)
+    if release is None:
+        release = github.create(tag, record["revision"], contract.notes(version))
+    upload_release_assets(github, release, files, existing_assets, incomplete_assets)
+
+
+def restore_checkpoint(registry, reference, args):
+    candidate = args.candidate_digest or registry.resolve(reference)
+    if candidate and not re.fullmatch(r"sha256:[0-9a-f]{64}", candidate):
+        raise ValueError("Invalid checkpoint manifest digest")
+    record = restore(registry, IMAGE + "@" + candidate, args.root, args.version, args.revision) if candidate else None
+    if args.candidate_digest and record is None:
+        raise ValueError("The selected immutable release checkpoint is missing")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write("restored=" + str(record is not None).lower() + "\n")
+        if record:
+            output.write("digest=" + record["image"].split("@")[1] + "\n")
+            output.write("candidate_digest=" + candidate + "\n")
 
 
 def main():
@@ -432,20 +484,10 @@ def main():
     registry = Registry(args.oras, args.helm)
     reference = IMAGE + ":delivery-candidate-" + args.version
     if args.mode == "restore":
-        candidate = args.candidate_digest or registry.resolve(reference)
-        if candidate and not re.fullmatch(r"sha256:[0-9a-f]{64}", candidate):
-            raise ValueError("Invalid checkpoint manifest digest")
-        record = restore(registry, IMAGE + "@" + candidate, args.root, args.version, args.revision) if candidate else None
-        if args.candidate_digest and record is None:
-            raise ValueError("The selected immutable release checkpoint is missing")
-        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write("restored=" + str(record is not None).lower() + "\n")
-            if record:
-                output.write("digest=" + record["image"].split("@")[1] + "\n")
-                output.write("candidate_digest=" + candidate + "\n")
+        restore_checkpoint(registry, reference, args)
     elif args.mode == "manifest":
         record = checkpoint(args.root, args.version, args.revision, args.image)
-        (args.root / "checkpoint.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+        (args.root / CHECKPOINT_JSON).write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
         verify_checkpoint(args.root, args.version, args.revision)
     elif args.mode == "save":
         save(registry, reference, args.root, args.version, args.revision, args.image)

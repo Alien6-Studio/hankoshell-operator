@@ -12,9 +12,12 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
-import signal
 import tempfile
 import time
+
+CLIENT_SECRET = "/client-secret"
+HANKO_OPERATOR_HANKO_SH = "hanko-operator.hanko.sh"
+
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -38,6 +41,26 @@ PARTITION_SECONDS = 300
 def configuration_writes(state, peer, key):
     return {route: count for route, count in state.get(key, {}).get(peer, {}).items()
             if not route.endswith("/protocol/openid-connect/token")}
+
+
+def require_no_isolated_write(provider, baseline, peer, message):
+    for key in ("peer_counts", "peer_attempted_counts"):
+        if configuration_writes(provider, peer, key) != configuration_writes(baseline, peer, key):
+            raise ValueError(message)
+
+
+class SampleClock:
+    """Track monotonic and wall sampling gaps across both partition phases."""
+    def __init__(self):
+        self.started = self.monotonic = time.monotonic()
+        self.wall = time.time()
+
+    def tick(self, evidence):
+        now, wall = time.monotonic(), time.time()
+        gap = max(scale.measure.sampling_gap(self.monotonic, now), scale.measure.sampling_gap(self.wall, wall))
+        self.monotonic, self.wall = now, wall
+        evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap), 3)
+        return now
 
 
 def process_epoch(pod):
@@ -106,7 +129,7 @@ def acquisition_checks(receipt, expected, before, after, acquired, state, path):
         "observe_remains_unmanaged": not acquired["metadata"].get("finalizers") and not acquired.get("status", {}).get("secretRef"),
         "single_accepted_receipt_write": state["counts"].get("PUT " + path) == 1,
         "single_attempted_receipt_write": state["attempted_counts"].get("PUT " + path) == 1,
-        "no_target_credential_read": reads.get(path + "/client-secret", 0) == 0}
+        "no_target_credential_read": reads.get(path + CLIENT_SECRET, 0) == 0}
 
 
 class Transactions(fleet.Fleet):
@@ -127,13 +150,60 @@ class Transactions(fleet.Fleet):
                 "one caller-source API partition with observed natural lease expiry; not arbitrary partitions or a fencing proof",
                 "delegation apply has a separate installed HA report; not every journal, replica clock skew or production HA"])
 
+    def await_handoff(self, path, before, holder, process, lease, evidence, clock):
+        pod_name, epoch = process
+        current = holder
+        while time.monotonic() - clock.started < 120:
+            clock.tick(evidence)
+            spec = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
+            current = spec.get("holderIdentity", "")
+            evidence["samples"] += 1
+            if current and current != holder:
+                break
+            if spec.get("renewTime") != lease.get("renewTime"):
+                raise ValueError("Partitioned holder continued lease renewal")
+            evidence["old_process_observed_alive"] |= process_epoch(self.get("pod", pod_name)) == epoch
+            native_role = self.api("GET", path)
+            # Re-read around the provider read: a legitimate new leader may
+            # have acquired its lease while the administrator was observing.
+            if native_role != before and self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") == holder:
+                raise ValueError("Provider changed before lease handoff")
+            time.sleep(1)
+        return current
+
+    def hold_partition(self, name, partition, current, evidence, clock):
+        peer, baseline, partition_rule = partition
+        started = clock.started
+        recovery_deadline, recovered = time.monotonic() + 180, False
+        # Keep the original caller isolated for the complete fault interval.
+        # A quick handoff alone cannot prove absence of a delayed stale write.
+        while time.monotonic() - started < PARTITION_SECONDS:
+            clock.tick(evidence)
+            evidence["samples"] += 1
+            if self.observe_control("api").get("rule") != partition_rule:
+                raise ValueError("Caller partition ended before the required observation interval")
+            if self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity") != current:
+                raise ValueError("Lease holder changed during the measured partition interval")
+            if ready_current(self.get("hankorole", name)) and time.monotonic() <= recovery_deadline:
+                recovered = True
+            if not recovered and time.monotonic() >= recovery_deadline:
+                raise ValueError("New holder did not recover within the unchanged 180-second budget")
+            require_no_isolated_write(self.observe_control("keycloak"), baseline, peer, "Isolated holder attempted a delayed provider mutation")
+            time.sleep(max(0, min(2, PARTITION_SECONDS - (time.monotonic() - started))))
+        now = clock.tick(evidence)
+        if self.observe_control("api").get("rule") != partition_rule:
+            raise ValueError("Caller partition was not retained through the final sample")
+        if not recovered:
+            raise ValueError("New holder recovery was not observed under the partition")
+        return now
+
     def lease_partition(self):
         """Isolate only the live holder; let client-go expire and replace it."""
         name, path = "ha-partition-role", "/admin/realms/managed/roles/ha-partition-role"
         self.apply(installed.object_value("HankoRole", name, {"realmRef": "managed", "name": name, "description": "before-partition"}, labels=TENANT))
         wait("partition role baseline", lambda: ready_current(self.get("hankorole", name)), 180)
         before = self.api("GET", path)
-        holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+        holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
         pod_name = holder.rsplit("_", 1)[0]
         pod = self.get("pod", pod_name)
         epoch, peer = process_epoch(pod), pod.get("status", {}).get("podIP")
@@ -152,70 +222,18 @@ class Transactions(fleet.Fleet):
         self.scraper.close()
         time.sleep(2)  # Separate already-admitted work from the changed intent.
         baseline = self.observe_control("keycloak")
-        lease = self.get("lease", "hanko-operator.hanko.sh")["spec"]
+        lease = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]
         self.patch("hankorole", name, {"spec": {"description": "after-partition"}})
-        started = previous = time.monotonic()
-        previous_wall = time.time()
-        current = holder
-        while time.monotonic() - started < 120:
-            now = time.monotonic()
-            gap = scale.measure.sampling_gap(previous, now)
-            wall = time.time()
-            wall_gap = scale.measure.sampling_gap(previous_wall, wall)
-            previous_wall = wall
-            previous = now
-            evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap, wall_gap), 3)
-            spec = self.get("lease", "hanko-operator.hanko.sh")["spec"]
-            current = spec.get("holderIdentity", "")
-            evidence["samples"] += 1
-            if current and current != holder:
-                break
-            if spec.get("renewTime") != lease.get("renewTime"):
-                raise ValueError("Partitioned holder continued lease renewal")
-            evidence["old_process_observed_alive"] |= process_epoch(self.get("pod", pod_name)) == epoch
-            native_role = self.api("GET", path)
-            # Re-read around the provider read: a legitimate new leader may
-            # have acquired its lease while the administrator was observing.
-            if native_role != before and self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity") == holder:
-                raise ValueError("Provider changed before lease handoff")
-            time.sleep(1)
+        clock = SampleClock()
+        started = clock.started
+        current = self.await_handoff(path, before, holder, (pod_name, epoch), lease, evidence, clock)
         if not current or current == holder or not evidence["old_process_observed_alive"]:
             raise ValueError("No observed live-holder partition and natural lease replacement")
         evidence["leader_handoff_seconds"] = round(time.monotonic() - started, 3)
-        recovery_deadline, recovered = time.monotonic() + 180, False
-        # Keep the original caller isolated for the complete fault interval.
-        # A quick handoff alone cannot prove absence of a delayed stale write.
-        while time.monotonic() - started < PARTITION_SECONDS:
-            now, wall = time.monotonic(), time.time()
-            gap = max(scale.measure.sampling_gap(previous, now), scale.measure.sampling_gap(previous_wall, wall))
-            previous, previous_wall = now, wall
-            evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap), 3)
-            evidence["samples"] += 1
-            if self.observe_control("api").get("rule") != partition_rule:
-                raise ValueError("Caller partition ended before the required observation interval")
-            if self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity") != current:
-                raise ValueError("Lease holder changed during the measured partition interval")
-            if ready_current(self.get("hankorole", name)) and time.monotonic() <= recovery_deadline:
-                recovered = True
-            if not recovered and time.monotonic() >= recovery_deadline:
-                raise ValueError("New holder did not recover within the unchanged 180-second budget")
-            provider = self.observe_control("keycloak")
-            for key in ("peer_counts", "peer_attempted_counts"):
-                if configuration_writes(provider, peer, key) != configuration_writes(baseline, peer, key):
-                    raise ValueError("Isolated holder attempted a delayed provider mutation")
-            time.sleep(max(0, min(2, PARTITION_SECONDS - (time.monotonic() - started))))
-        now, wall = time.monotonic(), time.time()
-        gap = max(scale.measure.sampling_gap(previous, now), scale.measure.sampling_gap(previous_wall, wall))
-        evidence["max_sample_gap_seconds"] = round(max(evidence["max_sample_gap_seconds"], gap), 3)
-        if self.observe_control("api").get("rule") != partition_rule:
-            raise ValueError("Caller partition was not retained through the final sample")
-        if not recovered:
-            raise ValueError("New holder recovery was not observed under the partition")
+        now = self.hold_partition(name, (peer, baseline, partition_rule), current, evidence, clock)
         evidence["isolated_seconds"] = round(now - started, 3)
         provider = self.observe_control("keycloak")
-        for key in ("peer_counts", "peer_attempted_counts"):
-            if configuration_writes(provider, peer, key) != configuration_writes(baseline, peer, key):
-                raise ValueError("Isolated holder attempted provider mutation after authority loss")
+        require_no_isolated_write(provider, baseline, peer, "Isolated holder attempted provider mutation after authority loss")
         new_peer = self.get("pod", current.rsplit("_", 1)[0])["status"]["podIP"]
         route = "PUT " + path
         counts = [provider.get(key, {}).get(new_peer, {}).get(route, 0) - baseline.get(key, {}).get(new_peer, {}).get(route, 0)
@@ -236,7 +254,7 @@ class Transactions(fleet.Fleet):
         self.record("five_minute_partition_retains_single_writer_after_handoff", evidence["isolated_seconds"] >= PARTITION_SECONDS)
 
     def replace_leader(self):
-        holder = self.get("lease", "hanko-operator.hanko.sh")["spec"]["holderIdentity"]
+        holder = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"]["holderIdentity"]
         pod = holder.rsplit("_", 1)[0]
         self.stop_log_capture()
         # Wait for this exact process to disappear before releasing either
@@ -247,7 +265,7 @@ class Transactions(fleet.Fleet):
         self.scraper.close()
         self.kubectl("rollout", "status", "deployment/system-operator", "-n", "auth", "--timeout=180s")
         scale.Scale.await_leader(self)
-        current = self.get("lease", "hanko-operator.hanko.sh")["spec"].get("holderIdentity")
+        current = self.get("lease", HANKO_OPERATOR_HANKO_SH)["spec"].get("holderIdentity")
         if not current or current == holder:
             raise ValueError("Transaction recovery did not replace the lease holder")
         self.start_log_capture()
@@ -269,7 +287,7 @@ class Transactions(fleet.Fleet):
         secret = self.get("secret", "hanko-sa-" + name)
         old = self.secret_value(name)
         uuid = self.client("managed", name)["id"]
-        path = "/admin/realms/managed/clients/" + uuid + "/client-secret"
+        path = "/admin/realms/managed/clients/" + uuid + CLIENT_SECRET
         secret_path = "/api/v1/namespaces/auth/secrets/hanko-sa-" + name
         root_path = "/apis/hanko.sh/v1alpha1/namespaces/auth/hankoserviceaccounts/" + name
         # An unknown initial rotation time makes the interval immediately due.
@@ -283,9 +301,12 @@ class Transactions(fleet.Fleet):
         wait("distinct already-due rotation trigger", trigger_ready, 5)
         self.control("api", None, reset=True)
         self.control("keycloak", None, reset=True)
-        target, rule = ("keycloak", {"method": "POST", "path": path}) if boundary == "native_rotation" else (
-            "api", {"method": "PATCH", "path": secret_path} if boundary == "secret_output" else
-            {"method": "PATCH", "path": root_path, "annotation": ROTATION, "step": "Committed"})
+        if boundary == "native_rotation":
+            target, rule = "keycloak", {"method": "POST", "path": path}
+        elif boundary == "secret_output":
+            target, rule = "api", {"method": "PATCH", "path": secret_path}
+        else:
+            target, rule = "api", {"method": "PATCH", "path": root_path, "annotation": ROTATION, "step": "Committed"}
         self.control(target, {**rule, "action": "lost-ack"})
         self.patch("hankoserviceaccount", name, {"spec": {"secretRotationPolicy": {
             "enabled": True, "intervalDays": 30, "forceRotateAt": force}}})
@@ -333,7 +354,7 @@ class Transactions(fleet.Fleet):
         # successful authorization outcomes. 26.7.5's view-clients profile can
         # read credentials; do not claim provider-level separation on that cell.
         expected = {"26.7.5": 200, "26.8.2": 403}[self.args.keycloak_version]
-        response = self.api("GET", path + "/client-secret", token=self.reader_token, expected=(expected,))
+        response = self.api("GET", path + CLIENT_SECRET, token=self.reader_token, expected=(expected,))
         if expected == 200 and response.get("value") != credential:
             raise ValueError("Reader credential response did not prove the observed provider permission")
         self.report["reader_profile"] = {"credential_read_http_status": expected,
@@ -480,26 +501,7 @@ def main():
     if args.output.exists():
         raise ValueError("Transaction evidence output must be fresh")
     with tempfile.TemporaryDirectory(prefix="hankoshell-transactions-private-") as directory:
-        fixture, error = Transactions(args, Path(directory)), None
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        try:
-            fixture.qualify()
-            scale.checkout(args.revision)
-        except BaseException as caught:
-            error = caught
-            fixture.report.update(complete=False, failure_type=type(caught).__name__)
-            if isinstance(caught, Exception):
-                system.diagnostics.capture(fixture, caught)
-        finally:
-            try:
-                fixture.cleanup()
-                fixture.report["cleanup_complete"] = True
-            except Exception:
-                fixture.report.update(complete=False, cleanup_complete=False)
-                error = error or RuntimeError("Disposable transaction cleanup failed")
-            args.output.write_text(native.safe_report(fixture.public_evidence(), fixture.sensitive))
-        if error:
-            raise error
+        scale.qualify_disposable(Transactions(args, Path(directory)), args.revision, args.output, "Disposable transaction cleanup failed")
 
 
 if __name__ == "__main__":

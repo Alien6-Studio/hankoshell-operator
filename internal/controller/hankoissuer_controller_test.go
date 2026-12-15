@@ -27,10 +27,10 @@ func TestHankoIssuerReconcilesExactAPIHostAllowlist(t *testing.T) {
 			Host: "auth.hanko.sh", RealmRef: realm.Name,
 		},
 	}
-	trunxIssuer := &hankoshv1alpha1.HankoIssuer{
-		ObjectMeta: metav1.ObjectMeta{Name: "trunx", Namespace: namespace},
+	demoIssuer := &hankoshv1alpha1.HankoIssuer{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: namespace},
 		Spec: hankoshv1alpha1.HankoIssuerSpec{
-			Host: "auth.trunx.io", RealmRef: realm.Name,
+			Host: "auth.demo.example", RealmRef: realm.Name,
 		},
 	}
 	deployment := &appsv1.Deployment{
@@ -41,28 +41,28 @@ func TestHankoIssuerReconcilesExactAPIHostAllowlist(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(newScheme(t)).
-		WithObjects(realm, hankoIssuer, trunxIssuer, deployment).
+		WithObjects(realm, hankoIssuer, demoIssuer, deployment).
 		WithStatusSubresource(&hankoshv1alpha1.HankoIssuer{}).
 		Build()
 	r := &controller.HankoIssuerReconciler{Client: c}
 
-	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: trunxIssuer.Name, Namespace: namespace}}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: demoIssuer.Name, Namespace: namespace}}
 	if _, err := r.Reconcile(context.Background(), request); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 
-	if got := deploymentEnv(t, c, namespace, "HANKO_PUBLIC_ISSUERS"); got != "auth.hanko.sh=alien6,auth.trunx.io=alien6" {
+	if got := deploymentEnv(t, c, namespace, "HANKO_PUBLIC_ISSUERS"); got != "auth.demo.example=alien6,auth.hanko.sh=alien6" {
 		t.Fatalf("issuer allowlist = %q", got)
 	}
 	var reconciled hankoshv1alpha1.HankoIssuer
 	if err := c.Get(context.Background(), request.NamespacedName, &reconciled); err != nil {
 		t.Fatal(err)
 	}
-	if reconciled.Status.Phase != "Ready" || reconciled.Status.ConfiguredHost != "auth.trunx.io" {
+	if reconciled.Status.Phase != "Ready" || reconciled.Status.ConfiguredHost != "auth.demo.example" {
 		t.Fatalf("issuer status = %+v", reconciled.Status)
 	}
 
-	if err := c.Delete(context.Background(), trunxIssuer); err != nil {
+	if err := c.Delete(context.Background(), demoIssuer); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(context.Background(), request); err != nil {
@@ -117,9 +117,9 @@ func TestSecurityHankoIssuerPreservesRealmBinding(t *testing.T) {
 	const namespace = "auth"
 	alien6 := &hankoshv1alpha1.HankoRealm{ObjectMeta: metav1.ObjectMeta{Name: "alien6", Namespace: namespace}}
 	other := &hankoshv1alpha1.HankoRealm{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: namespace}}
-	trunx := &hankoshv1alpha1.HankoIssuer{
-		ObjectMeta: metav1.ObjectMeta{Name: "trunx", Namespace: namespace},
-		Spec:       hankoshv1alpha1.HankoIssuerSpec{Host: "auth.trunx.io", RealmRef: alien6.Name},
+	demo := &hankoshv1alpha1.HankoIssuer{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: namespace},
+		Spec:       hankoshv1alpha1.HankoIssuerSpec{Host: "auth.demo.example", RealmRef: alien6.Name},
 	}
 	otherIssuer := &hankoshv1alpha1.HankoIssuer{
 		ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: namespace},
@@ -133,11 +133,11 @@ func TestSecurityHankoIssuerPreservesRealmBinding(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(newScheme(t)).
-		WithObjects(alien6, other, trunx, otherIssuer, deployment).
+		WithObjects(alien6, other, demo, otherIssuer, deployment).
 		WithStatusSubresource(&hankoshv1alpha1.HankoIssuer{}).
 		Build()
 	r := &controller.HankoIssuerReconciler{Client: c}
-	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: trunx.Name, Namespace: namespace}}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: demo.Name, Namespace: namespace}}
 
 	if _, err := r.Reconcile(context.Background(), request); err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -145,7 +145,7 @@ func TestSecurityHankoIssuerPreservesRealmBinding(t *testing.T) {
 
 	// The effective policy must retain both sides of each declaration. A host-only
 	// value would silently make every listed authority valid for every realm.
-	if got := deploymentEnv(t, c, namespace, "HANKO_PUBLIC_ISSUERS"); got != "auth.other.example=other,auth.trunx.io=alien6" {
+	if got := deploymentEnv(t, c, namespace, "HANKO_PUBLIC_ISSUERS"); got != "auth.demo.example=alien6,auth.other.example=other" {
 		t.Fatalf("issuer realm policy = %q; host-to-realm binding was lost", got)
 	}
 }

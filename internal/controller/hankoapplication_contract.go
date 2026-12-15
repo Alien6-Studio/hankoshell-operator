@@ -15,6 +15,7 @@ import (
 	"github.com/Alien6-Studio/hankoshell-operator/internal/keycloak"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -72,7 +73,6 @@ func (r *HankoApplicationReconciler) compileApplicationPlan(ctx context.Context,
 	intent := applicationIntent(app.Spec)
 	resolved := applications.ResolvedReferences{Realm: app.Spec.RealmRef, Owner: string(app.UID), Attributes: app.Spec.Attributes,
 		MigrationUUID: app.Annotations[applications.MigrationUUIDAnnotation], MigrationObservation: iamcontract.Digest(app.Annotations[applications.MigrationObservationAnnotation])}
-	var themeVersion string
 	// A realm CR is optional for existing-Keycloak application declarations.
 	// Both presence and absence are re-evaluated before every mutation batch.
 	var realm api.HankoRealm
@@ -83,49 +83,20 @@ func (r *HankoApplicationReconciler) compileApplicationPlan(ctx context.Context,
 	if err == nil {
 		resolved.PublicBase = realm.Spec.FrontendURL
 	}
-	if app.Spec.Theme != "" {
-		var theme api.HankoTheme
-		if err := reader.Get(ctx, client.ObjectKey{Namespace: app.Namespace, Name: app.Spec.Theme}, &theme); err != nil && !apierrors.IsNotFound(err) {
-			return applications.Plan{}, err
-		}
-		themeVersion = theme.ResourceVersion
-		if effectiveMode(app) == ModeManage && theme.UID != "" && (theme.Status.Phase != "Ready" || theme.Status.JarPath == "" || theme.Status.ObservedGeneration != theme.Generation) {
-			return applications.Plan{}, iamcontract.ErrStale
-		}
+	themeVersion, err := resolveApplicationTheme(ctx, reader, app)
+	if err != nil {
+		return applications.Plan{}, err
 	}
 	if effectiveMode(app) == ModeManage {
 		if err := r.applicationProjectionReferences(ctx, app, reader); err != nil {
 			return applications.Plan{}, err
 		}
 	}
-	if applications.Protocol(app.Spec.Protocol) == "oidc" && effectiveMode(app) == ModeManage {
-		policy, err := effectiveSecretRotationPolicy(ctx, reader, app.Namespace, app.Spec.RealmRef, app.Spec.SecretRotationPolicy)
-		if err != nil {
-			return applications.Plan{}, err
-		}
-		if policy != nil && app.Spec.Type != "spa" {
-			intent.Rotation = applicationRotationIntent(policy)
-		}
+	if err := applyApplicationRotationIntent(ctx, reader, app, &intent); err != nil {
+		return applications.Plan{}, err
 	}
-	roles := map[string]struct{}{}
-	for _, role := range app.Spec.Roles {
-		roles[role.Name] = struct{}{}
-	}
-	for _, mapping := range app.Spec.IdentityMappings {
-		mapper, err := identityProviderMapperForApplication(app, mapping, roles)
-		if err != nil {
-			return applications.Plan{}, iamcontract.ErrRejected
-		}
-		mapper.Config[applications.OwnerAttribute] = string(app.UID)
-		resolved.IdentityMappers = append(resolved.IdentityMappers, mapper)
-	}
-	for _, claim := range app.Spec.TokenClaims {
-		mapper, err := protocolMapperForClient(app.Namespace, app.Name, claim)
-		if err != nil {
-			return applications.Plan{}, iamcontract.ErrRejected
-		}
-		mapper.Config[applications.OwnerAttribute] = string(app.UID)
-		resolved.Mappers = append(resolved.Mappers, mapper)
+	if err := resolveApplicationMappers(app, &resolved); err != nil {
+		return applications.Plan{}, err
 	}
 	pre := executionPreconditions(app, reader.digest(), effectiveMode(app))
 	// Approval annotations and installed provider/control-plane identity are
@@ -141,6 +112,61 @@ func (r *HankoApplicationReconciler) compileApplicationPlan(ctx context.Context,
 		pre.Authority, app.Annotations[applications.MigrationUUIDAnnotation], app.Annotations[applications.MigrationObservationAnnotation], r.ProtectedRealm, r.ProtectedClientIDs, kc.BaseURL(), kc.CredentialClientID(), themeVersion})
 	pre.Authority = iamcontract.Hash(iamcontract.Version, "local", "application-authority", authority)
 	return applications.Compile(intent, resolved, applications.KeycloakEvidence(), pre)
+}
+
+// resolveApplicationTheme returns the referenced theme resource version and
+// refuses a managed application whose theme is not yet built.
+func resolveApplicationTheme(ctx context.Context, reader *contractReferenceReader, app *api.HankoApplication) (string, error) {
+	if app.Spec.Theme == "" {
+		return "", nil
+	}
+	var theme api.HankoTheme
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: app.Namespace, Name: app.Spec.Theme}, &theme); err != nil && !apierrors.IsNotFound(err) {
+		return "", err
+	}
+	if effectiveMode(app) == ModeManage && theme.UID != "" && (theme.Status.Phase != "Ready" || theme.Status.JarPath == "" || theme.Status.ObservedGeneration != theme.Generation) {
+		return "", iamcontract.ErrStale
+	}
+	return theme.ResourceVersion, nil
+}
+
+// applyApplicationRotationIntent adds the effective secret rotation policy to
+// the intent of a managed OIDC application.
+func applyApplicationRotationIntent(ctx context.Context, reader *contractReferenceReader, app *api.HankoApplication, intent *applications.Intent) error {
+	if applications.Protocol(app.Spec.Protocol) != "oidc" || effectiveMode(app) != ModeManage {
+		return nil
+	}
+	policy, err := effectiveSecretRotationPolicy(ctx, reader, app.Namespace, app.Spec.RealmRef, app.Spec.SecretRotationPolicy)
+	if err != nil {
+		return err
+	}
+	if policy != nil && app.Spec.Type != "spa" {
+		intent.Rotation = applicationRotationIntent(policy)
+	}
+	return nil
+}
+
+// resolveApplicationMappers compiles the identity mappings and token claims
+// into provider mappers, rejecting any invalid declaration.
+func resolveApplicationMappers(app *api.HankoApplication, resolved *applications.ResolvedReferences) error {
+	roles := declaredApplicationRoleNames(app)
+	for _, mapping := range app.Spec.IdentityMappings {
+		mapper, err := identityProviderMapperForApplication(app, mapping, roles)
+		if err != nil {
+			return iamcontract.ErrRejected
+		}
+		mapper.Config[applications.OwnerAttribute] = string(app.UID)
+		resolved.IdentityMappers = append(resolved.IdentityMappers, mapper)
+	}
+	for _, claim := range app.Spec.TokenClaims {
+		mapper, err := protocolMapperForClient(app.Namespace, app.Name, claim)
+		if err != nil {
+			return iamcontract.ErrRejected
+		}
+		mapper.Config[applications.OwnerAttribute] = string(app.UID)
+		resolved.Mappers = append(resolved.Mappers, mapper)
+	}
+	return nil
 }
 func (r *HankoApplicationReconciler) validateApplicationExecution(ctx context.Context, app *api.HankoApplication, kc *keycloak.Client, p applications.Plan) error {
 	reader := client.Reader(r.Client)
@@ -255,26 +281,13 @@ func (r *HankoApplicationReconciler) reconcileApplicationContract(ctx context.Co
 	e.evaluate(app.Generation, plan.Identity())
 	app.Status.Capabilities = applicationCapabilityStatus(plan.Evidence().Supported)
 	driver := applications.NewKeycloakDriver(kc)
-	credentialGuard := func(ctx context.Context) error { return r.validateOwnedApplicationExecution(ctx, app, kc, plan) }
-	var state applications.State
 	if observe {
 		app.Status.ClientSecret = nil
 		app.Status.LastRotated, app.Status.NextRotation = nil, nil
-		state, err = driver.Observe(ctx, plan)
-	} else {
-		if err = r.validateApplicationExecution(ctx, app, kc, plan); err != nil {
-			return r.applicationContractError(ctx, app, patch, &plan, nil, err)
-		}
-		// Independently observe on every attempt. A runtime delivery retry must
-		// not repeat provider/client/mapper writes when supported state is current.
-		state, err = driver.Observe(ctx, plan)
-		if err == nil && !applicationStateCurrent(state, app) {
-			state, err = driver.Ensure(ctx, plan)
-		}
-		if err == nil && state.Created && r.Recorder != nil {
-			r.Recorder.Eventf(app, nil, corev1.EventTypeNormal, "ClientCreated", "Reconcile", "%s", "owned application client created")
-		}
+	} else if err = r.validateApplicationExecution(ctx, app, kc, plan); err != nil {
+		return r.applicationContractError(ctx, app, patch, &plan, nil, err)
 	}
+	state, err := r.observeApplicationClient(ctx, app, driver, plan, observe)
 	if err != nil {
 		return r.applicationContractError(ctx, app, patch, &plan, &state, err)
 	}
@@ -288,76 +301,15 @@ func (r *HankoApplicationReconciler) reconcileApplicationContract(ctx context.Co
 		return r.applicationContractError(ctx, app, patch, &plan, &state, applications.ErrProtocolMismatch)
 	}
 	if !observe {
-		// Each existing child reconciler retains its local authorization/journal
-		// behavior. The adapter independently reads their semantic results back.
-		if err = r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {
-			return r.applicationContractError(ctx, app, patch, &plan, &state, err)
+		errState, result, handled, err := r.applyManagedApplication(ctx, app, kc, applicationReadBack{driver: driver, evidence: e}, patch, plan, state)
+		if handled {
+			return result, err
 		}
-		if state.Created || !applicationStateCurrent(state, app) {
-			if err = r.reconcileApplicationChildren(ctx, app, kc); err != nil {
-				return r.applicationContractError(ctx, app, patch, &plan, &state, iamcontract.SafeError(err))
-			}
-		} else if applicationMapperCleanupPending(app) {
-			if err = r.reconcileApplicationMappings(ctx, app, kc); err != nil {
-				return r.applicationContractError(ctx, app, patch, &plan, &state, iamcontract.SafeError(err))
-			}
-		}
-		if serviceAccountRoleCleanupPending(app) {
-			if err = r.reconcileServiceAccountRealmRoles(ctx, app, kc); err != nil {
-				return r.applicationContractError(ctx, app, patch, &plan, &state, iamcontract.SafeError(err))
-			}
-		}
-		if applications.Protocol(app.Spec.Protocol) == "oidc" {
-			if err = r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {
-				return r.applicationContractError(ctx, app, patch, &plan, &state, err)
-			}
-			if state.Created && app.Status.LastRotated == nil && app.Spec.Type != "spa" {
-				app.Status.LastRotated = &metav1.Time{Time: time.Now()}
-			}
-			if err = r.ensureSecret(ctx, app, kc, credentialGuard); err != nil {
-				return r.applicationContractError(ctx, app, patch, &plan, &state, iamcontract.SafeError(err))
-			}
-			policy, err := effectiveSecretRotationPolicy(ctx, r.Client, app.Namespace, app.Spec.RealmRef, app.Spec.SecretRotationPolicy)
-			if err != nil {
-				return r.applicationContractError(ctx, app, patch, &plan, &state, err)
-			}
-			if app.Spec.Type == "spa" && app.Spec.SecretRotationPolicy == nil {
-				policy = nil
-			}
-			now := metav1.Now()
-			if state.Created && app.Status.LastRotated == nil && app.Spec.Type != "spa" {
-				setApplicationSecretStatus(app, &now, policy)
-			}
-			if err = r.maybeRotateApplicationSecret(ctx, app, policy, &now, kc, credentialGuard); err != nil {
-				return r.applicationContractError(ctx, app, patch, &plan, &state, iamcontract.SafeError(err))
-			}
-		} else {
-			app.Status.ClientSecret = nil
-			app.Status.LastRotated, app.Status.NextRotation = nil, nil
-		}
-		if err = r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {
-			return r.applicationContractError(ctx, app, patch, &plan, &state, err)
-		}
-		state, err = driver.Observe(ctx, plan)
 		if err != nil {
-			return r.applicationContractError(ctx, app, patch, &plan, nil, err)
+			return r.applicationContractError(ctx, app, patch, &plan, errState, err)
 		}
-		e.observe(app.Generation, plan.Identity(), state.Observation)
-		if err = observationError(state.Observation); err != nil {
-			return r.applicationContractError(ctx, app, patch, &plan, &state, err)
-		}
-		if !state.Owned {
-			return r.applicationContractError(ctx, app, patch, &plan, &state, applications.ErrOwnershipConflict)
-		}
-		e.apply(app.Generation, plan.Identity())
 	}
-	app.Status.Phase = "Ready"
-	app.Status.LastReconciled = &metav1.Time{Time: time.Now()}
-	reason, message := "Reconciled", "owned application contract proven by provider read-back"
-	if observe {
-		reason, message = "Observed", "application observed; no provider writes or secret reads"
-	}
-	iamCondition(&app.Status.Conditions, app.Generation, "Synced", metav1.ConditionTrue, reason, message)
+	markApplicationSynced(app, observe)
 	r.applicationProtocolStatus(ctx, app, driver, plan)
 	if observe {
 		app.Status.AdoptionCandidate = refreshTargetCandidate(ctx, r.Client, r.OwnershipReader, app)
@@ -373,6 +325,150 @@ func (r *HankoApplicationReconciler) reconcileApplicationContract(ctx context.Co
 		return r.reconcileRuntimeBindings(ctx, app, kc, plan, driver)
 	}
 	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+}
+
+// markApplicationSynced records the successful provider reconciliation.
+func markApplicationSynced(app *api.HankoApplication, observe bool) {
+	app.Status.Phase = "Ready"
+	app.Status.LastReconciled = &metav1.Time{Time: time.Now()}
+	reason, message := "Reconciled", "owned application contract proven by provider read-back"
+	if observe {
+		reason, message = "Observed", "application observed; no provider writes or secret reads"
+	}
+	iamCondition(&app.Status.Conditions, app.Generation, "Synced", metav1.ConditionTrue, reason, message)
+}
+
+// observeApplicationClient reads the provider state. A managed application is
+// ensured only when the observed state is not current.
+func (r *HankoApplicationReconciler) observeApplicationClient(ctx context.Context, app *api.HankoApplication, driver applications.Driver, plan applications.Plan, observe bool) (applications.State, error) {
+	state, err := driver.Observe(ctx, plan)
+	if observe {
+		return state, err
+	}
+	// Independently observe on every attempt. A runtime delivery retry must
+	// not repeat provider/client/mapper writes when supported state is current.
+	if err == nil && !applicationStateCurrent(state, app) {
+		state, err = driver.Ensure(ctx, plan)
+	}
+	if err == nil && state.Created && r.Recorder != nil {
+		r.Recorder.Eventf(app, nil, corev1.EventTypeNormal, "ClientCreated", "Reconcile", "%s", "owned application client created")
+	}
+	return state, err
+}
+
+// applicationReadBack carries the driver and evidence used to prove an applied
+// managed application by provider read-back.
+type applicationReadBack struct {
+	driver   applications.Driver
+	evidence iamEvidence
+}
+
+// applyManagedApplication reconciles the children and secrets of a managed
+// application and proves the result by provider read-back. On failure it
+// returns the state to report with the error, or nil when none is trustworthy.
+// When handled is true the returned result and error are final and not an
+// application contract error.
+func (r *HankoApplicationReconciler) applyManagedApplication(ctx context.Context, app *api.HankoApplication, kc *keycloak.Client, readBack applicationReadBack, patch client.Patch, plan applications.Plan, state applications.State) (*applications.State, ctrl.Result, bool, error) {
+	driver, e := readBack.driver, readBack.evidence
+	// Each existing child reconciler retains its local authorization/journal
+	// behavior. The adapter independently reads their semantic results back.
+	if err := r.syncApplicationChildren(ctx, app, kc, plan, state); err != nil {
+		return &state, ctrl.Result{}, false, err
+	}
+	if result, handled, err := r.recordOAuthConsentIntent(ctx, app, patch); handled {
+		return nil, result, true, err
+	}
+	if err := r.reconcileOAuthConsent(ctx, app, kc, func(ctx context.Context) error { return r.validateOwnedApplicationExecution(ctx, app, kc, plan) }); err != nil {
+		return &state, ctrl.Result{}, false, iamcontract.SafeError(err)
+	}
+	if err := r.syncApplicationSecret(ctx, app, kc, plan, state); err != nil {
+		return &state, ctrl.Result{}, false, err
+	}
+	if err := r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {
+		return &state, ctrl.Result{}, false, err
+	}
+	state, err := driver.Observe(ctx, plan)
+	if err != nil {
+		return nil, ctrl.Result{}, false, err
+	}
+	e.observe(app.Generation, plan.Identity(), state.Observation)
+	if err = observationError(state.Observation); err != nil {
+		return &state, ctrl.Result{}, false, err
+	}
+	if !state.Owned {
+		return &state, ctrl.Result{}, false, applications.ErrOwnershipConflict
+	}
+	e.apply(app.Generation, plan.Identity())
+	return &state, ctrl.Result{}, false, nil
+}
+
+// recordOAuthConsentIntent records cleanup intent before the first provider
+// write. A restart followed by removal of the spec must still revoke any
+// partially applied grants. When handled is true the result is final.
+func (r *HankoApplicationReconciler) recordOAuthConsentIntent(ctx context.Context, app *api.HankoApplication, patch client.Patch) (ctrl.Result, bool, error) {
+	if app.Spec.OAuthConsent == nil || meta.FindStatusCondition(app.Status.Conditions, oauthConsentReady) != nil {
+		return ctrl.Result{}, false, nil
+	}
+	meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{Type: oauthConsentReady,
+		Status: metav1.ConditionUnknown, ObservedGeneration: app.Generation, Reason: "Reconciling", Message: "Checking delegated OAuth consent."})
+	if err := r.Status().Patch(ctx, app, patch); err != nil {
+		return ctrl.Result{}, true, err
+	}
+	return ctrl.Result{RequeueAfter: time.Second}, true, nil
+}
+
+func (r *HankoApplicationReconciler) syncApplicationChildren(ctx context.Context, app *api.HankoApplication, kc *keycloak.Client, plan applications.Plan, state applications.State) error {
+	if err := r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {
+		return err
+	}
+	if state.Created || !applicationStateCurrent(state, app) {
+		if err := r.reconcileApplicationChildren(ctx, app, kc); err != nil {
+			return iamcontract.SafeError(err)
+		}
+	} else if applicationMapperCleanupPending(app) {
+		if err := r.reconcileApplicationMappings(ctx, app, kc); err != nil {
+			return iamcontract.SafeError(err)
+		}
+	}
+	if serviceAccountRoleCleanupPending(app) {
+		if err := r.reconcileServiceAccountRealmRoles(ctx, app, kc); err != nil {
+			return iamcontract.SafeError(err)
+		}
+	}
+	return nil
+}
+
+func (r *HankoApplicationReconciler) syncApplicationSecret(ctx context.Context, app *api.HankoApplication, kc *keycloak.Client, plan applications.Plan, state applications.State) error {
+	if applications.Protocol(app.Spec.Protocol) != "oidc" {
+		app.Status.ClientSecret = nil
+		app.Status.LastRotated, app.Status.NextRotation = nil, nil
+		return nil
+	}
+	credentialGuard := func(ctx context.Context) error { return r.validateOwnedApplicationExecution(ctx, app, kc, plan) }
+	if err := r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {
+		return err
+	}
+	if state.Created && app.Status.LastRotated == nil && app.Spec.Type != "spa" {
+		app.Status.LastRotated = &metav1.Time{Time: time.Now()}
+	}
+	if err := r.ensureSecret(ctx, app, kc, credentialGuard); err != nil {
+		return iamcontract.SafeError(err)
+	}
+	policy, err := effectiveSecretRotationPolicy(ctx, r.Client, app.Namespace, app.Spec.RealmRef, app.Spec.SecretRotationPolicy)
+	if err != nil {
+		return err
+	}
+	if app.Spec.Type == "spa" && app.Spec.SecretRotationPolicy == nil {
+		policy = nil
+	}
+	now := metav1.Now()
+	if state.Created && app.Status.LastRotated == nil && app.Spec.Type != "spa" {
+		setApplicationSecretStatus(app, &now, policy)
+	}
+	if err = r.maybeRotateApplicationSecret(ctx, app, policy, &now, kc, credentialGuard); err != nil {
+		return iamcontract.SafeError(err)
+	}
+	return nil
 }
 
 func applicationStateCurrent(state applications.State, app *api.HankoApplication) bool {

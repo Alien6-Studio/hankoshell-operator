@@ -23,7 +23,7 @@ func QualifiedClientAttribute(key, value string) bool {
 		return true
 	}
 	switch key {
-	case "jwt.credential.issuer", "jwt.credential.sub":
+	case jwtIssuerAttribute, jwtSubjectAttribute:
 		return qualifiedFederatedAttribute(key, value)
 	case "hanko.app", "hanko.service":
 		return value == "true"
@@ -94,7 +94,7 @@ func qualifiedPreservedClientAttributes(app *Application) bool {
 		// The reviewed delegation writer owns this activation together with its
 		// UID-bound actor marker. Preserve it without allowing arbitrary native
 		// exchange activation through the general CR/adoption attribute schema.
-		if key == "standard.token.exchange.enabled" && value == "true" && app.Attributes[BoundedDelegationActorAttribute] != "" &&
+		if key == tokenExchangeAttribute && value == "true" && app.Attributes[BoundedDelegationActorAttribute] != "" &&
 			(ServiceAccountOwned(app, app.Attributes[adoption.ClientOwnerUIDKey]) || ApplicationOwned(app, app.Attributes[adoption.ApplicationOwnerKey])) {
 			continue
 		}
@@ -111,10 +111,10 @@ func qualifiedLiveClientMapper(mapper ProtocolMapper, app *Application) bool {
 	if QualifiedAdoptionMapper(mapper) {
 		return true
 	}
-	if app == nil || mapper.Protocol != "openid-connect" || !qualifiedMapperReference(mapper.Name) || !liveMapperOwnerMatches(mapper, app) {
+	if app == nil || mapper.Protocol != openIDConnectProtocol || !qualifiedMapperReference(mapper.Name) || !liveMapperOwnerMatches(mapper, app) {
 		return false
 	}
-	if !slices.Contains([]string{"oidc-hardcoded-claim-mapper", "oidc-audience-mapper", "oidc-usermodel-attribute-mapper", "oidc-usermodel-realm-role-mapper"}, mapper.ProtocolMapper) {
+	if !slices.Contains([]string{"oidc-hardcoded-claim-mapper", audienceMapperType, userAttributeMapperType, realmRoleMapperType}, mapper.ProtocolMapper) {
 		return false
 	}
 	for key, value := range mapper.Config {
@@ -141,15 +141,32 @@ func qualifiedManagedMapperField(implementation, key, value string) bool {
 	case "claim.value":
 		return implementation == "oidc-hardcoded-claim-mapper" && len(value) <= 4096
 	case "included.custom.audience":
-		return implementation == "oidc-audience-mapper" && qualifiedMapperReference(value)
+		return implementation == audienceMapperType && qualifiedMapperReference(value)
 	case "included.client.audience":
-		return implementation == "oidc-audience-mapper" && value == ""
+		return implementation == audienceMapperType && value == ""
 	case "aggregate.attrs":
-		return implementation == "oidc-usermodel-attribute-mapper" && value == "false"
+		return implementation == userAttributeMapperType && value == "false"
 	case "usermodel.realmRoleMapping.rolePrefix":
-		return implementation == "oidc-usermodel-realm-role-mapper" && (value == "" || qualifiedMapperReference(value))
+		return implementation == realmRoleMapperType && (value == "" || qualifiedMapperReference(value))
 	default:
-		return QualifiedAdoptionMapper(ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "oidc-usermodel-attribute-mapper", Config: map[string]string{key: value}})
+		return QualifiedAdoptionMapper(ProtocolMapper{Protocol: openIDConnectProtocol, ProtocolMapper: userAttributeMapperType, Config: map[string]string{key: value}})
+	}
+}
+
+func qualifiedMapperConfigEntry(key, value string) bool {
+	switch key {
+	case "claim.name", "user.attribute":
+		return qualifiedMapperReference(value)
+	case "jsonType.label":
+		return slices.Contains([]string{"String", "long", "int", "boolean", "JSON"}, value)
+	case "access.token.claim", "id.token.claim", "userinfo.token.claim", "introspection.token.claim", "multivalued":
+		return value == "true" || value == "false"
+	case "usermodel.realmRoleMapping.rolePrefix":
+		return value == ""
+	case adoption.ApplicationOwnerKey:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -158,25 +175,7 @@ func QualifiedAdoptionMapper(mapper ProtocolMapper) bool {
 		return false
 	}
 	for key, value := range mapper.Config {
-		switch key {
-		case "claim.name", "user.attribute":
-			if !qualifiedMapperReference(value) {
-				return false
-			}
-		case "jsonType.label":
-			if !slices.Contains([]string{"String", "long", "int", "boolean", "JSON"}, value) {
-				return false
-			}
-		case "access.token.claim", "id.token.claim", "userinfo.token.claim", "introspection.token.claim", "multivalued":
-			if value != "true" && value != "false" {
-				return false
-			}
-		case "usermodel.realmRoleMapping.rolePrefix":
-			if value != "" {
-				return false
-			}
-		case adoption.ApplicationOwnerKey:
-		default:
+		if !qualifiedMapperConfigEntry(key, value) {
 			return false
 		}
 	}
@@ -234,11 +233,11 @@ func qualifiedMapperReference(value string) bool {
 }
 
 func qualifiedMapperImplementation(mapper ProtocolMapper) bool {
-	return mapper.Protocol == "openid-connect" && slices.Contains([]string{"oidc-usermodel-attribute-mapper", "oidc-usermodel-realm-role-mapper"}, mapper.ProtocolMapper)
+	return mapper.Protocol == openIDConnectProtocol && slices.Contains([]string{userAttributeMapperType, realmRoleMapperType}, mapper.ProtocolMapper)
 }
 
 func qualifiedFederatedAttribute(key, value string) bool {
-	if key == "jwt.credential.issuer" {
+	if key == jwtIssuerAttribute {
 		return len(value) <= 128 && len(validation.IsDNS1123Subdomain(value)) == 0
 	}
 	parts := strings.Split(value, ":")

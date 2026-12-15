@@ -71,7 +71,12 @@ rc.2, with the same initial-development contract marker and every existing
 capability guard. Operator 1.2.3 and earlier refuse 0.1.1.
 
 Later builds also accept the reviewed extension **0.1.1**, which keeps the same
-contract and adds the Keycloak 26.8.2 SDK. Other versions are refused until reviewed.
+contract and adds the Keycloak 26.8.2 SDK. Operator 1.2.4 and earlier refuse 0.1.2.
+
+Operator 1.2.5 also accepts the reviewed extension **0.1.2**, which keeps the
+software-v1 contract, grant schema and administration API unchanged. The
+extension now qualifies only the Keycloak 26.7.5 and 26.8.2 SDKs.
+Other versions are refused until reviewed.
 The published operator 1.1.0 remains pinned to rc.2; use a consumer build that
 explicitly supports 0.1.0 before replacing its provider. The extension's default
 qualification source remains independently pinned in `extensions/keycloak-bounded-delegation.json`.
@@ -90,7 +95,7 @@ rolling upgrades and uninterrupted availability are not established by that proo
 
 Public status adds observed portable delegation origin and bounds, not token
 subjects or native user IDs. These experimental fields ship in v1.0.0 and are
-covered by [the Go API contract](../go-api-contract.md).
+covered by the Go API contract check.
 
 ## Installed qualification gate (#71)
 
@@ -143,9 +148,8 @@ incoming-dependency observation; unavailable or over-budget reads retain the
 finalizer. Do not force-remove the finalizer or delete foreign permissions to
 make qualification pass. Coordinate native writers during the reviewed cleanup.
 
-See the [local upstream discussion draft](keycloak-bounded-delegation-upstream.md)
-for the optional generic policy proposal. No upstream discussion or PR has been
-submitted, and no upstream acceptance or maintenance commitment is assumed.
+No upstream Keycloak acceptance or maintenance commitment is assumed for the
+extension.
 
 ## Existing identity model
 

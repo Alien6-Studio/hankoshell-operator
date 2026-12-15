@@ -54,7 +54,7 @@ Install the versioned OCI chart:
 
 ```sh
 helm upgrade --install hankoshell-operator \
-  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.2.4 \
+  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.2.5 \
   --namespace auth --create-namespace \
   --values operator-values.yaml --wait --timeout 5m
 ```
@@ -62,18 +62,18 @@ helm upgrade --install hankoshell-operator \
 For a source checkout, use `./charts/hankoshell-operator` instead of the OCI reference
 and omit `--version`. The operator watches its release namespace.
 Helm installs CRDs on first installation but does not upgrade them: use the
-[API migration policy](docs/api-migration-policy.md) before applying reviewed CRD
+[upgrade guidance](docs/api-support.md#upgrading-and-rolling-back) before applying reviewed CRD
 changes to an existing installation. Metrics are off by default; [enabling them requires mTLS](docs/operations-runbooks.md#secure-metrics).
 
 Install through the [OperatorHub alpha channel](docs/operatorhub.md) for an existing
 Keycloak deployment in one namespace. Check the guide for catalogue availability
 and the required administrator preparation.
 Bounded software and agent delegation require the qualified Keycloak extension
-0.1.0-rc.2, 0.1.0 or 0.1.1; follow the [coordinated provider rollout](docs/architecture/delegation-and-agent-identity.md#provider-rollout).
+0.1.0-rc.2, 0.1.0, 0.1.1 or 0.1.2, qualified on Keycloak 26.7.5 and 26.8.2; follow the [coordinated provider rollout](docs/architecture/delegation-and-agent-identity.md#provider-rollout).
 
-Operator **1.2.4** applies its qualification to Keycloak 26.8.2, whose Admin API and protocol
+Operator **1.2.5** applies its qualification to Keycloak 26.8.2, whose Admin API and protocol
 mapper rules need [administrator preparation](docs/keycloak-permissions.md), and
-accepts extension 0.1.1. Operator 1.2.3 applies the realm roles a machine-to-machine application
+accepts extension 0.1.2. Operator 1.2.3 applies the realm roles a machine-to-machine application
 declares in `serviceAccountRealmRoles` to its service account, which requires
 `manage-users` (see [permissions](docs/keycloak-permissions.md)), and waits for
 the administrator approval when installed through OLM instead of exiting. Operator 1.2.1
@@ -213,10 +213,8 @@ Keycloak upgrades are not tied to this exact patch list. Fleet rollout accepts
 stable `26.x`; workload federation starts at `26.7.5`, and discovery overrides at
 `26.8.0`. Native capability, permission and read-back checks still apply.
 
-See the [support window](docs/support-window.md),
-[compatibility policy](docs/compatibility-policy.md), [API contract](docs/api-support.md),
-[graduation criteria](docs/stable-graduation.md) and
-[provider review](docs/stable-provider-review.md) for exact scope and limitations.
+See the [support window](docs/support-window.md) and the
+[API support and compatibility](docs/api-support.md) page for exact scope and limitations.
 
 ## Develop and contribute
 

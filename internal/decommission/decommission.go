@@ -162,7 +162,7 @@ func (e *Engine) Run(ctx context.Context) (map[string]int, error) {
 // planLinkTeardown resolves which transport and mesh projection resources
 // currently exist, counts them into the confirmed inventory, and returns them
 // as the exact deletion targets for after the confirmation.
-func (e *Engine) planLinkTeardown(ctx context.Context, removed map[string]int) ([]client.Object, error) { //nolint:gocognit // Sequential teardown-target inventory; complexity tracked by SonarQube S3776.
+func (e *Engine) planLinkTeardown(ctx context.Context, removed map[string]int) ([]client.Object, error) {
 	var targets []client.Object
 	appendIfFound := func(object client.Object, kind string) error {
 		err := e.Reader.Get(ctx, client.ObjectKeyFromObject(object), object)
@@ -177,47 +177,58 @@ func (e *Engine) planLinkTeardown(ctx context.Context, removed map[string]int) (
 		return nil
 	}
 	if transport := e.Config.Transport; transport != nil {
-		daemonSet := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: transport.Namespace, Name: transport.daemonSetName()}}
-		if err := appendIfFound(daemonSet, "daemonSets"); err != nil {
+		if err := e.planTransportTeardown(ctx, transport, removed, &targets, appendIfFound); err != nil {
 			return nil, err
-		}
-		for _, name := range transport.SecretNames {
-			name = strings.TrimSpace(name)
-			if name == "" {
-				continue
-			}
-			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: transport.Namespace, Name: name}}
-			if err := appendIfFound(secret, "secrets"); err != nil {
-				return nil, err
-			}
-		}
-		// Helm bookkeeping Secret names are versioned and unpredictable; the
-		// transport namespace is dedicated, so a label-scoped list is exact.
-		var bookkeeping corev1.SecretList
-		if err := e.Reader.List(ctx, &bookkeeping, client.InNamespace(transport.Namespace),
-			client.MatchingLabels{"owner": "helm", "name": transport.ReleaseName}); err != nil {
-			return nil, fmt.Errorf("list transport release bookkeeping secrets: %w", err)
-		}
-		for index := range bookkeeping.Items {
-			removed["secrets"]++
-			targets = append(targets, &bookkeeping.Items[index])
 		}
 	}
 	if projection := e.Config.MeshProjection; projection != nil {
-		configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: projection.Namespace, Name: projection.ConfigMapName}}
-		if err := appendIfFound(configMap, "configMaps"); err != nil {
-			return nil, err
-		}
-		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: projection.Namespace, Name: projection.WriterName}}
-		if err := appendIfFound(role, "roles"); err != nil {
-			return nil, err
-		}
-		binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: projection.Namespace, Name: projection.WriterName}}
-		if err := appendIfFound(binding, "roleBindings"); err != nil {
+		if err := planMeshTeardown(projection, appendIfFound); err != nil {
 			return nil, err
 		}
 	}
 	return targets, nil
+}
+
+func (e *Engine) planTransportTeardown(ctx context.Context, transport *TransportConfig, removed map[string]int, targets *[]client.Object, appendIfFound func(client.Object, string) error) error {
+	daemonSet := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: transport.Namespace, Name: transport.daemonSetName()}}
+	if err := appendIfFound(daemonSet, "daemonSets"); err != nil {
+		return err
+	}
+	for _, name := range transport.SecretNames {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: transport.Namespace, Name: name}}
+		if err := appendIfFound(secret, "secrets"); err != nil {
+			return err
+		}
+	}
+	// Helm bookkeeping Secret names are versioned and unpredictable; the
+	// transport namespace is dedicated, so a label-scoped list is exact.
+	var bookkeeping corev1.SecretList
+	if err := e.Reader.List(ctx, &bookkeeping, client.InNamespace(transport.Namespace),
+		client.MatchingLabels{"owner": "helm", "name": transport.ReleaseName}); err != nil {
+		return fmt.Errorf("list transport release bookkeeping secrets: %w", err)
+	}
+	for index := range bookkeeping.Items {
+		removed["secrets"]++
+		*targets = append(*targets, &bookkeeping.Items[index])
+	}
+	return nil
+}
+
+func planMeshTeardown(projection *MeshProjectionConfig, appendIfFound func(client.Object, string) error) error {
+	configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: projection.Namespace, Name: projection.ConfigMapName}}
+	if err := appendIfFound(configMap, "configMaps"); err != nil {
+		return err
+	}
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: projection.Namespace, Name: projection.WriterName}}
+	if err := appendIfFound(role, "roles"); err != nil {
+		return err
+	}
+	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: projection.Namespace, Name: projection.WriterName}}
+	return appendIfFound(binding, "roleBindings")
 }
 
 // removeLink breaks the hub-spoke link by deleting the resources inventoried

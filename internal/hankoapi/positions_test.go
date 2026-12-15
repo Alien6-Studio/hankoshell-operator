@@ -36,7 +36,7 @@ func TestEnsurePositionCreatesThenAdoptsByGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec := PositionSpec{Title: "R&D", GroupID: "group-1", RoleIDs: []string{"TRUNX_DEVELOPER"}}
+	spec := PositionSpec{Title: "R&D", GroupID: "group-1", RoleIDs: []string{"DEMO_DEVELOPER"}}
 	first, err := client.EnsurePosition(context.Background(), "shared", spec)
 	if err != nil || first != "pos_1" {
 		t.Fatalf("first EnsurePosition() = %q, %v", first, err)

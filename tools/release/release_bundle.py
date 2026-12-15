@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def prepare(archive, evidence, digest, revision, output, helm):
     version = contract.VERSION
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    if not re.fullmatch(r"(?a)\d+\.\d+\.\d+", version):
         raise ValueError("Delivery version must match the reviewed release version")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Expected the full source revision")

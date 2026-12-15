@@ -20,6 +20,11 @@ from tools import versions
 from tools.release import oci_security
 from tools.qualification.checks import release_contract as contract
 
+THIRD_PARTY_NOTICES_COSIGN = "THIRD_PARTY_NOTICES.cosign"
+CHECKSUMS_TXT = "checksums.txt"
+ATTEST_YAML = "attest.yaml"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -49,7 +54,7 @@ def configuration():
     if (url.scheme not in ("http", "https") or not url.hostname
             or url.username or url.password or url.query or url.fragment):
         raise ValueError("Expected an explicit RFC 3161 endpoint without credentials")
-    if len(config["SIGNING_KEY"]) > 16384 or not config["SIGNING_KEY"].startswith("-----BEGIN " "PRIVATE KEY-----"):
+    if len(config["SIGNING_KEY"]) > 16384 or not config["SIGNING_KEY"].startswith("-----BEGIN " + "PRIVATE KEY-----"):
         raise ValueError("Expected a PKCS#8 signing key")
     if len(config["TSA_CERTIFICATE"]) > 32768:
         raise ValueError("TSA certificate is too large")
@@ -94,7 +99,7 @@ def key_id(tool, public_key):
                               "Cannot read the derived Attest key ID", cwd=workspace)
         try:
             entry = json.loads(output)
-        except (ValueError, UnicodeDecodeError):
+        except ValueError:
             raise ValueError("Invalid native Attest key identity") from None
         if (not isinstance(entry, dict) or not isinstance(entry.get("id"), str)
                 or not re.fullmatch(r"[0-9a-f]{32}", entry["id"])
@@ -146,45 +151,40 @@ def validate_verdict(report, signer, receipt):
         raise ValueError("All five native Attest checks must pass")
 
 
-def delivery_files(dist, version, revision, image, *, fresh_scan=True):
-    chart_path = contract.metadata.chart_file(dist, version)
-    expected = {chart_path.name, "image-digest.txt",
-                "source-revision.txt", "checksums.txt", "checksums.sigstore.json",
-                "artifacthub-repo.yml", PUBLIC_KEY_FILE, "oci-security.json",
-                "trivy-amd64.json", "trivy-arm64.json", "oci-vulnerability-policy.json", "release-notes.md",
-                "THIRD_PARTY_NOTICES", "THIRD_PARTY_NOTICES.cosign", "dependency-policy.json",
-                f"hankoshell-operator-olm-{version}.tar.gz"}
-    files = {path.name: path for path in dist.iterdir()}
-    if set(files) != expected or any(path.is_symlink() or not path.is_file() for path in files.values()):
-        raise ValueError("Expected only the exact operator release artifacts")
-    if files["image-digest.txt"].read_text().strip() != image or files["source-revision.txt"].read_text().strip() != revision:
-        raise ValueError("Delivery image/source identity mismatch")
-    if files["release-notes.md"].read_text() != contract.notes(version):
-        raise ValueError("Delivery must include the reviewed curated release notes")
-    covered = expected - {"checksums.txt", "checksums.sigstore.json"}
+def check_checksums(files, covered):
     recorded = {}
-    for line in files["checksums.txt"].read_text().splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9_.-]+)", line)
+    for line in files[CHECKSUMS_TXT].read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) {2}([a-zA-Z0-9_.-]+)", line)
         if not match or match[2] in recorded or match[2] not in covered:
             raise ValueError("Invalid or duplicate artifact checksum")
         recorded[match[2]] = match[1]
     if set(recorded) != covered or any(hashlib.sha256(files[name].read_bytes()).hexdigest() != digest for name, digest in recorded.items()):
         raise ValueError("Delivery artifact checksum mismatch")
+
+
+def check_reviewed_copies(files):
     if files["oci-vulnerability-policy.json"].read_bytes() != oci_security.POLICY.read_bytes():
         raise ValueError("Delivered OCI vulnerability policy mismatch")
     for name, source in (("dependency-policy.json", "security/dependency-policy.json"),
                          ("THIRD_PARTY_NOTICES", "THIRD_PARTY_NOTICES"),
-                         ("THIRD_PARTY_NOTICES.cosign", "THIRD_PARTY_NOTICES.cosign")):
+                         (THIRD_PARTY_NOTICES_COSIGN, THIRD_PARTY_NOTICES_COSIGN)):
         if files[name].read_bytes() != (contract.ROOT / source).read_bytes():
             raise ValueError("Delivered dependency policy/notices mismatch: " + name)
-    oci_security.verify(dist, revision, version, image.split("@")[1], fresh=fresh_scan)
+
+
+def check_chart(chart_path, image, version):
     with tarfile.open(chart_path) as chart:
-        values = yaml.safe_load(chart.extractfile("hankoshell-operator/values.yaml"))
-        metadata = yaml.safe_load(chart.extractfile("hankoshell-operator/Chart.yaml"))
+        entries = [chart.getmember("hankoshell-operator/" + name) for name in ("values.yaml", "Chart.yaml")]
+        if any(not entry.isfile() or entry.size > 1024**2 for entry in entries):
+            raise ValueError("Invalid packaged chart metadata")
+        values, metadata = (yaml.safe_load(chart.extractfile(entry)) for entry in entries)
     if (values["image"]["repository"] + "@" + values["image"]["digest"] != image or values["image"].get("tag")
             or metadata["appVersion"] != version):
         raise ValueError("Packaged chart must select the scanned image digest and release version")
-    with tarfile.open(files[f"hankoshell-operator-olm-{version}.tar.gz"]) as bundle:
+
+
+def check_olm_bundle(bundle_path, image, version):
+    with tarfile.open(bundle_path) as bundle:
         entries = bundle.getmembers()
         names = {entry.name for entry in entries}
         # The generator names CRDs after their Kubernetes identity, not the
@@ -196,14 +196,36 @@ def delivery_files(dist, version, revision, image, *, fresh_scan=True):
         if names != expected_names or len(names) != len(entries) or any(not entry.isfile() or entry.size > 2 * 1024**2 for entry in entries):
             raise ValueError("Packaged OLM bundle has an unexpected inventory")
         crds = [yaml.safe_load(bundle.extractfile(entry)) for entry in entries if entry.name.startswith("manifests/")]
-        owned = {doc["metadata"]["name"] for doc in crds if doc.get("kind") == "CustomResourceDefinition"}
-        csvs = [doc for doc in crds if doc.get("kind") == "ClusterServiceVersion"]
-        if owned != expected_owned or len(csvs) != 1:
-            raise ValueError("Packaged OLM bundle has an unexpected inventory")
-        csv = csvs[0]
-        operator = csv["spec"]["install"]["spec"]["deployments"][0]["spec"]["template"]["spec"]["containers"][0]
-        if csv["spec"]["version"] != version or operator["image"] != image:
-            raise ValueError("Packaged OLM bundle must select the scanned image and release version")
+    owned = {doc["metadata"]["name"] for doc in crds if doc.get("kind") == "CustomResourceDefinition"}
+    csvs = [doc for doc in crds if doc.get("kind") == "ClusterServiceVersion"]
+    if owned != expected_owned or len(csvs) != 1:
+        raise ValueError("Packaged OLM bundle has an unexpected inventory")
+    csv = csvs[0]
+    operator = csv["spec"]["install"]["spec"]["deployments"][0]["spec"]["template"]["spec"]["containers"][0]
+    if csv["spec"]["version"] != version or operator["image"] != image:
+        raise ValueError("Packaged OLM bundle must select the scanned image and release version")
+
+
+def delivery_files(dist, version, revision, image, *, fresh_scan=True):
+    chart_path = contract.metadata.chart_file(dist, version)
+    expected = {chart_path.name, "image-digest.txt",
+                "source-revision.txt", CHECKSUMS_TXT, "checksums.sigstore.json",
+                "artifacthub-repo.yml", PUBLIC_KEY_FILE, "oci-security.json",
+                "trivy-amd64.json", "trivy-arm64.json", "oci-vulnerability-policy.json", "release-notes.md",
+                "THIRD_PARTY_NOTICES", THIRD_PARTY_NOTICES_COSIGN, "dependency-policy.json",
+                f"hankoshell-operator-olm-{version}.tar.gz"}
+    files = {path.name: path for path in dist.iterdir()}
+    if set(files) != expected or any(path.is_symlink() or not path.is_file() for path in files.values()):
+        raise ValueError("Expected only the exact operator release artifacts")
+    if files["image-digest.txt"].read_text().strip() != image or files["source-revision.txt"].read_text().strip() != revision:
+        raise ValueError("Delivery image/source identity mismatch")
+    if files["release-notes.md"].read_text() != contract.notes(version):
+        raise ValueError("Delivery must include the reviewed curated release notes")
+    check_checksums(files, expected - {CHECKSUMS_TXT, "checksums.sigstore.json"})
+    check_reviewed_copies(files)
+    oci_security.verify(dist, revision, version, image.split("@")[1], fresh=fresh_scan)
+    check_chart(chart_path, image, version)
+    check_olm_bundle(files[f"hankoshell-operator-olm-{version}.tar.gz"], image, version)
     return files
 
 
@@ -220,7 +242,7 @@ def sign_files(args, config, files, *, extra=None, bundle_name="hankoshell-opera
     validate_configuration(config, args.attest, args.openssl)
     workspace = args.workspace.resolve()
     workspace.mkdir(mode=0o700, parents=True, exist_ok=False)
-    shutil.copyfile(ROOT / "attest.yaml", workspace / "attest.yaml")
+    shutil.copyfile(ROOT / ATTEST_YAML, workspace / ATTEST_YAML)
     delivery = workspace / "delivery"
     delivery.mkdir()
     hashes = {}
@@ -254,7 +276,7 @@ def sign_files(args, config, files, *, extra=None, bundle_name="hankoshell-opera
         descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w") as stream:
             stream.write(config.pop("SIGNING_KEY"))
-        subprocess.run([str(args.attest), "run", "--pipeline", "attest.yaml", "--sign",
+        subprocess.run([str(args.attest), "run", "--pipeline", ATTEST_YAML, "--sign",
                         "--timestamp", "--key", config["KEY_ID"], "--tsa", config["TSA_URL"]],
                        cwd=workspace, check=True, timeout=180)
     finally:
@@ -273,7 +295,7 @@ def sign_files(args, config, files, *, extra=None, bundle_name="hankoshell-opera
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "attest-verification.json").write_text(json.dumps(report, indent=2) + "\n")
     with tarfile.open(args.output / bundle_name, "w:gz") as archive:
-        for name in ("attest.yaml", "receipt.yaml", "delivery"):
+        for name in (ATTEST_YAML, "receipt.yaml", "delivery"):
             archive.add(workspace / name, arcname=name)
 
 
@@ -300,11 +322,11 @@ def main():
         parser.error("All delivery arguments are required")
     if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
         parser.error("Expected the full source revision")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", args.version):
+    if not re.fullmatch(r"(?a)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", args.version):
         parser.error("Expected a release version")
     if not re.fullmatch(r"ghcr\.io/alien6-studio/hankoshell-operator@sha256:[0-9a-f]{64}", args.image):
         parser.error("Expected the exact operator image digest")
-    if not re.fullmatch(r"https://github\.com/Alien6-Studio/hankoshell-operator/actions/runs/[1-9][0-9]*", args.run_url):
+    if not re.fullmatch(r"(?a)https://github\.com/Alien6-Studio/hankoshell-operator/actions/runs/[1-9]\d*", args.run_url):
         parser.error("Expected the operator workflow run URL")
     args.attest = args.attest.resolve()
     sign_delivery(args, config)

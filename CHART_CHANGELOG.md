@@ -1,5 +1,12 @@
 # Helm chart changelog
 
+## 1.2.5
+
+hankoShell Helm chart 1.2.5 includes operator 1.2.5 and the HankoRealm and
+HankoApplication schemas for realm-approved OAuth consent. Existing installations
+must update those CRDs before declaring an optional permission. The operator
+also accepts the bounded-delegation extension 0.1.2.
+
 ## 1.2.4
 
 hankoShell Helm chart 1.2.4 ships operator 1.2.4, which qualifies Keycloak

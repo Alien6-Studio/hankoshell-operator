@@ -51,18 +51,9 @@ func (g *lifecycleApprovalGuard) authority(ctx context.Context, key client.Objec
 	if err := g.reader.Get(ctx, key, object); err != nil {
 		return nil, "", false, err
 	}
-	var ref, intent string
-	switch value := object.(type) {
-	case *api.HankoOperation:
-		if value.Status.Phase == "Done" || value.Status.Phase == "Failed" || value.Spec.DryRun || !value.DeletionTimestamp.IsZero() {
-			return object, "", true, nil
-		}
-		ref, intent = value.Spec.InstanceRef, operationIntentHash(value)
-	case *api.HankoSnapshot:
-		if value.Status.Phase == "Done" || value.Status.Phase == "Failed" || !value.DeletionTimestamp.IsZero() {
-			return object, "", true, nil
-		}
-		ref, intent = value.Spec.InstanceRef, snapshotIntentHash(value)
+	ref, intent, finished := lifecycleSource(object)
+	if finished {
+		return object, "", true, nil
 	}
 	var instance api.HankoKeycloakInstance
 	if err := g.reader.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: ref}, &instance); err != nil {
@@ -73,10 +64,8 @@ func (g *lifecycleApprovalGuard) authority(ctx context.Context, key client.Objec
 	}
 	expected := lifecycleApprovalValue(object, intent, string(instance.UID))
 	if object.GetAnnotations()[lifecycleApprovalAnnotation] == expected {
-		if operation, ok := object.(*api.HankoOperation); ok && operation.Spec.Type == api.OperationDBSwitch {
-			if err := g.databaseReference(ctx, operation, &instance); err != nil {
-				return object, expected, false, err
-			}
+		if err := g.approvedDatabase(ctx, object, &instance); err != nil {
+			return object, expected, false, err
 		}
 		return object, expected, true, nil
 	}
@@ -84,6 +73,32 @@ func (g *lifecycleApprovalGuard) authority(ctx context.Context, key client.Objec
 		return object, expected, true, nil
 	}
 	return object, expected, false, nil
+}
+
+// lifecycleSource returns the instance reference and intent hash of the object.
+// A finished object needs no authority.
+func lifecycleSource(object client.Object) (ref, intent string, finished bool) {
+	switch value := object.(type) {
+	case *api.HankoOperation:
+		if value.Status.Phase == "Done" || value.Status.Phase == "Failed" || value.Spec.DryRun || !value.DeletionTimestamp.IsZero() {
+			return "", "", true
+		}
+		return value.Spec.InstanceRef, operationIntentHash(value), false
+	case *api.HankoSnapshot:
+		if value.Status.Phase == "Done" || value.Status.Phase == "Failed" || !value.DeletionTimestamp.IsZero() {
+			return "", "", true
+		}
+		return value.Spec.InstanceRef, snapshotIntentHash(value), false
+	}
+	return "", "", false
+}
+
+// approvedDatabase checks the dedicated database Secret of an approved DBSwitch.
+func (g *lifecycleApprovalGuard) approvedDatabase(ctx context.Context, object client.Object, instance *api.HankoKeycloakInstance) error {
+	if operation, ok := object.(*api.HankoOperation); ok && operation.Spec.Type == api.OperationDBSwitch {
+		return g.databaseReference(ctx, operation, instance)
+	}
+	return nil
 }
 
 var errLifecycleDatabase = errors.New("DBSwitch requires a current same-scope dedicated PostgreSQL Secret with only KC_DB, KC_DB_URL, KC_DB_USERNAME and KC_DB_PASSWORD")
@@ -154,14 +169,8 @@ func (g *lifecycleApprovalGuard) Reconcile(ctx context.Context, request ctrl.Req
 		return ctrl.Result{RequeueAfter: requeueOnError}, g.Status().Patch(ctx, object, patch)
 	}
 	if expected != "" {
-		patch := lifecyclePatch(object)
-		conditions := lifecycleConditions(object)
-		condition := meta.FindStatusCondition(*conditions, "Authorized")
-		if condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != object.GetGeneration() {
-			iamCondition(conditions, object.GetGeneration(), "Authorized", metav1.ConditionTrue, "AdministratorApproved", "current lifecycle intent has administrator approval")
-			if err := g.Status().Patch(ctx, object, patch); err != nil {
-				return ctrl.Result{}, err
-			}
+		if err := g.recordApproval(ctx, object); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 	check := func() error {
@@ -175,6 +184,18 @@ func (g *lifecycleApprovalGuard) Reconcile(ctx context.Context, request ctrl.Req
 		return nil
 	}
 	return g.inner.Reconcile(context.WithValue(ctx, lifecycleAuthorityKey{}, check), request)
+}
+
+// recordApproval sets the Authorized condition when it is not yet current.
+func (g *lifecycleApprovalGuard) recordApproval(ctx context.Context, object client.Object) error {
+	patch := lifecyclePatch(object)
+	conditions := lifecycleConditions(object)
+	condition := meta.FindStatusCondition(*conditions, "Authorized")
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != object.GetGeneration() {
+		iamCondition(conditions, object.GetGeneration(), "Authorized", metav1.ConditionTrue, "AdministratorApproved", "current lifecycle intent has administrator approval")
+		return g.Status().Patch(ctx, object, patch)
+	}
+	return nil
 }
 
 func lifecycleConditions(object client.Object) *[]metav1.Condition {

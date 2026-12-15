@@ -541,7 +541,7 @@ func TestOrganizationExistingGroupFailsClosedBeforeProviderMutation(t *testing.T
 		kc := newMockKeycloak(t)
 		kc.addGroup("alien6", keycloak.Group{
 			ID: "privileged-group", Name: "Administrators", Path: "/Administrators",
-			Attributes: map[string][]string{"trunx_slug": {"administrators"}},
+			Attributes: map[string][]string{"hanko_slug": {"administrators"}},
 		}, "HANKO_PLATFORM")
 		org := &hankoshv1alpha1.HankoOrganization{
 			ObjectMeta: metav1.ObjectMeta{Name: "admin-org", Namespace: "default", UID: types.UID("attacker-org"), Generation: 3},

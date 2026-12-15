@@ -70,6 +70,15 @@ def check_qualification_permissions(release, ci):
                 raise ValueError(f"Release qualification must allow {scope}: {level} for CI job {name}, including skipped jobs")
 
 
+def require_rejected(results, mode, name):
+    for bad in ("skipped", "failure", "cancelled"):
+        try:
+            eligibility.check_jobs(dict(results, **{name: {"result": bad}}), mode)
+        except ValueError:
+            continue
+        raise ValueError("Required qualification failure was accepted: " + name)
+
+
 def check_qualification_profiles(ci):
     jobs = ci["jobs"]
     if set(jobs["checks"]["needs"]) != eligibility.QUALIFICATION_JOBS:
@@ -87,13 +96,7 @@ def check_qualification_profiles(ci):
                    for name in eligibility.QUALIFICATION_JOBS}
         eligibility.check_jobs(results, mode)
         for name in required:
-            for bad in ("skipped", "failure", "cancelled"):
-                try:
-                    eligibility.check_jobs(dict(results, **{name: {"result": bad}}), mode)
-                except ValueError:
-                    pass
-                else:
-                    raise ValueError("Required qualification failure was accepted: " + name)
+            require_rejected(results, mode, name)
 
 
 def check(version=VERSION):

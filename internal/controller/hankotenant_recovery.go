@@ -45,7 +45,7 @@ func fleetCacheOwned(cm *corev1.ConfigMap, tenant *api.HankoTenant) bool {
 	owner := metav1.GetControllerOf(cm)
 	return owner != nil && owner.APIVersion == "hanko.sh/v1alpha1" && owner.Kind == "HankoTenant" &&
 		owner.Name == tenant.Name && owner.UID == tenant.UID && cm.Labels[fleetCacheLabel] == string(tenant.UID) &&
-		cm.Labels["hanko.sh/tenant"] == tenant.Name && cm.Immutable != nil && *cm.Immutable &&
+		cm.Labels[tenantScopeLabelKey] == tenant.Name && cm.Immutable != nil && *cm.Immutable &&
 		cm.UID != "" && cm.DeletionTimestamp.IsZero() && len(cm.BinaryData) == 0 && len(cm.Data) == 1 &&
 		len(cm.Data[fleetEnvelopeKey]) > 0 && len(cm.Data[fleetEnvelopeKey]) <= maxFleetCacheBytes
 }
@@ -70,29 +70,16 @@ func (r *HankoTenantReconciler) retainFleetPlan(ctx context.Context, tenant *api
 		return nil, fleetplan.Refusal("FleetCacheTooLarge")
 	}
 	if s := tenant.Status.FleetPlan; s != nil && s.Identity == verified.Identity() && s.Cache != nil {
-		raw, err := r.readFleetCache(ctx, tenant, s.Cache)
-		if err != nil {
-			return nil, err
-		}
-		cached, err := fleetplan.Verify(raw, trust, p.Target, time.Now(), fleetplan.Checkpoint{Sequence: p.Sequence, Identity: verified.Identity()})
-		if err != nil || cached.Identity() != verified.Identity() {
-			return nil, fleetplan.Refusal("FleetCacheInvalid")
-		}
-		return s.Cache.DeepCopy(), nil
+		return r.reuseFleetCache(ctx, tenant, s.Cache, verified, trust)
 	}
 	digest := sha256.Sum256([]byte(string(tenant.UID) + "\x00" + verified.Identity()))
 	immutable := true
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "hanko-fleet-" + hex.EncodeToString(digest[:])[:48], Namespace: tenant.Namespace,
-		Labels:          map[string]string{fleetCacheLabel: string(tenant.UID), "hanko.sh/tenant": tenant.Name},
+		Labels:          map[string]string{fleetCacheLabel: string(tenant.UID), tenantScopeLabelKey: tenant.Name},
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(tenant, api.GroupVersion.WithKind("HankoTenant"))}},
 		Immutable: &immutable, Data: map[string]string{fleetEnvelopeKey: string(envelope)}}
-	if err := r.Create(ctx, cm); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return nil, fleetplan.Refusal("FleetCacheWriteFailed")
-		}
-		if err := r.tenantReader().Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {
-			return nil, fleetplan.Refusal("FleetCacheWriteFailed")
-		}
+	if err := r.storeFleetCache(ctx, cm); err != nil {
+		return nil, err
 	}
 	if !fleetCacheOwned(cm, tenant) {
 		return nil, fleetplan.Refusal("FleetCacheInvalid")
@@ -102,6 +89,34 @@ func (r *HankoTenantReconciler) retainFleetPlan(ctx context.Context, tenant *api
 		return nil, fleetplan.Refusal("FleetCacheInvalid")
 	}
 	return &api.FleetPlanReference{Name: cm.Name, UID: string(cm.UID), Sequence: p.Sequence, Identity: verified.Identity(), AcceptedAt: metav1.Now()}, nil
+}
+
+// reuseFleetCache re-verifies the retained cache of the accepted plan.
+func (r *HankoTenantReconciler) reuseFleetCache(ctx context.Context, tenant *api.HankoTenant, cache *api.FleetPlanReference, verified fleetplan.Verified, trust []byte) (*api.FleetPlanReference, error) {
+	p := verified.Plan()
+	raw, err := r.readFleetCache(ctx, tenant, cache)
+	if err != nil {
+		return nil, err
+	}
+	cached, err := fleetplan.Verify(raw, trust, p.Target, time.Now(), fleetplan.Checkpoint{Sequence: p.Sequence, Identity: verified.Identity()})
+	if err != nil || cached.Identity() != verified.Identity() {
+		return nil, fleetplan.Refusal("FleetCacheInvalid")
+	}
+	return cache.DeepCopy(), nil
+}
+
+// storeFleetCache creates the immutable cache, or reads the existing one back
+// into cm after a name collision.
+func (r *HankoTenantReconciler) storeFleetCache(ctx context.Context, cm *corev1.ConfigMap) error {
+	if err := r.Create(ctx, cm); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return fleetplan.Refusal("FleetCacheWriteFailed")
+		}
+		if err := r.tenantReader().Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {
+			return fleetplan.Refusal("FleetCacheWriteFailed")
+		}
+	}
+	return nil
 }
 
 func (r *HankoTenantReconciler) fleetRollbackReference(ctx context.Context, tenant *api.HankoTenant, verified fleetplan.Verified, trust []byte) (*api.FleetPlanReference, error) {
@@ -159,19 +174,15 @@ func (r *HankoTenantReconciler) fleetProviderAuthority(ctx context.Context, regi
 	if err := fleetRecoveryTime(live, s.Identity); err != nil {
 		return err
 	}
-	if r.FleetTrustConfigMapName == "" {
-		return fleetplan.Refusal("FleetLegacyDowngrade")
-	}
-	trust := &corev1.ConfigMap{}
-	if err := r.tenantReader().Get(ctx, client.ObjectKey{Namespace: live.Namespace, Name: r.FleetTrustConfigMapName}, trust); err != nil ||
-		trust.UID == "" || !trust.DeletionTimestamp.IsZero() {
-		return fleetplan.Refusal("FleetTrustUnavailable")
-	}
-	target := fleetplan.Target{Scope: fleetplan.Scope{TenantID: live.Status.TenantID, ClusterID: live.Status.ClusterID, Namespace: live.Namespace, TenantName: live.Name}, TenantUID: string(live.UID)}
-	if err := fleetplan.ApproveHub([]byte(trust.Data["rollout.json"]), target, live.Spec.HubEndpoint, s.HubEndpointHash); err != nil {
+	trust, err := r.fleetProviderTrust(ctx, live)
+	if err != nil {
 		return err
 	}
-	if err := fleetplan.LocalOverride([]byte(trust.Data["rollout.json"]), target); err != nil {
+	target := fleetplan.Target{Scope: fleetplan.Scope{TenantID: live.Status.TenantID, ClusterID: live.Status.ClusterID, Namespace: live.Namespace, TenantName: live.Name}, TenantUID: string(live.UID)}
+	if err := fleetplan.ApproveHub([]byte(trust.Data[fleetRolloutKey]), target, live.Spec.HubEndpoint, s.HubEndpointHash); err != nil {
+		return err
+	}
+	if err := fleetplan.LocalOverride([]byte(trust.Data[fleetRolloutKey]), target); err != nil {
 		return err
 	}
 	raw, err := r.readFleetCache(ctx, live, s.Cache)
@@ -182,22 +193,42 @@ func (r *HankoTenantReconciler) fleetProviderAuthority(ctx context.Context, regi
 	if err != nil {
 		return err
 	}
-	verified, err := fleetplan.Verify(raw, []byte(trust.Data["trust.json"]), target, time.Now(), checkpoint)
+	verified, err := fleetplan.Verify(raw, []byte(trust.Data[fleetTrustKey]), target, time.Now(), checkpoint)
 	if err != nil {
-		if fleetplan.Reason(err) == "FleetPlanExpired" && fleetAcceptedExpired(live) && !s.Expired {
-			patch := fleetStatusPatch(live)
-			s.Expired = true
-			if r.Status().Patch(ctx, live, patch) != nil {
-				return fleetplan.Refusal("FleetExpiryCheckpointFailed")
-			}
-		}
-		return err
+		return r.checkpointFleetExpiry(ctx, live, s, err)
 	}
 	if verified.Identity() != s.Identity {
 		return fleetplan.Refusal("FleetCacheInvalid")
 	}
-	_, err = r.fleetRollbackReference(ctx, live, verified, []byte(trust.Data["trust.json"]))
+	_, err = r.fleetRollbackReference(ctx, live, verified, []byte(trust.Data[fleetTrustKey]))
 	return err
+}
+
+// fleetProviderTrust loads the local trust configuration for the provider
+// authority check.
+func (r *HankoTenantReconciler) fleetProviderTrust(ctx context.Context, live *api.HankoTenant) (*corev1.ConfigMap, error) {
+	if r.FleetTrustConfigMapName == "" {
+		return nil, fleetplan.Refusal("FleetLegacyDowngrade")
+	}
+	trust := &corev1.ConfigMap{}
+	if err := r.tenantReader().Get(ctx, client.ObjectKey{Namespace: live.Namespace, Name: r.FleetTrustConfigMapName}, trust); err != nil ||
+		trust.UID == "" || !trust.DeletionTimestamp.IsZero() {
+		return nil, fleetplan.Refusal("FleetTrustUnavailable")
+	}
+	return trust, nil
+}
+
+// checkpointFleetExpiry records an accepted plan that expired and returns the
+// verification error, or a refusal when the checkpoint cannot be written.
+func (r *HankoTenantReconciler) checkpointFleetExpiry(ctx context.Context, live *api.HankoTenant, s *api.FleetPlanStatus, verifyErr error) error {
+	if fleetplan.Reason(verifyErr) == "FleetPlanExpired" && fleetAcceptedExpired(live) && !s.Expired {
+		patch := fleetStatusPatch(live)
+		s.Expired = true
+		if r.Status().Patch(ctx, live, patch) != nil {
+			return fleetplan.Refusal("FleetExpiryCheckpointFailed")
+		}
+	}
+	return verifyErr
 }
 
 func (r *HankoTenantReconciler) reconcileFleetDisconnected(ctx context.Context, tenant *api.HankoTenant) (ctrl.Result, error) {

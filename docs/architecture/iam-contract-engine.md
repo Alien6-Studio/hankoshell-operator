@@ -48,8 +48,8 @@ requires storage; it does not preselect a future Hub trust protocol.
 
 The initial public candidate's exact defaults, ownership markers, evidence shape
 and reusable golden/API/installed corpus are frozen in
-[public contract semantics](../public-contract-semantics.md). Selection and
-qualification remain separate from publishing a public API commitment.
+[`internal/iamconformance/testdata/public-initial`](../../internal/iamconformance/testdata/public-initial).
+Selection and qualification remain separate from publishing a public API commitment.
 
 The internal version is `hanko.sh/iam-contract/v1alpha1`. It versions normalization
 and execution semantics, independently of `hanko.sh/v1alpha1` Kubernetes APIs.
@@ -323,13 +323,12 @@ HMAC bundle authentication and Continuum transport/enforcement remain unchanged.
 
 The [support inventory](../api-support.md) records every CRD spec/status field
 group and native extension boundary. It is checked against the generated CRDs;
-new groups require review. The [selected contract](../public-contract-selection.md) and
-[semantic corpus](../public-contract-semantics.md) define the reviewed
+new groups require review. The frozen public-initial corpus defines the reviewed
 normalization and ownership behavior.
 
 All status Conditions use type-keyed map semantics, including nested mapper
 Conditions. The real API fixtures verify independent SSA writers, same-type
 conflicts and duplicate rejection on every CRD. Review
-[persisted state](../api-migration-policy.md#persisted-state) before changing
+[persisted state](../api-support.md#upgrading-and-rolling-back) before changing
 list topology; these tests do not establish an installed topology upgrade or
 downgrade.

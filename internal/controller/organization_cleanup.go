@@ -30,64 +30,90 @@ func (r *HankoOrganizationReconciler) validateAdoptedOrganizationCleanup(ctx con
 	if err := r.refreshOrganizationCleanupIdentities(ctx, org, kc); err != nil {
 		return err
 	}
-	groupReceipt := ""
-	if org.Status.GroupID != "" {
-		group, err := kc.GetGroup(ctx, org.Spec.RealmRef, org.Status.GroupID)
-		if err != nil && !keycloak.IsNotFound(err) {
-			return err
+	groupReceipt, err := r.validateAdoptedGroupSide(ctx, org, kc)
+	if err != nil {
+		return err
+	}
+	if org.Status.OrgID == "" {
+		return nil
+	}
+	return r.validateAdoptedNativeOrganization(ctx, org, kc, groupReceipt)
+}
+
+// validateAdoptedGroupSide checks the lifecycle group of an adopted
+// organization and returns its cleanup receipt.
+func (r *HankoOrganizationReconciler) validateAdoptedGroupSide(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client) (string, error) {
+	if org.Status.GroupID == "" {
+		return "", nil
+	}
+	group, err := kc.GetGroup(ctx, org.Spec.RealmRef, org.Status.GroupID)
+	if err != nil && !keycloak.IsNotFound(err) {
+		return "", err
+	}
+	if err != nil {
+		return "", nil //nolint:nilerr // NotFound was the only error that passed the check above: nothing to validate.
+	}
+	groupReceipt, err := organizationCleanupReceipt(org, group.Attributes)
+	if err != nil {
+		return groupReceipt, err
+	}
+	if groupReceipt != "" {
+		if err := kc.CheckAdoptedOrganizationRepresentation(ctx, org.Spec.RealmRef, group.ID, false, organizationGroupOwnershipAttributes(org)); err != nil {
+			return groupReceipt, errOrganizationCleanupConflict
 		}
-		if err == nil {
-			groupReceipt, err = organizationCleanupReceipt(org, group.Attributes)
-			if err != nil {
-				return err
-			}
-			if groupReceipt != "" {
-				if err := kc.CheckAdoptedOrganizationRepresentation(ctx, org.Spec.RealmRef, group.ID, false, organizationGroupOwnershipAttributes(org)); err != nil {
-					return errOrganizationCleanupConflict
-				}
-				if err := r.validateAdoptedGroupCleanup(ctx, org, kc, group); err != nil {
-					return err
-				}
-			}
+		if err := r.validateAdoptedGroupCleanup(ctx, org, kc, group); err != nil {
+			return groupReceipt, err
 		}
 	}
-	if org.Status.OrgID != "" {
-		native, err := kc.GetOrganization(ctx, org.Spec.RealmRef, org.Status.OrgID)
-		if err != nil && !keycloak.IsNotFound(err) {
-			return err
-		}
-		if err == nil {
-			receipt, err := organizationCleanupReceipt(org, native.Attributes)
-			if err != nil {
-				return err
-			}
-			if groupReceipt != "" && receipt == "" || receipt != "" && org.Status.GroupID != "" && groupReceipt == "" {
-				return errOrganizationCleanupConflict
-			}
-			if receipt != "" {
-				if err := kc.CheckAdoptedOrganizationRepresentation(ctx, org.Spec.RealmRef, native.ID, true, organizationGroupOwnershipAttributes(org)); err != nil {
-					return errOrganizationCleanupConflict
-				}
-				if groupReceipt != "" && receipt != groupReceipt || native.Alias != orgSlug(org) {
-					return errOrganizationCleanupConflict
-				}
-				members, err := kc.HasOrganizationMembers(ctx, org.Spec.RealmRef, native.ID)
-				if err != nil {
-					return err
-				}
-				links, err := kc.OrganizationIdentityProviderAliases(ctx, org.Spec.RealmRef, native.ID)
-				if err != nil {
-					return err
-				}
-				if members {
-					return errOrganizationCleanupConflict
-				}
-				for _, alias := range links {
-					if alias != org.Spec.IdentityProvider {
-						return errOrganizationCleanupConflict
-					}
-				}
-			}
+	return groupReceipt, nil
+}
+
+// validateAdoptedNativeOrganization checks the native organization of an
+// adopted organization against the receipt of its lifecycle group.
+func (r *HankoOrganizationReconciler) validateAdoptedNativeOrganization(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, groupReceipt string) error {
+	native, err := kc.GetOrganization(ctx, org.Spec.RealmRef, org.Status.OrgID)
+	if err != nil && !keycloak.IsNotFound(err) {
+		return err
+	}
+	if err != nil {
+		return nil //nolint:nilerr // NotFound was the only error that passed the check above: nothing to validate.
+	}
+	receipt, err := organizationCleanupReceipt(org, native.Attributes)
+	if err != nil {
+		return err
+	}
+	if groupReceipt != "" && receipt == "" || receipt != "" && org.Status.GroupID != "" && groupReceipt == "" {
+		return errOrganizationCleanupConflict
+	}
+	if receipt == "" {
+		return nil
+	}
+	if err := kc.CheckAdoptedOrganizationRepresentation(ctx, org.Spec.RealmRef, native.ID, true, organizationGroupOwnershipAttributes(org)); err != nil {
+		return errOrganizationCleanupConflict
+	}
+	if groupReceipt != "" && receipt != groupReceipt || native.Alias != orgSlug(org) {
+		return errOrganizationCleanupConflict
+	}
+	return validateAdoptedOrganizationLinks(ctx, org, kc, native.ID)
+}
+
+// validateAdoptedOrganizationLinks requires the native organization to have no
+// members and no identity provider link beyond the declared one.
+func validateAdoptedOrganizationLinks(ctx context.Context, org *api.HankoOrganization, kc *keycloak.Client, nativeID string) error {
+	members, err := kc.HasOrganizationMembers(ctx, org.Spec.RealmRef, nativeID)
+	if err != nil {
+		return err
+	}
+	links, err := kc.OrganizationIdentityProviderAliases(ctx, org.Spec.RealmRef, nativeID)
+	if err != nil {
+		return err
+	}
+	if members {
+		return errOrganizationCleanupConflict
+	}
+	for _, alias := range links {
+		if alias != org.Spec.IdentityProvider {
+			return errOrganizationCleanupConflict
 		}
 	}
 	return nil

@@ -92,6 +92,22 @@ func (c *Client) readOrganizationParent(ctx context.Context, realm, path string,
 	return ErrAdoptionPrecondition
 }
 
+func (c *Client) loadOrganizationNative(ctx context.Context, realm, alias, id string, s *OrganizationOwnershipSnapshot) error {
+	if err := c.get(ctx, organizationEndpoint(realm, id), &s.native); err != nil {
+		return err
+	}
+	s.Organization = &Organization{}
+	if err := decodeSnapshot(s.native, s.Organization); err != nil {
+		return err
+	}
+	if s.Organization.ID != id || s.Organization.Alias != alias {
+		return ErrAdoptionPrecondition
+	}
+	var err error
+	s.Links, err = c.OrganizationIdentityProviderAliases(ctx, realm, id)
+	return err
+}
+
 func (c *Client) readOrganizationNative(ctx context.Context, realm, alias string, s *OrganizationOwnershipSnapshot) error {
 	listed, err := c.InventoryOrganizations(ctx, realm)
 	if err != nil {
@@ -104,18 +120,7 @@ func (c *Client) readOrganizationNative(ctx context.Context, realm, alias string
 		if s.Organization != nil || o.ID == "" {
 			return ErrAdoptionPrecondition
 		}
-		if err := c.get(ctx, organizationEndpoint(realm, o.ID), &s.native); err != nil {
-			return err
-		}
-		s.Organization = &Organization{}
-		if err := decodeSnapshot(s.native, s.Organization); err != nil {
-			return err
-		}
-		if s.Organization.ID != o.ID || s.Organization.Alias != alias {
-			return ErrAdoptionPrecondition
-		}
-		s.Links, err = c.OrganizationIdentityProviderAliases(ctx, realm, o.ID)
-		if err != nil {
+		if err := c.loadOrganizationNative(ctx, realm, alias, o.ID, s); err != nil {
 			return err
 		}
 	}
@@ -178,10 +183,20 @@ func OrganizationOwned(attributes map[string][]string, name, namespace, uid stri
 	return true
 }
 
+// OrganizationAdopter is the HankoOrganization taking over a member, with
+// its adoption receipt.
+type OrganizationAdopter struct {
+	Name      string
+	Namespace string
+	UID       string
+	Receipt   string
+}
+
 // Each member has its own checkpoint. A fresh representation must still match;
 // existing exact receipts are idempotent. The controller handles lost ACK by
 // read-back, never rollback or an unconditional second PUT.
-func (c *Client) MarkOrganizationMemberAdoption(ctx context.Context, realm string, expected *OrganizationOwnershipSnapshot, native bool, name, namespace, uid, receipt string) error {
+func (c *Client) MarkOrganizationMemberAdoption(ctx context.Context, realm string, expected *OrganizationOwnershipSnapshot, native bool, adopter OrganizationAdopter) error {
+	name, namespace, uid, receipt := adopter.Name, adopter.Namespace, adopter.UID, adopter.Receipt
 	proof, err := adoption.ParseReceipt(receipt)
 	if err != nil || proof.TargetKind != "HankoOrganization" || proof.TargetUID != uid || expected == nil {
 		return ErrAdoptionPrecondition

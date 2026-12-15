@@ -30,16 +30,7 @@ func (r *HankoApplicationReconciler) runtimeDelivery(verify func(context.Context
 }
 
 func (r *HankoApplicationReconciler) reconcileRuntimeBindings(ctx context.Context, app *api.HankoApplication, kc *keycloak.Client, plan applications.Plan, driver *applications.KeycloakDriver) (ctrl.Result, error) {
-	proof := applicationbinding.Proof{ApplicationUID: string(app.UID), Generation: app.Generation,
-		ContractVersion: string(plan.Identity().Contract), IntentHash: string(plan.Identity().Intent), AppliedPlanHash: string(plan.Identity().Plan),
-		Protocol: applications.Protocol(app.Spec.Protocol), Pattern: app.Spec.Type, ClientID: app.Spec.ClientID,
-		OIDC: app.Status.OIDCEndpoints, SAML: app.Status.SAMLEndpoints}
-	if app.Spec.SAML != nil {
-		proof.NameIDFormat = app.Spec.SAML.NameIDFormat
-		if proof.NameIDFormat == "" {
-			proof.NameIDFormat = "persistent"
-		}
-	}
+	proof := runtimeBindingProof(app, plan)
 	verify := func(ctx context.Context) error {
 		if err := r.validateOwnedApplicationExecution(ctx, app, kc, plan); err != nil {
 			return err
@@ -73,6 +64,35 @@ func (r *HankoApplicationReconciler) reconcileRuntimeBindings(ctx context.Contex
 	}
 	patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	current.Status.RuntimeBindings = statuses
+	recordRuntimeDelivery(&current, app, deliveryErr)
+	if err := r.Status().Patch(ctx, &current, patch); err != nil {
+		return ctrl.Result{RequeueAfter: requeueOnError}, err
+	}
+	if deliveryErr != nil {
+		return ctrl.Result{RequeueAfter: requeueOnError}, deliveryErr
+	}
+	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
+}
+
+// runtimeBindingProof describes the applied provider contract that runtime
+// outputs must carry.
+func runtimeBindingProof(app *api.HankoApplication, plan applications.Plan) applicationbinding.Proof {
+	proof := applicationbinding.Proof{ApplicationUID: string(app.UID), Generation: app.Generation,
+		ContractVersion: string(plan.Identity().Contract), IntentHash: string(plan.Identity().Intent), AppliedPlanHash: string(plan.Identity().Plan),
+		Protocol: applications.Protocol(app.Spec.Protocol), Pattern: app.Spec.Type, ClientID: app.Spec.ClientID,
+		OIDC: app.Status.OIDCEndpoints, SAML: app.Status.SAMLEndpoints}
+	if app.Spec.SAML != nil {
+		proof.NameIDFormat = app.Spec.SAML.NameIDFormat
+		if proof.NameIDFormat == "" {
+			proof.NameIDFormat = "persistent"
+		}
+	}
+	return proof
+}
+
+// recordRuntimeDelivery sets the phase and the RuntimeBindings condition of the
+// reloaded application from the delivery outcome.
+func recordRuntimeDelivery(current, app *api.HankoApplication, deliveryErr error) {
 	current.Status.Phase = "Ready"
 	status, reason, message := metav1.ConditionTrue, "Reconciled", "all runtime outputs carry the current binding revision"
 	if deliveryErr != nil {
@@ -82,13 +102,6 @@ func (r *HankoApplicationReconciler) reconcileRuntimeBindings(ctx context.Contex
 		status, reason, message = metav1.ConditionUnknown, "NotConfigured", "no runtime bindings configured"
 	}
 	iamCondition(&current.Status.Conditions, app.Generation, "RuntimeBindings", status, reason, message)
-	if err := r.Status().Patch(ctx, &current, patch); err != nil {
-		return ctrl.Result{RequeueAfter: requeueOnError}, err
-	}
-	if deliveryErr != nil {
-		return ctrl.Result{RequeueAfter: requeueOnError}, deliveryErr
-	}
-	return ctrl.Result{RequeueAfter: requeueWithJitter()}, nil
 }
 
 func (r *HankoApplicationReconciler) cleanupRuntimeApplication(ctx context.Context, app *api.HankoApplication) error {

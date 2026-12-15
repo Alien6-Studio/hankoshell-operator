@@ -25,7 +25,33 @@ READ_LIMIT = 256 * 1024
 FILE_LIMIT = 64 * 1024
 TOTAL_LIMIT = 2 * 1024 * 1024
 COLLECTION_SECONDS = 30
-SECRET_KEY = re.compile(r"(?i)(?:password|passwd|secret|credential|private.?key|(?:access|refresh|id|hub|actor)?[_-]?token|client.?assertion|kubeconfig)")
+SECRET_KEY = re.compile(r"(?i)password|passwd|secret|credential|private.?key|token|client.?assertion|kubeconfig")
+PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+ASSIGNED_SECRET = re.compile(
+    r"""(?i)["']?(?:password|passwd|secret|private[_-]?key|token|credential|client[_-]?assertion)["']?\s*[:=]\s*""")
+ASSIGNED_VALUE = re.compile(r""""(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+""")
+
+
+def redact_private_keys(text):
+    parts, position = [], 0
+    while begin := PRIVATE_KEY_BEGIN.search(text, position):
+        end = PRIVATE_KEY_END.search(text, begin.end())
+        parts += [text[position:begin.start()], "[REDACTED PRIVATE KEY]"]
+        position = end.end() if end else len(text)
+    return "".join(parts) + text[position:]
+
+
+def redact_assignments(text):
+    parts, position, start = [], 0, 0
+    while key := ASSIGNED_SECRET.search(text, start):
+        value = ASSIGNED_VALUE.match(text, key.end())
+        if value is None:
+            start = key.start() + 1
+            continue
+        parts += [text[position:key.end()], '"[REDACTED]"']
+        position = start = value.end()
+    return "".join(parts) + text[position:]
 
 
 class DeadlineExceeded(RuntimeError):
@@ -83,13 +109,11 @@ class Collector:
     def redact(self, text):
         for value in sorted(self.secrets, key=len, reverse=True):
             text = text.replace(value, "[REDACTED]")
-        text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
-                      "[REDACTED PRIVATE KEY]", text, flags=re.S)
+        text = redact_private_keys(text)
         # Consume complete components once, including hostile dot-free runs.
         text = redact_jwts(text, json_header=False)
         text = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[^\s\"',}]+", "[REDACTED AUTHORIZATION]", text)
-        text = re.sub(r'''(?ix)(["']?(?:password|passwd|secret|client[_-]?secret|private[_-]?key|(?:access|refresh|id|hub|actor)[_-]?token|token|credential|client[_-]?assertion)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+)''',
-                      r'\1"[REDACTED]"', text)
+        text = redact_assignments(text)
         return text
 
     def public_object(self, value):
@@ -154,6 +178,35 @@ class Collector:
                 destination.write("\n".join(lines) + "\n")
 
 
+def pod_logs(collector, base, fixture, pods):
+    writers = set(fixture.scanned_operators) | {("auth", "keycloak")}
+    selected = [pod for pod in pods if any(pod["metadata"].get("namespace") == namespace and
+                pod["metadata"]["name"].startswith(deployment + "-") for namespace, deployment in writers)]
+    # Standalone, known fixture writer: its bounded audit/error output is
+    # needed to distinguish a recipient refusal from a transport failure.
+    selected += [pod for pod in pods if pod["metadata"].get("namespace") == "auth"
+                 and pod["metadata"]["name"] == "delegation-resource"]
+    for index, pod in enumerate(selected[:8]):
+        metadata = pod["metadata"]
+        for previous in (False, True):
+            command = [*base, "logs", metadata["name"], "-n", metadata["namespace"], "--all-containers=true", "--tail=30"]
+            if previous:
+                command.append("--previous")
+            text = collector.command(command)
+            prefix = f"pod-{index}-{'previous' if previous else 'current'}.log"
+            collector.write(prefix, f"Pod: {metadata['namespace']}/{metadata['name']}\n" + (text if text is not None else "Diagnostics unavailable or exceeded budget.\n"))
+
+
+def custom_resources(collector, base):
+    resources = collector.command([*base, "api-resources", "--api-group=hanko.sh", "--verbs=list", "--namespaced", "-o", "name"])
+    for resource in sorted(set((resources or "").splitlines()))[:64]:
+        if time.monotonic() >= collector.deadline:
+            break
+        if not re.fullmatch(r"[a-z]+\.hanko\.sh", resource):
+            continue
+        collector.document(resource + ".yaml", [*base, "get", resource, "-A", "-o", "json"])
+
+
 def capture(fixture, error):
     """Collect before fixture teardown; diagnostics must never replace failure."""
     collector, events = None, None
@@ -172,32 +225,11 @@ def capture(fixture, error):
         statuses = [{"metadata": {key: pod["metadata"].get(key) for key in ("name", "namespace", "uid")},
                      "status": pod.get("status", {})} for pod in pods]
         collector.write("pods.yaml", yaml.safe_dump(collector.public_object(statuses)))
-        writers = set(fixture.scanned_operators) | {("auth", "keycloak")}
-        selected = [pod for pod in pods if any(pod["metadata"].get("namespace") == namespace and
-                    pod["metadata"]["name"].startswith(deployment + "-") for namespace, deployment in writers)]
-        # Standalone, known fixture writer: its bounded audit/error output is
-        # needed to distinguish a recipient refusal from a transport failure.
-        selected += [pod for pod in pods if pod["metadata"].get("namespace") == "auth"
-                     and pod["metadata"]["name"] == "delegation-resource"]
-        for index, pod in enumerate(selected[:8]):
-            metadata = pod["metadata"]
-            for previous in (False, True):
-                command = [*base, "logs", metadata["name"], "-n", metadata["namespace"], "--all-containers=true", "--tail=30"]
-                if previous:
-                    command.append("--previous")
-                text = collector.command(command)
-                prefix = f"pod-{index}-{'previous' if previous else 'current'}.log"
-                collector.write(prefix, f"Pod: {metadata['namespace']}/{metadata['name']}\n" + (text if text is not None else "Diagnostics unavailable or exceeded budget.\n"))
+        pod_logs(collector, base, fixture, pods)
         if hasattr(fixture, "external_name"):
             text = collector.command(["docker", "logs", "--tail=200", fixture.external_name], include_stderr=True)
             collector.write("external-keycloak.log", text if text is not None else "Diagnostics unavailable.\n")
-        resources = collector.command([*base, "api-resources", "--api-group=hanko.sh", "--verbs=list", "--namespaced", "-o", "name"])
-        for resource in sorted(set((resources or "").splitlines()))[:64]:
-            if time.monotonic() >= collector.deadline:
-                break
-            if not re.fullmatch(r"[a-z]+\.hanko\.sh", resource):
-                continue
-            collector.document(resource + ".yaml", [*base, "get", resource, "-A", "-o", "json"])
+        custom_resources(collector, base)
     except Exception:
         # Disk, API or redaction failures cannot hide or turn the original
         # failed qualification into a pass. Never print a diagnostic exception.

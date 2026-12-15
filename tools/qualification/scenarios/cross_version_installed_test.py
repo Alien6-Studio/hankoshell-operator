@@ -21,6 +21,10 @@ from tools.qualification.scenarios import system_test as system
 from tools.release import public_release_verify as authentic
 from tools.qualification.lib.sensitive_write_probe import probe as sensitive_write_probe
 
+HANKO_SH_V1ALPHA1 = "hanko.sh/v1alpha1"
+CLIENTS = "/clients/"
+
+
 ROOT = Path(__file__).resolve().parents[3]
 run, wait = system.run, system.wait
 
@@ -28,6 +32,39 @@ run, wait = system.run, system.wait
 def fingerprint(value):
     # Preserve list order: normalization must never hide a changed historical spec.
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_fixture_scope(fixtures):
+    seen = set()
+    for obj in fixtures:
+        metadata = obj.get("metadata", {})
+        key = obj.get("kind"), metadata.get("name")
+        if (key in seen or metadata.get("namespace") != "auth" or not str(metadata.get("name", "")).startswith("public-")
+                or obj.get("apiVersion") != HANKO_SH_V1ALPHA1
+                or obj.get("status", {}).get("phase") != "Ready" or not isinstance(obj.get("spec"), dict)):
+            raise ValueError("Historical fixture scope or applied state is invalid")
+        seen.add(key)
+
+
+def blocked(obj, pending):
+    spec = obj["spec"]
+    dependencies = set(spec.get("composites", []) + spec.get("realmRoleScopes", [])) if obj["kind"] in ("HankoRole", "HankoApplication") else set()
+    return any(other is not obj and (other["kind"] == "HankoRole" and other["spec"].get("name") in dependencies
+        or other["kind"] == "HankoApplication" and other["metadata"]["name"] == spec.get("applicationRef")) for other in pending)
+
+
+def dependency_order(fixtures):
+    pending, ordered = list(fixtures), []
+    while pending:
+        progressed = False
+        for obj in pending.copy():
+            if not blocked(obj, pending):
+                ordered.append(obj)
+                pending.remove(obj)
+                progressed = True
+        if not progressed:
+            raise ValueError("Historical fixture dependency cycle")
+    return ordered
 
 
 def predecessor(capture, reviewed, proof):
@@ -43,33 +80,11 @@ def predecessor(capture, reviewed, proof):
     if proof.get("fixture_sha256") != hashlib.sha256(capture.raw).hexdigest():
         raise ValueError("Actual installed artifact does not bind the captured objects")
     fixtures = capture.get("fixtures", [])
-    if (not 1 <= len(fixtures) <= 64 or not set(capture.get("schemas", {})) == {obj.get("kind") for obj in fixtures}
+    if (not 1 <= len(fixtures) <= 64 or set(capture.get("schemas", {})) != {obj.get("kind") for obj in fixtures}
             or not set(capture.get("schemas", {})) <= {"HankoApplication", "HankoRole", "HankoResourceServer"}):
         raise ValueError("Historical fixture inventory is incomplete or unsupported")
-    seen = set()
-    for obj in fixtures:
-        metadata = obj.get("metadata", {})
-        key = obj.get("kind"), metadata.get("name")
-        if (key in seen or metadata.get("namespace") != "auth" or not str(metadata.get("name", "")).startswith("public-")
-                or obj.get("apiVersion") != "hanko.sh/v1alpha1"
-                or obj.get("status", {}).get("phase") != "Ready" or not isinstance(obj.get("spec"), dict)):
-            raise ValueError("Historical fixture scope or applied state is invalid")
-        seen.add(key)
-    pending, ordered = list(fixtures), []
-    while pending:
-        progressed = False
-        for obj in list(pending):
-            spec = obj["spec"]
-            dependencies = set(spec.get("composites", []) + spec.get("realmRoleScopes", [])) if obj["kind"] in ("HankoRole", "HankoApplication") else set()
-            blocked = any(other is not obj and (other["kind"] == "HankoRole" and other["spec"].get("name") in dependencies
-                or other["kind"] == "HankoApplication" and other["metadata"]["name"] == spec.get("applicationRef")) for other in pending)
-            if not blocked:
-                ordered.append(obj)
-                pending.remove(obj)
-                progressed = True
-        if not progressed:
-            raise ValueError("Historical fixture dependency cycle")
-    return ordered
+    check_fixture_scope(fixtures)
+    return dependency_order(fixtures)
 
 
 class Capture(dict):
@@ -137,9 +152,9 @@ class HistoricalSystem(system.System):
         run([self.args.helm, "install", namespace, self.chart_path, "--namespace", namespace,
              "--kubeconfig", self.config, "--values", config, "--wait", "--timeout", "180s"])
         self.scanned_operators.append((namespace, namespace + "-operator"))
-        self.apply({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm", "metadata": {
+        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoRealm", "metadata": {
             "name": realm, "namespace": namespace, "labels": {"hanko.sh/imported-by": "external"}}, "spec": {}},
-            {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoKeycloakInstance", "metadata": {"name": "source", "namespace": namespace},
+            {"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoKeycloakInstance", "metadata": {"name": "source", "namespace": namespace},
              "spec": {"mode": "external", "adminRef": {"name": "inventory-credentials"}, "tlsCARef": "operator-ca"}})
         wait("installed external realm observation", lambda: self.ready("hankorealm", realm, namespace) and not self.get("hankorealm", realm, namespace)["metadata"].get("finalizers"))
 
@@ -157,9 +172,9 @@ class HistoricalSystem(system.System):
             "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "fullScopeAllowed": False,
             "frontchannelLogout": True, "defaultClientScopes": [], "optionalClientScopes": [], "attributes": {"locale": "en"}})
         before = self.client(realm, client_id)
-        for scope in self.api("GET", base + "/clients/" + before["id"] + "/default-client-scopes"):
-            self.api("DELETE", base + "/clients/" + before["id"] + "/default-client-scopes/" + scope["id"])
-        self.apply({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication",
+        for scope in self.api("GET", base + CLIENTS + before["id"] + "/default-client-scopes"):
+            self.api("DELETE", base + CLIENTS + before["id"] + "/default-client-scopes/" + scope["id"])
+        self.apply({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoApplication",
             "metadata": {"name": "retained", "namespace": namespace, "annotations": {"hanko.sh/adoption-source": "source"}},
             "spec": {"realmRef": realm, "clientID": client_id, "type": "m2m", "mode": "Observe"}})
         receipt = self.approve_aggregate("hankoapplication", "retained", namespace)
@@ -179,6 +194,16 @@ class HistoricalSystem(system.System):
         if not any(doc["kind"] == "Role" and doc["metadata"]["name"] == "system-operator" for doc in grants) or sum(doc["kind"] == "ValidatingAdmissionPolicy" for doc in grants) != 2:
             raise ValueError("Authentic predecessor chart cannot provide the declared sensitive-write boundary")
         self.kubectl("apply", "-f", "-", input=yaml.safe_dump_all(grants).encode())
+
+
+def native_client(fixture, path):
+    value = fixture.api("GET", path)
+    entry = {"client": value}
+    if not value.get("publicClient") and not value.get("bearerOnly") and value.get("protocol", "openid-connect") == "openid-connect":
+        entry["credential"] = fixture.api("GET", path + "/client-secret")
+    if value.get("authorizationServicesEnabled"):
+        entry["authorization"] = fixture.api("GET", path + "/authz/resource-server/settings")
+    return entry
 
 
 def snapshot(fixture, objects, excluded_clients=()):
@@ -202,17 +227,9 @@ def snapshot(fixture, objects, excluded_clients=()):
     for realm in ("managed", "upgrade-adoption-target"):
         base = "/admin/realms/" + realm
         native = {"realm": fixture.api("GET", base), "clients": [], "roles": []}
-        for client in fixture.api("GET", base + "/clients?max=100"):
-            if (realm, client["clientId"]) in excluded_clients:
-                continue
-            path = base + "/clients/" + client["id"]
-            value = fixture.api("GET", path)
-            entry = {"client": value}
-            if not value.get("publicClient") and not value.get("bearerOnly") and value.get("protocol", "openid-connect") == "openid-connect":
-                entry["credential"] = fixture.api("GET", path + "/client-secret")
-            if value.get("authorizationServicesEnabled"):
-                entry["authorization"] = fixture.api("GET", path + "/authz/resource-server/settings")
-            native["clients"].append(entry)
+        native["clients"] = [native_client(fixture, base + CLIENTS + client["id"])
+                             for client in fixture.api("GET", base + "/clients?max=100")
+                             if (realm, client["clientId"]) not in excluded_clients]
         for role in fixture.api("GET", base + "/roles?max=100"):
             native["roles"].append({"role": role, "composites": fixture.api("GET", base + "/roles-by-id/" + role["id"] + "/composites")})
         result["native"][realm] = fingerprint(native)
@@ -266,7 +283,7 @@ def qualify(args, fixtures, capture):
             installed_schemas = {crd["spec"]["names"]["kind"]: crd["spec"] for crd in json.loads(fixture.kubectl("get", "crds", "-o", "json"))["items"]}
             if any(installed_schemas.get(kind) != value for kind, value in capture["schemas"].items()):
                 raise ValueError("Installed predecessor schemas differ from the actual captured schemas")
-            fixture.apply_approved({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm",
+            fixture.apply_approved({"apiVersion": HANKO_SH_V1ALPHA1, "kind": "HankoRealm",
                 "metadata": {"name": "managed", "namespace": "auth"}, "spec": {"displayName": "Public upgrade fixture"}})
             system.wait("historical managed realm", lambda: fixture.ready("hankorealm", "managed"))
             objects = [("hankorealm", "managed", "auth")]

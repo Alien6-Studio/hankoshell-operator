@@ -176,7 +176,7 @@ func (c *Client) validateServiceAccountAttributes(ctx context.Context, realm str
 }
 
 func secretServiceAccountMethod(a *Application) bool {
-	return a != nil && (a.ClientAuthenticatorType == "" || a.ClientAuthenticatorType == "client-secret")
+	return a != nil && (a.ClientAuthenticatorType == "" || a.ClientAuthenticatorType == clientSecretMethod)
 }
 
 func preserveAdoptedServiceAttributes(payload, current, next map[string]any) {

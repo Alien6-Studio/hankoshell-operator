@@ -35,7 +35,7 @@ func (f *agentFixture) token(ctx context.Context, fields url.Values, bearer stri
 		request.Header.Set("traceparent", f.audit.traceparent(trace))
 	}
 	if bearer != "" {
-		request.Header.Set("Authorization", "Bearer "+bearer)
+		request.Header.Set("Authorization", bearerPrefix+bearer)
 	}
 	response, err := f.client.Do(request)
 	if err != nil {
@@ -244,7 +244,7 @@ func (f *agentFixture) invokeMCP(ctx context.Context, task *taskAssignment, dele
 			} `json:"content"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(data, &body) != nil || len(body.Result.Content) != 1 || body.Result.Content[0].Text != "synthetic-read-only" {
+	if json.Unmarshal(data, &body) != nil || len(body.Result.Content) != 1 || body.Result.Content[0].Text != syntheticReadOnly {
 		return errors.New("fixture MCP result refused")
 	}
 	return nil
@@ -256,14 +256,14 @@ func (f *agentFixture) mcpRequest(ctx context.Context, task *taskAssignment, del
 	if err != nil {
 		return nil, errors.New("fixture MCP request refused")
 	}
-	request.Header.Set("Authorization", "Bearer "+delegated)
+	request.Header.Set("Authorization", bearerPrefix+delegated)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
 	request.Header.Set("MCP-Protocol-Version", "2025-11-25")
-	request.Header.Set("X-Fixture-Gateway", f.proof)
+	request.Header.Set(gatewayHeader, f.proof)
 	request.Header.Set("X-Fixture-Task", task.id)
 	if f.config.QualificationProbe == "missing-gateway" {
-		request.Header.Del("X-Fixture-Gateway")
+		request.Header.Del(gatewayHeader)
 	}
 	if f.config.QualificationProbe == "foreign-task" {
 		request.Header.Set("X-Fixture-Task", randomReference(16))
@@ -296,8 +296,8 @@ func (f *agentFixture) downstream(ctx context.Context, trace string) error {
 	if err != nil {
 		return errors.New("fixture downstream request refused")
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("X-Fixture-Gateway", f.proof)
+	request.Header.Set("Authorization", bearerPrefix+token)
+	request.Header.Set(gatewayHeader, f.proof)
 	request.Header.Set("traceparent", f.audit.traceparent(trace))
 	response, err := f.client.Do(request)
 	if err != nil {

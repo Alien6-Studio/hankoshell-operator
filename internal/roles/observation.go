@@ -27,35 +27,7 @@ func observeRole(got *keycloak.RealmRole, p Plan, direct, closure []string, nati
 	o := roleObservation{Ownership: "absent", Composites: []string{}, Attributes: map[string][]string{}, Complete: true}
 	state := State{Drifted: true}
 	if got != nil {
-		o.Present, state.Present, state.Owned = true, true, owned(got, p)
-		o.Ownership = "unmarked"
-		if len(got.Attributes[OwnerAttribute]) > 0 {
-			o.Ownership = "foreign"
-		}
-		if state.Owned {
-			o.Ownership = "owned"
-		}
-		o.Description, o.Composite = got.Description, got.Composite
-		for _, name := range direct {
-			if name != p.intent.Name {
-				o.Composites = append(o.Composites, name)
-			}
-		}
-		o.Composites = Normalize(Intent{Composites: o.Composites}).Composites
-		o.EffectiveComposites = Normalize(Intent{Composites: closure}).Composites
-		o.Attributes = cloneAttributes(got.Attributes)
-		delete(o.Attributes, OwnerAttribute)
-		delete(o.Attributes, "hanko.sh/adoption-receipt")
-		metadataComplete := filterRoleObservationAttributes(o.Attributes)
-		metadataComplete = projectRoleMetadata(o.Attributes, p) && metadataComplete
-		o.NativeClientComposites = nativeClientComposites
-		o.Complete = metadataComplete && (!nativeClientComposites || keycloak.ValidRoleAdoptionReceipt(got, p.resolved.Owner) && keycloak.QualifiedRoleAttributes(got.Attributes))
-		// Composition is additive: false does not authorize removing extra
-		// provider composites. An explicitly requested composite must exist.
-		state.Drifted = roleContractDrift(got, p, o, metadataComplete, state.Owned)
-		if !metadataComplete {
-			state.Findings = []iamcontract.Finding{{Classification: iamcontract.Unsupported, ObjectKind: "role", Code: "native_metadata_not_observed", Message: "credential-shaped native metadata is excluded from observation", ReadOnly: true}}
-		}
+		observePresentRole(&o, &state, got, p, direct, closure, nativeClientComposites)
 	}
 	if nativeClientComposites && !o.Complete {
 		state.Findings = append(state.Findings, iamcontract.Finding{Classification: iamcontract.Unsupported, ObjectKind: "role", Code: "native_client_composites", Message: "client-role composite identity is outside the supported realm-role observation contract", ReadOnly: true})
@@ -63,6 +35,38 @@ func observeRole(got *keycloak.RealmRole, p Plan, direct, closure []string, nati
 	data, _ := json.Marshal(o)
 	state.Observation = iamcontract.Observation{StateHash: iamcontract.Hash(iamcontract.Version, "roles", "observation", data), Complete: o.Complete, Drifted: state.Drifted}
 	return state
+}
+
+func observePresentRole(o *roleObservation, state *State, got *keycloak.RealmRole, p Plan, direct, closure []string, nativeClientComposites bool) {
+	o.Present, state.Present, state.Owned = true, true, owned(got, p)
+	o.Ownership = "unmarked"
+	if len(got.Attributes[OwnerAttribute]) > 0 {
+		o.Ownership = "foreign"
+	}
+	if state.Owned {
+		o.Ownership = "owned"
+	}
+	o.Description, o.Composite = got.Description, got.Composite
+	for _, name := range direct {
+		if name != p.intent.Name {
+			o.Composites = append(o.Composites, name)
+		}
+	}
+	o.Composites = Normalize(Intent{Composites: o.Composites}).Composites
+	o.EffectiveComposites = Normalize(Intent{Composites: closure}).Composites
+	o.Attributes = cloneAttributes(got.Attributes)
+	delete(o.Attributes, OwnerAttribute)
+	delete(o.Attributes, "hanko.sh/adoption-receipt")
+	metadataComplete := filterRoleObservationAttributes(o.Attributes)
+	metadataComplete = projectRoleMetadata(o.Attributes, p) && metadataComplete
+	o.NativeClientComposites = nativeClientComposites
+	o.Complete = metadataComplete && (!nativeClientComposites || keycloak.ValidRoleAdoptionReceipt(got, p.resolved.Owner) && keycloak.QualifiedRoleAttributes(got.Attributes))
+	// Composition is additive: false does not authorize removing extra
+	// provider composites. An explicitly requested composite must exist.
+	state.Drifted = roleContractDrift(got, p, *o, metadataComplete, state.Owned)
+	if !metadataComplete {
+		state.Findings = []iamcontract.Finding{{Classification: iamcontract.Unsupported, ObjectKind: "role", Code: "native_metadata_not_observed", Message: "credential-shaped native metadata is excluded from observation", ReadOnly: true}}
+	}
 }
 
 func filterRoleObservationAttributes(attributes map[string][]string) bool {

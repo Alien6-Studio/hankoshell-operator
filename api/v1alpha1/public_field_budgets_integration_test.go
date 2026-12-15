@@ -59,19 +59,27 @@ func checkEveryPublicField(t *testing.T, ctx context.Context, admin client.Clien
 	if err := json.Unmarshal(data, &corpus); err != nil || corpus.SchemaVersion != 1 || len(corpus.Cases) != 971 {
 		t.Fatal("incomplete frozen public-field admission corpus", err)
 	}
-	// Preserve the published baseline; qualify the new Studio fields separately.
-	studioData, err := os.ReadFile(filepath.Join("..", "testdata", "public-field-budgets-studio.json"))
-	if err != nil {
-		t.Fatal(err)
+	// Extensions have independent admission cases and keep the original corpus intact.
+	for _, ext := range []struct {
+		file  string
+		count int
+	}{
+		{"public-field-budgets-studio.json", 7},
+		{"public-field-budgets-consent.json", 7},
+	} {
+		raw, err := os.ReadFile(filepath.Join("..", "testdata", ext.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var extra struct {
+			SchemaVersion int
+			Cases         []publicFieldBudget
+		}
+		if err := json.Unmarshal(raw, &extra); err != nil || extra.SchemaVersion != 1 || len(extra.Cases) != ext.count {
+			t.Fatalf("incomplete admission corpus %s: %v", ext.file, err)
+		}
+		corpus.Cases = append(corpus.Cases, extra.Cases...)
 	}
-	var studio struct {
-		SchemaVersion int
-		Cases         []publicFieldBudget
-	}
-	if err := json.Unmarshal(studioData, &studio); err != nil || studio.SchemaVersion != 1 || len(studio.Cases) != 7 {
-		t.Fatal("incomplete Studio public-field admission corpus", err)
-	}
-	corpus.Cases = append(corpus.Cases, studio.Cases...)
 	expected := map[string]bool{}
 	for _, c := range corpus.Cases {
 		key := c.Kind + "/" + c.Path

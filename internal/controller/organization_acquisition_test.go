@@ -37,7 +37,7 @@ type organizationAcquisitionFixture struct {
 func newOrganizationAcquisitionFixture(t *testing.T) *organizationAcquisitionFixture {
 	t.Helper()
 	f := &organizationAcquisitionFixture{t: t,
-		group:  map[string]any{"id": "group-id", "name": "Team", "path": "/Team", "attributes": map[string]any{"trunx_slug": []string{"team"}}},
+		group:  map[string]any{"id": "group-id", "name": "Team", "path": "/Team", "attributes": map[string]any{"hanko_slug": []string{"team"}}},
 		native: map[string]any{"id": "org-id", "name": "Team", "alias": "team", "enabled": true, "domains": []any{map[string]any{"name": "team.example.test", "verified": true}}, "attributes": map[string]any{}},
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(f.serve))

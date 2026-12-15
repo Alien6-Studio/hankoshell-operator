@@ -135,23 +135,7 @@ func (r *HankoWorkloadTrustReconciler) currentWorkloadDiscovery(ctx context.Cont
 	apiHTTP.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	defer apiHTTP.CloseIdleConnections()
 	read := func(path string, target any) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(r.ClusterConfig.Host, "/")+path, nil)
-		if err != nil {
-			return workloadtrust.ErrDiscovery
-		}
-		response, err := apiHTTP.Do(req)
-		if err != nil {
-			return workloadtrust.ErrDiscovery
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			return workloadtrust.ErrDiscovery
-		}
-		data, err := io.ReadAll(io.LimitReader(response.Body, workloadtrust.PublicDocumentLimit+1))
-		if err != nil || len(data) > workloadtrust.PublicDocumentLimit || httpsecurity.ValidateJSON(data) != nil || json.Unmarshal(data, target) != nil {
-			return workloadtrust.ErrDiscovery
-		}
-		return nil
+		return readWorkloadClusterDocument(ctx, apiHTTP, strings.TrimRight(r.ClusterConfig.Host, "/")+path, target)
 	}
 	var document workloadtrust.DiscoveryDocument
 	if read("/.well-known/openid-configuration", &document) != nil || document.Issuer != i.Issuer || !workloadtrust.ValidHTTPS(document.JWKSURL) {
@@ -180,4 +164,26 @@ func (r *HankoWorkloadTrustReconciler) currentWorkloadDiscovery(ctx context.Cont
 		return workloadtrust.DiscoveryEvidence{}, trustFailure("DiscoverySourceMismatch")
 	}
 	return qualified, nil
+}
+
+// readWorkloadClusterDocument reads one bounded JSON document from the cluster
+// API origin without following redirects.
+func readWorkloadClusterDocument(ctx context.Context, apiHTTP *http.Client, url string, target any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return workloadtrust.ErrDiscovery
+	}
+	response, err := apiHTTP.Do(req)
+	if err != nil {
+		return workloadtrust.ErrDiscovery
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return workloadtrust.ErrDiscovery
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, workloadtrust.PublicDocumentLimit+1))
+	if err != nil || len(data) > workloadtrust.PublicDocumentLimit || httpsecurity.ValidateJSON(data) != nil || json.Unmarshal(data, target) != nil {
+		return workloadtrust.ErrDiscovery
+	}
+	return nil
 }

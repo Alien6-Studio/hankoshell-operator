@@ -20,7 +20,7 @@ func workloadTrustCandidate(s *workloadSnapshot) *api.AdoptionCandidateStatus {
 	facts := []adoption.Fact{}
 	desired := []adoption.Fact{}
 	text := func(field, current, want string) {
-		f := adoption.Fact{Domain: "workload-trust", Identity: p.InternalID, Object: p.Alias, Field: field, Classification: adoption.Supported, RoundTrip: adoption.Lossless, Value: adoption.Value{Text: current}}
+		f := adoption.Fact{Domain: workloadTrustDomain, Identity: p.InternalID, Object: p.Alias, Field: field, Classification: adoption.Supported, RoundTrip: adoption.Lossless, Value: adoption.Value{Text: current}}
 		facts = append(facts, f)
 		f.Value.Text = want
 		desired = append(desired, f)
@@ -47,18 +47,44 @@ func workloadTrustCandidate(s *workloadSnapshot) *api.AdoptionCandidateStatus {
 			owner = "foreign"
 		}
 		if owner == "foreign" {
-			findings = append(findings, adoption.Finding{Code: "foreign_ownership", Domain: "workload-trust", Message: "provider ownership metadata requires independent administrator review", Blocking: true})
+			findings = append(findings, adoption.Finding{Code: "foreign_ownership", Domain: workloadTrustDomain, Message: "provider ownership metadata requires independent administrator review", Blocking: true})
 		}
 	}
 	text("owner", owner, string(s.trust.UID))
 	flag := p.Enabled
 	wantFlag := true
-	facts = append(facts, adoption.Fact{Domain: "workload-trust", Identity: p.InternalID, Object: p.Alias, Field: "enabled", Classification: adoption.Supported, RoundTrip: adoption.Lossless, Value: adoption.Value{Flag: &flag}})
-	desired = append(desired, adoption.Fact{Domain: "workload-trust", Identity: p.InternalID, Object: p.Alias, Field: "enabled", Classification: adoption.Supported, RoundTrip: adoption.Lossless, Value: adoption.Value{Flag: &wantFlag}})
+	facts = append(facts, adoption.Fact{Domain: workloadTrustDomain, Identity: p.InternalID, Object: p.Alias, Field: "enabled", Classification: adoption.Supported, RoundTrip: adoption.Lossless, Value: adoption.Value{Flag: &flag}})
+	desired = append(desired, adoption.Fact{Domain: workloadTrustDomain, Identity: p.InternalID, Object: p.Alias, Field: "enabled", Classification: adoption.Supported, RoundTrip: adoption.Lossless, Value: adoption.Value{Flag: &wantFlag}})
 	provider := s.source.identity
 	provider.ObjectIDs = []string{p.InternalID}
-	target := adoption.TargetIdentity{Kind: "HankoWorkloadTrust", Namespace: s.trust.Namespace, Name: s.trust.Name, UID: string(s.trust.UID), Generation: s.trust.Generation, ImportRef: s.trust.Labels[importedByLabel], TenantRef: s.trust.Labels["hanko.sh/tenant"]}
+	target := adoption.TargetIdentity{Kind: "HankoWorkloadTrust", Namespace: s.trust.Namespace, Name: s.trust.Name, UID: string(s.trust.UID), Generation: s.trust.Generation, ImportRef: s.trust.Labels[importedByLabel], TenantRef: s.trust.Labels[tenantScopeLabelKey]}
 	return candidateStatus(adoption.Build(target, provider, adoption.Observation{Facts: facts, Complete: true, Findings: findings}, desired))
+}
+
+// gateWorkloadAcquisition resolves the already-acquired and conflicting states
+// before an acquisition write; handled reports a final result.
+func (r *HankoWorkloadTrustReconciler) gateWorkloadAcquisition(ctx context.Context, s *workloadSnapshot, receipt string) (bool, ctrl.Result, error) {
+	if workloadOwnershipMatches(s) && s.provider.Config.Receipt == receipt {
+		if s.checkpoint == nil || s.checkpoint.Step != "Owned" {
+			result, err := r.workloadCheckpoint(ctx, s, "Owned", false)
+			return true, result, err
+		}
+		result, err := r.workloadStatus(ctx, &s.trust, s, "Observed", workloadConfigurationMatches(s))
+		return true, result, err
+	}
+	if s.provider.Config.Owner != "" || s.provider.Config.Journal != "" || s.provider.Config.Receipt != "" {
+		result, err := r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
+		return true, result, err
+	}
+	if s.checkpoint == nil {
+		result, err := r.workloadCheckpoint(ctx, s, "AdoptionPending", false)
+		return true, result, err
+	}
+	if s.checkpoint.Step != "AdoptionPending" {
+		result, err := r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
 }
 
 func (r *HankoWorkloadTrustReconciler) acquireWorkloadTrust(ctx context.Context, s *workloadSnapshot, approval adoption.Approval) (ctrl.Result, error) {
@@ -70,20 +96,8 @@ func (r *HankoWorkloadTrustReconciler) acquireWorkloadTrust(ctx context.Context,
 	if err != nil {
 		return r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
 	}
-	if workloadOwnershipMatches(s) && s.provider.Config.Receipt == receipt {
-		if s.checkpoint == nil || s.checkpoint.Step != "Owned" {
-			return r.workloadCheckpoint(ctx, s, "Owned", false)
-		}
-		return r.workloadStatus(ctx, &s.trust, s, "Observed", workloadConfigurationMatches(s))
-	}
-	if s.provider.Config.Owner != "" || s.provider.Config.Journal != "" || s.provider.Config.Receipt != "" {
-		return r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
-	}
-	if s.checkpoint == nil {
-		return r.workloadCheckpoint(ctx, s, "AdoptionPending", false)
-	}
-	if s.checkpoint.Step != "AdoptionPending" {
-		return r.workloadStatus(ctx, &s.trust, s, "OwnershipConflict", false)
+	if handled, result, err := r.gateWorkloadAcquisition(ctx, s, receipt); handled {
+		return result, err
 	}
 	fresh, err := r.workloadSnapshot(ctx, client.ObjectKeyFromObject(&s.trust), true, s.provider.InternalID)
 	if err != nil || s.plan.Validate(freshPlan(fresh)) != nil || !sameWorkloadProvider(s.provider, providerOf(fresh)) || effectiveWorkloadTrustMode(&fresh.trust) != ModeObserve || workloadTrustCandidate(fresh).CandidateHash != approval.CandidateHash {

@@ -143,7 +143,7 @@ func validProofIdentity(p Proof) bool {
 
 func outputAnnotations(app *api.HankoApplication, binding string, hash, revision string, proof Proof) map[string]string {
 	return map[string]string{
-		"hanko.sh/runtime-schema": Schema, "hanko.sh/runtime-source-uid": string(app.UID),
+		"hanko.sh/runtime-schema": Schema, sourceUIDAnnotation: string(app.UID),
 		"hanko.sh/runtime-delivered-binding": binding, "hanko.sh/runtime-source-generation": strconv.FormatInt(proof.Generation, 10),
 		"hanko.sh/runtime-applied-plan-hash": proof.AppliedPlanHash, RevisionAnnotation: revision,
 		"hanko.sh/runtime-metadata-hash": hash,

@@ -464,7 +464,7 @@
                 "type": "string"
               },
               "realmRoles": {
-                "description": "RealmRoles projects the caller's realm roles into this claim as a\nmultivalued array (Keycloak's realm-role user-model mapper). It is the\nsubstrate for hierarchical-org role projection (HKX-09): a member inherits\nrealm roles from their organization group, and this claim carries them to\nthe consuming application (e.g. Trunx reads \"trunx_roles\"). Exactly one of\nuserAttribute, value or realmRoles must be set.",
+                "description": "RealmRoles projects the caller's realm roles into this claim as a\nmultivalued array (Keycloak's realm-role user-model mapper). It is the\nsubstrate for hierarchical-org role projection: a member inherits\nrealm roles from their organization group, and this claim carries them to\nthe consuming application (e.g. \"app_roles\"). Exactly one of\nuserAttribute, value or realmRoles must be set.",
                 "type": "boolean"
               },
               "userAttribute": {

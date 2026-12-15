@@ -16,6 +16,42 @@ from tools.operations import finalizer_recovery as recovery
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def await_guard(kube):
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            recovery.guard(kube)
+            return
+        except recovery.Refused:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+def run_recovery(kubectl, config, phase, *options, refused=None):
+    command = [sys.executable, "-m", "tools.operations.finalizer_recovery", "--kubectl", str(kubectl), "--kubeconfig", str(config), phase, *options]
+    # A timeout must also remove the CLI's short-lived kubectl proxy.
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=25)
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    if refused:
+        if result.returncode != 1 or result.stderr.strip() != refused or result.stdout:
+            raise RuntimeError("UnexpectedRecoveryRefusal")
+    elif result.returncode != 0:
+        # Fixed CLI diagnostics only, never a Kubernetes body/configuration.
+        raise RuntimeError("RecoveryCLIRefused:" + result.stderr.strip())
+    else:
+        report = json.loads(result.stdout)
+        if set(report) != {"phase", "planDigest"} or report["phase"] != phase:
+            raise RuntimeError("UnexpectedRecoveryOutput")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--executor", type=Path, required=True)
@@ -25,38 +61,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hanko-release-fixture-") as directory:
         plan_path = Path(directory) / "plan.json"
         with recovery.Kubernetes(args.kubectl, args.executor) as kube:
-            deadline = time.monotonic() + 15
-            while True:
-                try:
-                    recovery.guard(kube)
-                    break
-                except recovery.Refused:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.1)
+            await_guard(kube)
 
         def invoke(config, phase, *options, refused=None):
-            command = [sys.executable, "-m", "tools.operations.finalizer_recovery", "--kubectl", str(args.kubectl), "--kubeconfig", str(config), phase, *options]
-            # A timeout must also remove the CLI's short-lived kubectl proxy.
-            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as process:
-                try:
-                    stdout, stderr = process.communicate(timeout=25)
-                finally:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-            if refused:
-                if result.returncode != 1 or result.stderr.strip() != refused or result.stdout:
-                    raise RuntimeError("UnexpectedRecoveryRefusal")
-            elif result.returncode != 0:
-                # Fixed CLI diagnostics only, never a Kubernetes body/configuration.
-                raise RuntimeError("RecoveryCLIRefused:" + result.stderr.strip())
-            else:
-                report = json.loads(result.stdout)
-                if set(report) != {"phase", "planDigest"} or report["phase"] != phase:
-                    raise RuntimeError("UnexpectedRecoveryOutput")
+            run_recovery(args.kubectl, config, phase, *options, refused=refused)
 
         invoke(args.executor, "plan", "--kind", "HankoRole", "--namespace", "auth", "--name", "release-blocked",
                "--finalizer", "hanko.sh/role-cleanup", "--output", str(plan_path))
