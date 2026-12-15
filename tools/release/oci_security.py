@@ -254,6 +254,7 @@ def scan(args):
     with tempfile.TemporaryDirectory() as directory:
         layout = Path(directory) / "layout"
         with tarfile.open(args.archive) as package:
+            OciArchive(package)
             package.extractall(layout, filter="data")
         base = [str(scanner), "image", "--quiet", "--config", "", "--cache-dir", directory, "--disable-telemetry"]
         subprocess.run(base + ["--download-db-only"], check=True, env=scanner_env(), timeout=300)
@@ -325,6 +326,7 @@ def check_archive(summary, archive, digest):
     with tempfile.TemporaryDirectory() as directory:
         layout = Path(directory)
         with tarfile.open(archive) as package:
+            OciArchive(package)
             package.extractall(layout, filter="data")
         for platform, record in summary["platforms"].items():
             if verifier_evidence.inspect(layout, record["digest"], platform) != record["verifier"]:

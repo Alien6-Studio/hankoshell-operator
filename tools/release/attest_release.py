@@ -174,8 +174,10 @@ def check_reviewed_copies(files):
 
 def check_chart(chart_path, image, version):
     with tarfile.open(chart_path) as chart:
-        values = yaml.safe_load(chart.extractfile("hankoshell-operator/values.yaml"))
-        metadata = yaml.safe_load(chart.extractfile("hankoshell-operator/Chart.yaml"))
+        entries = [chart.getmember("hankoshell-operator/" + name) for name in ("values.yaml", "Chart.yaml")]
+        if any(not entry.isfile() or entry.size > 1024**2 for entry in entries):
+            raise ValueError("Invalid packaged chart metadata")
+        values, metadata = (yaml.safe_load(chart.extractfile(entry)) for entry in entries)
     if (values["image"]["repository"] + "@" + values["image"]["digest"] != image or values["image"].get("tag")
             or metadata["appVersion"] != version):
         raise ValueError("Packaged chart must select the scanned image digest and release version")
