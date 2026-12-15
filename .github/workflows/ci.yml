@@ -453,6 +453,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Reuse Maven downloads so Central throttling does not fail qualification
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/cache/maven
+          key: maven-${{ matrix.version }}-${{ hashFiles('extensions/keycloak-bounded-delegation.json') }}
+          restore-keys: maven-${{ matrix.version }}-
       - name: Fetch pinned Keycloak before starting the scenario
         timeout-minutes: 5
         run: make keycloak-fixture-image KEYCLOAK_VERSION=${{ matrix.version }}
