@@ -200,13 +200,30 @@ func validateApplicationClientRoleAuthority(ctx context.Context, app *hankoshv1a
 }
 
 func validateOrganizationEffectiveAuthorityRoles(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, protectedRealm string, kc *keycloak.Client) error {
+	if strings.TrimSpace(protectedRealm) == "" || strings.TrimSpace(org.Spec.RealmRef) != strings.TrimSpace(protectedRealm) {
+		return nil
+	}
 	references := make([]authorityRoleReference, 0, len(org.Spec.Roles)+len(org.Spec.ClientRoles))
 	for _, role := range org.Spec.Roles {
 		references = append(references, realmAuthorityRoleReference(role))
 	}
+	deleting := !org.DeletionTimestamp.IsZero()
 	for _, clientRoles := range org.Spec.ClientRoles {
+		if deleting {
+			// A client already removed from the provider grants nothing, so a
+			// deleted organization has no authority left to verify through it.
+			exists, err := kc.ClientExists(ctx, org.Spec.RealmRef, clientRoles.Client)
+			if err != nil {
+				return fmt.Errorf("verify client-role authority for organization %q: %w", org.Name, err)
+			}
+			if !exists {
+				continue
+			}
+		}
 		for _, role := range clientRoles.Roles {
-			references = append(references, clientAuthorityRoleReference(clientRoles.Client, role))
+			reference := clientAuthorityRoleReference(clientRoles.Client, role)
+			reference.allowMissing = deleting
+			references = append(references, reference)
 		}
 	}
 	return validateEffectiveAuthorityRoleReferences(ctx, kc, protectedRealm, org.Spec.RealmRef,

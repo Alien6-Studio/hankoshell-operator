@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -210,6 +211,9 @@ func (r *HankoResourceServerReconciler) reconcileResourceServerDeletion(ctx cont
 	owned := managedObjectsFromStatus(resourceServer.Status)
 	var app hankoshv1alpha1.HankoApplication
 	if err := r.authorityReader().Get(ctx, client.ObjectKey{Namespace: resourceServer.Namespace, Name: resourceServer.Spec.ApplicationRef}, &app); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.releaseResourceServerWithoutClient(ctx, resourceServer, err)
+		}
 		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupConflict", err)
 	}
 	if app.UID == "" || app.Spec.RealmRef != resourceServer.Spec.RealmRef || r.protectedBackingApplication(resourceServer, &app, nil) {
@@ -230,6 +234,31 @@ func (r *HankoResourceServerReconciler) reconcileResourceServerDeletion(ctx cont
 			reason = "CleanupConflict"
 		}
 		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, reason, err)
+	}
+	controllerutil.RemoveFinalizer(resourceServer, resourceServerFinalizerName)
+	if err := r.Update(ctx, resourceServer); err != nil {
+		return ctrl.Result{}, fmt.Errorf("remove resource-server finalizer: %w", err)
+	}
+	return ctrl.Result{}, nil
+}
+
+// releaseResourceServerWithoutClient releases a resource server whose backing
+// application is gone. Its authorization settings lived on that application's
+// client, so once the persisted client is absent nothing is left to clean. A
+// client that still exists, or one that cannot be located, keeps the finalizer
+// because its ownership can no longer be proven.
+func (r *HankoResourceServerReconciler) releaseResourceServerWithoutClient(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer, cause error) (ctrl.Result, error) {
+	kc := kcForObject(r.Pool, resourceServer.Namespace, resourceServer.Labels)
+	id := resourceServer.Status.ProviderResourceServerID
+	if id == "" || kc == nil {
+		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupConflict", cause)
+	}
+	exists, err := kc.ClientUUIDExists(ctx, resourceServer.Spec.RealmRef, id)
+	if err != nil {
+		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupFailed", err)
+	}
+	if exists {
+		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupConflict", cause)
 	}
 	controllerutil.RemoveFinalizer(resourceServer, resourceServerFinalizerName)
 	if err := r.Update(ctx, resourceServer); err != nil {

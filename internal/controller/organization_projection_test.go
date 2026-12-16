@@ -313,3 +313,28 @@ func TestPositionMetadataNeverAuthorizesProviderAdoption(t *testing.T) {
 func testOrganizationOwnership(o *api.HankoOrganization) map[string][]string {
 	return map[string][]string{"hanko.sh/organization-name": {o.Name}, "hanko.sh/organization-namespace": {o.Namespace}, "hanko.sh/organization-uid": {string(o.UID)}}
 }
+
+func TestDeletingOrganizationReleasesClientRolesOfRemovedClient(t *testing.T) {
+	r, m, nodes := organizationTestFixture(t)
+	r.ProtectedRealm = "realm"
+	for _, node := range nodes {
+		runOrganization(t, r, node)
+	}
+	o := nodes[2]
+	o.Spec.ClientRoles = []api.OrganizationClientRoles{{Client: "removed-client", Roles: []string{"reader"}}}
+	if err := r.Update(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(o)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(o), &api.HankoOrganization{}); !apierrors.IsNotFound(err) {
+		t.Fatal("organization granting roles of a removed client was kept", err)
+	}
+	if m.count("deleteGroup") != 1 {
+		t.Fatalf("deleteGroup calls = %d, want 1", m.count("deleteGroup"))
+	}
+}

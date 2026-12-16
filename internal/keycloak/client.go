@@ -1066,6 +1066,19 @@ func (c *Client) ClientExists(ctx context.Context, realm, clientID string) (bool
 	return false, nil
 }
 
+// ClientUUIDExists reports whether the client with the given internal ID
+// still exists in the realm.
+func (c *Client) ClientUUIDExists(ctx context.Context, realm, uuid string) (bool, error) {
+	var app App
+	if err := c.get(ctx, adminRealmsPath+realm+clientsPath+url.PathEscape(uuid), &app); err != nil {
+		if IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lookup client %q in realm %q: %w", uuid, realm, err)
+	}
+	return true, nil
+}
+
 // ListApps returns the OIDC clients registered in the realm.
 func (c *Client) ListApps(ctx context.Context, realm string) ([]App, error) {
 	var apps []App
