@@ -97,7 +97,7 @@ deps:
     mayDependOn:
       - httpsecurity
 
-  Reconcilers may use the Keycloak client, Hub client, CRD types,
+  # Reconcilers may use the Keycloak client, Hub client, CRD types,
   # and the image validator.
   controller:
     mayDependOn:
@@ -127,7 +127,7 @@ deps:
       - selfupdate
       - version
 
-  HTTP client depends on transport and pure ownership wire contracts.
+  # HTTP client depends on transport and pure ownership wire contracts.
   keycloak:
     anyVendorDeps: true
     mayDependOn:
@@ -149,7 +149,7 @@ deps:
   httpsecurity:
     anyVendorDeps: true
 
-  Provider-neutral authorization drivers may adapt provider clients.
+  # Provider-neutral authorization drivers may adapt provider clients.
   iamconformance:
     mayDependOn:
       - iamcontract
@@ -202,7 +202,7 @@ deps:
       - keycloak
       - iamcontract
 
-  Hub client carries the bounded supervision DTO in heartbeats.
+  # Hub client carries the bounded supervision DTO in heartbeats.
   hub:
     mayDependOn:
       - supervision
@@ -214,7 +214,7 @@ deps:
       - httpsecurity
       - iamcontract
 
-  CRD type definitions have no runtime project dependencies.
+  # CRD type definitions have no runtime project dependencies.
   api_types:
     anyVendorDeps: true
 
@@ -238,7 +238,7 @@ deps:
     mayDependOn:
       - httpsecurity
 
-  decommission and self-update flows report through the Hub client.
+  # decommission and self-update flows report through the Hub client.
   decommission:
     mayDependOn:
       - hub

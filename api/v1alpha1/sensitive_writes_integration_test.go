@@ -370,7 +370,7 @@ func checkSensitiveWrites(t *testing.T, ctx context.Context, admin client.Client
 }
 
 // checkSensitiveWriteGuard renders the chart against live resources, as an upgrade does.
-func checkSensitiveWriteGuard(t *testing.T, ctx context.Context, admin client.Client, environment *envtest.Environment, config *rest.Config, chart, version string) {
+func checkSensitiveWriteGuard(t *testing.T, ctx context.Context, admin client.Client, environment *envtest.Environment, config *rest.Config, chart string) {
 	user, err := environment.AddUser(envtest.User{Name: "chart-administrator", Groups: []string{"system:masters"}}, config)
 	if err != nil {
 		t.Fatal(err)
@@ -410,7 +410,8 @@ func checkSensitiveWriteGuard(t *testing.T, ctx context.Context, admin client.Cl
 		{"granted-and-revoked", "both grants and revokes", append(slices.Clone(grant), "sensitiveWrites.revoked[0]=orders/orders-credentials")},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			args := []string{"template", "guarded", chart, "--namespace", "auth", "--kubeconfig", path, "--dry-run=server", "--kube-version", version,
+			// A server-side dry run of upgrade discovers the installed kinds; Helm 3 "template" does not.
+			args := []string{"upgrade", "--install", "guarded", chart, "--namespace", "auth", "--kubeconfig", path, "--dry-run=server",
 				"--set-string", "image.tag=fixture"}
 			for _, value := range c.values {
 				args = append(args, "--set-string", value)

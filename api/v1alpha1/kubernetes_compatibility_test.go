@@ -366,7 +366,7 @@ func TestKubernetesCompatibility(t *testing.T) {
 	})
 	t.Run("sensitive write authority", func(t *testing.T) { checkSensitiveWrites(t, ctx, admin, environment, config, chart, version) })
 	t.Run("sensitive write revocation guard", func(t *testing.T) {
-		checkSensitiveWriteGuard(t, ctx, admin, environment, config, chart, version)
+		checkSensitiveWriteGuard(t, ctx, admin, environment, config, chart)
 	})
 }
 
