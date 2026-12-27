@@ -39,6 +39,11 @@ const (
 	clientSecretProjectionOwnerUID       = "hanko.sh/application-uid"
 	clientSecretProjectionClientID       = "hanko.sh/client-id"
 	clientSecretProjectionSourceSecret   = "hanko.sh/source-secret"
+
+	// releaseSecretProjectionsAnnotation lists namespace/name targets, separated
+	// by commas, that an administrator accepts to stop tracking. It only applies
+	// to removed projections that Kubernetes no longer lets the operator read.
+	releaseSecretProjectionsAnnotation = "hanko.sh/release-secret-projections"
 )
 
 var reservedTokenClaims = map[string]struct{}{
@@ -590,7 +595,7 @@ func (r *HankoApplicationReconciler) ensureSecret(ctx context.Context, app *hank
 		recoverApplicationRotationCheckpoint(app, &s)
 	}
 	if err != nil && client.IgnoreNotFound(err) != nil {
-		return err
+		return secretAccessError("read", types.NamespacedName{Name: secretName(app.Spec.ClientID), Namespace: app.Namespace}, err)
 	}
 	// Ownership alone does not prove that the stored credential is current.
 	// Read the provider without rotating before trusting or projecting a value.
@@ -1354,7 +1359,7 @@ func (r *HankoApplicationReconciler) upsertSecret(ctx context.Context, app *hank
 	s := &corev1.Secret{}
 	err := r.applicationCredentialReader().Get(ctx, types.NamespacedName{Name: name, Namespace: app.Namespace}, s)
 	if client.IgnoreNotFound(err) != nil {
-		return err
+		return secretAccessError("read", types.NamespacedName{Name: name, Namespace: app.Namespace}, err)
 	}
 	if err == nil && !ownedApplicationCredential(s, app) {
 		return fmt.Errorf("refusing to update a canonical Secret not owned by the current application")
@@ -1376,7 +1381,7 @@ func (r *HankoApplicationReconciler) upsertSecret(ctx context.Context, app *hank
 			return fmt.Errorf("set owner reference on secret: %w", err)
 		}
 		if err := r.Create(ctx, s); err != nil {
-			return err
+			return secretWriteError("create", s, err)
 		}
 		return r.acknowledgeApplicationCredential(ctx, app, s, secret, guard)
 	}
@@ -1393,7 +1398,7 @@ func (r *HankoApplicationReconciler) upsertSecret(ctx context.Context, app *hank
 	s.Data["client_secret"] = []byte(secret)
 	s.StringData = nil
 	if err := r.Patch(ctx, s, p); err != nil {
-		return err
+		return secretWriteError("update", s, err)
 	}
 	return r.acknowledgeApplicationCredential(ctx, app, s, secret, guard)
 }
@@ -1417,12 +1422,21 @@ func (r *HankoApplicationReconciler) reconcileSecretProjections(ctx context.Cont
 		}
 		desired[key] = struct{}{}
 		if err := r.upsertSecretProjection(ctx, app, key, secret, guard); err != nil {
+			recordSecretProjectionDenial(app, err)
 			return err
 		}
 		recordManagedSecretProjection(app, target)
 	}
-	if err := r.cleanupStaleSecretProjections(ctx, app, desired, guard); err != nil {
+	unreachable, err := r.cleanupStaleSecretProjections(ctx, app, desired, guard)
+	if err != nil {
+		recordSecretProjectionDenial(app, err)
 		return err
+	}
+	if len(unreachable) != 0 {
+		setCondition(&app.Status.Conditions, "SecretProjections", metav1.ConditionFalse, "RemovedProjectionUnreachable",
+			fmt.Sprintf("%d client secret projection(s) reconciled; Kubernetes no longer lets the operator read removed projection(s) %s, which may still hold a credential: restore access so they are cleared, or list them in annotation %s",
+				len(desired), strings.Join(unreachable, ", "), releaseSecretProjectionsAnnotation))
+		return nil
 	}
 	setCondition(&app.Status.Conditions, "SecretProjections", metav1.ConditionTrue, "Synced",
 		fmt.Sprintf("%d client secret projection(s) reconciled", len(desired)))
@@ -1437,7 +1451,7 @@ func (r *HankoApplicationReconciler) upsertSecretProjection(ctx context.Context,
 		return fmt.Errorf("client secret projection %s/%s is not pre-provisioned by the Hanko deployment", key.Namespace, key.Name)
 	}
 	if err != nil {
-		return fmt.Errorf("read client secret projection %s/%s: %w", key.Namespace, key.Name, err)
+		return fmt.Errorf("read client secret projection %s/%s: %w", key.Namespace, key.Name, secretAccessError("read", key, err))
 	}
 	if !secretProjectionOwnedBy(&projected, app) {
 		return fmt.Errorf("refusing to overwrite client secret projection %s/%s not pre-authorized for %s/%s", key.Namespace, key.Name, app.Namespace, app.Name)
@@ -1456,7 +1470,7 @@ func (r *HankoApplicationReconciler) upsertSecretProjection(ctx context.Context,
 	projected.Data = map[string][]byte{"client_secret": []byte(secret)}
 	projected.StringData = nil
 	if err := projectionClient.Patch(ctx, &projected, patch); err != nil {
-		return fmt.Errorf("update client secret projection %s/%s: %w", key.Namespace, key.Name, err)
+		return fmt.Errorf("update client secret projection %s/%s: %w", key.Namespace, key.Name, secretAccessError("update", key, err))
 	}
 	return r.acknowledgeSecretProjection(ctx, app, &projected, secret, false, guard)
 }
@@ -1491,18 +1505,60 @@ func recordManagedSecretProjection(app *hankoshv1alpha1.HankoApplication, target
 	app.Status.ManagedClientSecretProjections = append(app.Status.ManagedClientSecretProjections, target)
 }
 
-func (r *HankoApplicationReconciler) cleanupStaleSecretProjections(ctx context.Context, app *hankoshv1alpha1.HankoApplication, desired map[types.NamespacedName]struct{}, guard func(context.Context) error) error {
+// recordSecretProjectionDenial keeps the projection condition consistent with a
+// write that Kubernetes refused, instead of leaving its last successful state.
+func recordSecretProjectionDenial(app *hankoshv1alpha1.HankoApplication, err error) {
+	if denied, ok := deniedSecretAccess(err); ok {
+		setCondition(&app.Status.Conditions, "SecretProjections", metav1.ConditionFalse, denied.reason(), denied.Error())
+	}
+}
+
+// secretProjectionUnreadable reports a target the operator may no longer read,
+// typically because its namespace was deleted and its access revoked.
+func secretProjectionUnreadable(err error) bool {
+	denied, ok := deniedSecretAccess(err)
+	return ok && denied.read()
+}
+
+func releasedSecretProjections(app *hankoshv1alpha1.HankoApplication) map[string]struct{} {
+	released := map[string]struct{}{}
+	for _, target := range strings.Split(app.Annotations[releaseSecretProjectionsAnnotation], ",") {
+		if target = strings.TrimSpace(target); target != "" {
+			released[target] = struct{}{}
+		}
+	}
+	return released
+}
+
+// cleanupStaleSecretProjections clears every removed projection it can reach.
+// An unreadable target is neither proven absent nor cleared: it stays recorded
+// and is returned by name, without blocking the healthy projections, until
+// access returns or an administrator explicitly releases it.
+func (r *HankoApplicationReconciler) cleanupStaleSecretProjections(ctx context.Context, app *hankoshv1alpha1.HankoApplication, desired map[types.NamespacedName]struct{}, guard func(context.Context) error) ([]string, error) {
+	released := releasedSecretProjections(app)
+	recorded := append([]hankoshv1alpha1.ApplicationSecretProjection(nil), app.Spec.ClientSecretProjections...)
+	var unreachable []string
 	for _, previous := range app.Status.ManagedClientSecretProjections {
 		key := types.NamespacedName{Name: previous.Name, Namespace: previous.Namespace}
 		if _, keep := desired[key]; keep {
 			continue
 		}
-		if err := r.clearSecretProjection(ctx, app, key, guard); err != nil {
-			return err
+		err := r.clearSecretProjection(ctx, app, key, guard)
+		if secretProjectionUnreadable(err) {
+			if _, accepted := released[key.String()]; accepted {
+				r.warnSecretProjection(ctx, app, "SecretProjectionReleased", fmt.Sprintf("stopped tracking unreachable client secret projection %s without clearing it", key))
+				continue
+			}
+			recorded = append(recorded, previous)
+			unreachable = append(unreachable, key.String())
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
-	app.Status.ManagedClientSecretProjections = append([]hankoshv1alpha1.ApplicationSecretProjection(nil), app.Spec.ClientSecretProjections...)
-	return nil
+	app.Status.ManagedClientSecretProjections = recorded
+	return unreachable, nil
 }
 
 func (r *HankoApplicationReconciler) cleanupSecretProjections(ctx context.Context, app *hankoshv1alpha1.HankoApplication) error {
@@ -1512,11 +1568,25 @@ func (r *HankoApplicationReconciler) cleanupSecretProjections(ctx context.Contex
 		targets[types.NamespacedName{Name: target.Name, Namespace: target.Namespace}] = struct{}{}
 	}
 	for key := range targets {
-		if err := r.clearSecretProjection(ctx, app, key, nil); err != nil {
+		err := r.clearSecretProjection(ctx, app, key, nil)
+		if secretProjectionUnreadable(err) {
+			// Deleting the provider client revokes the copied credential, so an
+			// unreachable copy must not keep that client alive.
+			r.warnSecretProjection(ctx, app, "SecretProjectionNotCleared", fmt.Sprintf("client secret projection %s is unreachable and was not cleared; its credential is revoked with the client", key))
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (r *HankoApplicationReconciler) warnSecretProjection(ctx context.Context, app *hankoshv1alpha1.HankoApplication, reason, message string) {
+	log.FromContext(ctx).Info(message)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(app, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", message)
+	}
 }
 
 func (r *HankoApplicationReconciler) clearSecretProjection(ctx context.Context, app *hankoshv1alpha1.HankoApplication, key types.NamespacedName, guard func(context.Context) error) error {
@@ -1526,7 +1596,7 @@ func (r *HankoApplicationReconciler) clearSecretProjection(ctx context.Context, 
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
-		return fmt.Errorf("read stale client secret projection %s/%s: %w", key.Namespace, key.Name, err)
+		return fmt.Errorf("read stale client secret projection %s/%s: %w", key.Namespace, key.Name, secretAccessError("read", key, err))
 	}
 	if !secretProjectionOwnedBy(&projected, app) {
 		return fmt.Errorf("refusing to clear client secret projection %s/%s not owned by %s/%s", key.Namespace, key.Name, app.Namespace, app.Name)
@@ -1538,7 +1608,7 @@ func (r *HankoApplicationReconciler) clearSecretProjection(ctx context.Context, 
 	projected.Data = map[string][]byte{}
 	projected.StringData = nil
 	if err := projectionClient.Patch(ctx, &projected, patch); err != nil {
-		return fmt.Errorf("clear stale client secret projection %s/%s: %w", key.Namespace, key.Name, err)
+		return fmt.Errorf("clear stale client secret projection %s/%s: %w", key.Namespace, key.Name, secretAccessError("clear", key, err))
 	}
 	return r.acknowledgeSecretProjection(ctx, app, &projected, "", true, guard)
 }

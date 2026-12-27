@@ -24,6 +24,11 @@ type IdentityProvider struct {
 	FirstBrokerLoginFlowAlias string            `json:"firstBrokerLoginFlowAlias,omitempty"`
 	PostBrokerLoginFlowAlias  string            `json:"postBrokerLoginFlowAlias,omitempty"`
 	Config                    map[string]string `json:"config,omitempty"`
+
+	// SecretApplied tells EnsureIdentityProvider that the declared client secret
+	// is the one it last stored. Keycloak masks the stored value, so only the
+	// caller can know this.
+	SecretApplied bool `json:"-"`
 }
 
 // ListIdentityProviders returns every broker configured in a realm.
@@ -69,7 +74,7 @@ func (c *Client) EnsureIdentityProvider(ctx context.Context, realm string, desir
 	}
 
 	next := mergeIdentityProvider(current, desired)
-	if identityProviderMatches(current, next) {
+	if identityProviderMatches(current, comparableIdentityProvider(current, next, desired.SecretApplied)) {
 		return current, nil
 	}
 	providerPath := collectionPath + "/" + url.PathEscape(desired.Alias)
@@ -164,6 +169,17 @@ func mergeIdentityProvider(current, desired IdentityProvider) IdentityProvider {
 	for key, value := range desired.Config {
 		next.Config[key] = value
 	}
+	return next
+}
+
+// comparableIdentityProvider replaces an already applied secret with the mask
+// returned by Keycloak. Any other difference still sends the real value.
+func comparableIdentityProvider(current, next IdentityProvider, secretApplied bool) IdentityProvider {
+	if !secretApplied || current.Config["clientSecret"] != maskedSecret || next.Config["clientSecret"] == "" {
+		return next
+	}
+	next.Config = maps.Clone(next.Config)
+	next.Config["clientSecret"] = maskedSecret
 	return next
 }
 

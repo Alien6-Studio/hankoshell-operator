@@ -401,7 +401,7 @@ func (r *HankoServiceAccountReconciler) reconcileManagedServiceAccount(ctx conte
 	// ── Secret rotation ────────────────────────────────────────────────────────
 	if err := r.maybeRotate(ctx, sa, rotationPolicy, &now, kc); err != nil {
 		sa.Status.Phase = "Error"
-		setCondition(&sa.Status.Conditions, "SecretRotation", metav1.ConditionFalse, "RotationFailed", err.Error())
+		setCondition(&sa.Status.Conditions, "SecretRotation", metav1.ConditionFalse, secretFailureReason(err, "RotationFailed"), err.Error())
 		_ = r.Status().Patch(ctx, sa, patch)
 		return ctrl.Result{RequeueAfter: requeueOnError}, err
 	}
@@ -437,7 +437,7 @@ func (r *HankoServiceAccountReconciler) ensureServiceAccountClient(ctx context.C
 		return err
 	}
 	if err := r.ensureSASecret(ctx, sa, kc); err != nil {
-		return r.serviceAccountStatusError(ctx, sa, patch, "SecretDrift", err)
+		return r.serviceAccountStatusError(ctx, sa, patch, secretFailureReason(err, "SecretDrift"), err)
 	}
 	return nil
 }
@@ -456,7 +456,7 @@ func (r *HankoServiceAccountReconciler) createServiceAccountClient(ctx context.C
 		return err
 	}
 	if err := r.upsertSASecret(ctx, sa, secret); err != nil {
-		return err
+		return r.serviceAccountStatusError(ctx, sa, patch, secretFailureReason(err, "SecretWriteFailed"), err)
 	}
 	setServiceAccountSecretStatus(sa, now)
 	setServiceAccountNextRotation(sa, rotationPolicy)
@@ -549,7 +549,7 @@ func (r *HankoServiceAccountReconciler) ensureSASecret(ctx context.Context, sa *
 		return nil
 	}
 	if client.IgnoreNotFound(err) != nil {
-		return err
+		return secretAccessError("read", types.NamespacedName{Name: saSecretName(sa.Spec.ClientID), Namespace: sa.Namespace}, err)
 	}
 	// Secret missing — fetch current value from Keycloak without rotating.
 	if err := r.validateServiceAccountExecution(ctx, sa, kc, true); err != nil {
@@ -595,7 +595,7 @@ func (r *HankoServiceAccountReconciler) upsertSASecret(ctx context.Context, sa *
 	s := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: sa.Namespace}, s)
 	if client.IgnoreNotFound(err) != nil {
-		return err
+		return secretAccessError("read", types.NamespacedName{Name: name, Namespace: sa.Namespace}, err)
 	}
 	if err != nil {
 		s = &corev1.Secret{
@@ -609,7 +609,7 @@ func (r *HankoServiceAccountReconciler) upsertSASecret(ctx context.Context, sa *
 		if err := controllerutil.SetControllerReference(sa, s, r.Scheme); err != nil {
 			return fmt.Errorf("set owner reference on SA secret: %w", err)
 		}
-		return r.Create(ctx, s)
+		return secretWriteError("create", s, r.Create(ctx, s))
 	}
 	if !metav1.IsControlledBy(s, sa) || !s.DeletionTimestamp.IsZero() {
 		return keycloak.ErrApplicationPrecondition
@@ -620,7 +620,7 @@ func (r *HankoServiceAccountReconciler) upsertSASecret(ctx context.Context, sa *
 	}
 	s.Data["client_secret"] = []byte(secret)
 	s.StringData = nil
-	return r.Patch(ctx, s, p)
+	return secretWriteError("update", s, r.Patch(ctx, s, p))
 }
 
 func saSecretName(clientID string) string { return credentialname.ServiceAccount(clientID) }

@@ -27,6 +27,7 @@ func TestRealKeycloakTenantRouting(t *testing.T) {
 	}
 	realm := &api.HankoRealm{ObjectMeta: fixtureMeta("managed"), Spec: api.HankoRealmSpec{DisplayName: "Tenant routing qualification"}}
 	realm.Labels = map[string]string{"hanko.sh/tenant": "dedicated"}
+	approveFixtureRealm(f, realm)
 	kube := fake.NewClientBuilder().WithScheme(newScheme(t)).WithStatusSubresource(&api.HankoRealm{}).WithObjects(realm).Build()
 	pool := keycloak.NewPool(f.kc)
 	r := &controller.HankoRealmReconciler{Client: kube, Pool: pool}

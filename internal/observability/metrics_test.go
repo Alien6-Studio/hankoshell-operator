@@ -139,7 +139,7 @@ func TestCustomMetricSeriesUpperBound(t *testing.T) {
 			}
 		}
 	}
-	if series != 1114 {
+	if series != 1123 {
 		t.Fatalf("custom series bound changed: %d", series)
 	}
 }

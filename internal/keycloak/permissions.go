@@ -51,14 +51,16 @@ var adminOperations = []AdminOperation{
 	{"realms", methodsPutDelete, pathAdminRealm, "manage-realm"},
 	{"sessions", "POST", "/admin/realms/{realm}/logout-all", "manage-users"},
 	{"realm-policy", methodsGetPut, "/admin/realms/{realm}/authentication/required-actions/CONFIGURE_TOTP", permViewManageRealm},
-	{"events", "PUT", "/admin/realms/{realm}/events/config", "manage-events"},
+	{"events", methodsGetPut, "/admin/realms/{realm}/events/config", "view-events or manage-events / manage-events"},
 	{opRealmRoles, methodsGetPost, "/admin/realms/{realm}/roles", permViewManageRealm},
 	{opRealmRoles, methodsGetPutDelete, "/admin/realms/{realm}/roles/{role}", permViewManageRealm},
 	{opRealmRoles, methodsGetPost, "/admin/realms/{realm}/roles/{role}/composites", permViewManageRealm},
 	{opRealmRoles, "GET", "/admin/realms/{realm}/roles/{role}/composites/realm", "view-realm or manage-realm"},
+	{"role-cleanup-members", "GET", roleUsersPath, "view-realm and view-users; retirement count only, max=101"},
+	{"role-cleanup-members", "GET", roleGroupsPath, "view-realm and view-users; retirement count only, max=101"},
 	{"clients", methodsGetPost, "/admin/realms/{realm}/clients", permViewManageClients},
 	{"clients", methodsGetPutDelete, "/admin/realms/{realm}/clients/{client}", permViewManageClients},
-	{"credentials", "GET", "/admin/realms/{realm}/clients/{client}/client-secret", "26.8.2: manage-clients; 26.7.5: view-clients also exposes secrets"},
+	{"credentials", "GET", "/admin/realms/{realm}/clients/{client}/client-secret", "26.8.2+: manage-clients; 26.7.5: view-clients also exposes secrets"},
 	{"credentials", "POST", "/admin/realms/{realm}/clients/{client}/client-secret", permManageClients},
 	{opClientRoles, methodsGetPost, "/admin/realms/{realm}/clients/{client}/roles", permViewManageClients},
 	{opClientRoles, methodsGetPutDelete, "/admin/realms/{realm}/clients/{client}/roles/{role}", permViewManageClients},
@@ -75,8 +77,8 @@ var adminOperations = []AdminOperation{
 	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/clients/{client}/optional-client-scopes", permViewOrManageClients},
 	{opOAuthClientScopes, methodsPutDelete, "/admin/realms/{realm}/clients/{client}/default-client-scopes/{scope}", permManageClients},
 	{opOAuthClientScopes, methodsPutDelete, "/admin/realms/{realm}/clients/{client}/optional-client-scopes/{scope}", permManageClients},
-	{"protocol-mappers", methodsGetPost, "/admin/realms/{realm}/clients/{client}/protocol-mappers/models", "view-clients / manage-clients; 26.8.2 writes: also manage-realm or a realm-delegated mapper type"},
-	{"protocol-mappers", methodsPutDelete, "/admin/realms/{realm}/clients/{client}/protocol-mappers/models/{mapper}", "manage-clients; 26.8.2: also manage-realm or a realm-delegated mapper type"},
+	{"protocol-mappers", methodsGetPost, "/admin/realms/{realm}/clients/{client}/protocol-mappers/models", "view-clients / manage-clients; 26.8.2+ writes: also manage-realm or a realm-delegated mapper type"},
+	{"protocol-mappers", methodsPutDelete, "/admin/realms/{realm}/clients/{client}/protocol-mappers/models/{mapper}", "manage-clients; 26.8.2+: also manage-realm or a realm-delegated mapper type"},
 	{opIdentityProviders, methodsGetPost, "/admin/realms/{realm}/identity-provider/instances", "view-identity-providers / manage-identity-providers"},
 	{opIdentityProviders, "GET", "/admin/realms/{realm}/identity-provider/instances/{alias}", "view-identity-providers or manage-identity-providers"},
 	{"workload-trust-flow", "GET", "/admin/realms/{realm}/authentication/flows", "view-realm"},
@@ -87,7 +89,7 @@ var adminOperations = []AdminOperation{
 	{"groups", "GET", "/admin/realms/{realm}/group-by-path/{path...}", "view-users or manage-users"},
 	{"groups", methodsGetPost, "/admin/realms/{realm}/groups", permViewManageUsers},
 	{"groups", methodsGetPutDelete, "/admin/realms/{realm}/groups/{group}", permViewManageUsers},
-	{"group-cleanup-members", "GET", "/admin/realms/{realm}/groups/{group}/members", "view-users or manage-users; cleanup existence only, max=1"},
+	{"group-cleanup-members", "GET", "/admin/realms/{realm}/groups/{group}/members", "view-users or manage-users; cleanup count only, max=1 or max=101"},
 	{"groups", methodsGetPost, "/admin/realms/{realm}/groups/{group}/children", permViewManageUsers},
 	{opGroupRoles, "GET", "/admin/realms/{realm}/groups/{group}/role-mappings", "view-users"},
 	{opGroupRoles, methodsGetPost, "/admin/realms/{realm}/groups/{group}/role-mappings/realm", "view-users / manage-users and permission to map the realm role"},
@@ -135,6 +137,10 @@ func rejectKeycloakRedirect(*http.Request, []*http.Request) error {
 
 func matchAdminPath(pattern, path string) bool {
 	want, actual := strings.Split(pattern, "/"), strings.Split(path, "/")
+	// A role or group named ".." must never address its parent resource.
+	if slices.Contains(actual, ".") || slices.Contains(actual, "..") {
+		return false
+	}
 	for i, segment := range want {
 		if i >= len(actual) || actual[i] == "" && segment != "" {
 			return false
@@ -228,7 +234,7 @@ func (c *Client) responseBudget(req *http.Request) (int64, error) {
 	if isPublicProtocolDocument(req.Method, path) {
 		return publicProtocolResponseBudget(req)
 	}
-	if matchAdminPath("/admin/realms/{realm}/groups/{group}/members", path) || matchAdminPath("/admin/realms/{realm}/organizations/{organization}/members", path) {
+	if cleanupMembershipPath(path) {
 		if err := validateCleanupMembershipQuery(req.URL.Query()); err != nil {
 			return 0, err
 		}
@@ -271,8 +277,29 @@ func boundedDependentQuery(key, value string) bool {
 	return key == "max" && n >= 1 && n <= authorizationPageSize
 }
 
+const (
+	roleUsersPath  = "/admin/realms/{realm}/roles/{role}/users"
+	roleGroupsPath = "/admin/realms/{realm}/roles/{role}/groups"
+)
+
+// cleanupMembershipPath matches every route that lists the holders of an object.
+func cleanupMembershipPath(path string) bool {
+	for _, route := range []string{
+		"/admin/realms/{realm}/groups/{group}/members",
+		"/admin/realms/{realm}/organizations/{organization}/members",
+		roleUsersPath, roleGroupsPath,
+	} {
+		if matchAdminPath(route, path) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateCleanupMembershipQuery(query url.Values) error {
-	if !slices.Equal(query["first"], []string{"0"}) || !slices.Equal(query["max"], []string{"1"}) {
+	limit := query["max"]
+	bounded := slices.Equal(limit, []string{"1"}) || slices.Equal(limit, []string{strconv.Itoa(MaxReportedHolders + 1)})
+	if !slices.Equal(query["first"], []string{"0"}) || !bounded {
 		return fmt.Errorf("membership reads require bounded cleanup existence queries")
 	}
 	for key, values := range query {

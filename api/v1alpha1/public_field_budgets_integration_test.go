@@ -66,6 +66,7 @@ func checkEveryPublicField(t *testing.T, ctx context.Context, admin client.Clien
 	}{
 		{"public-field-budgets-studio.json", 7},
 		{"public-field-budgets-consent.json", 7},
+		{"public-field-budgets-realm.json", 33},
 	} {
 		raw, err := os.ReadFile(filepath.Join("..", "testdata", ext.file))
 		if err != nil {

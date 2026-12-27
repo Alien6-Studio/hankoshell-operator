@@ -5,6 +5,10 @@ package v1alpha1_test
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,13 +26,21 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	hankoshv1alpha1 "github.com/Alien6-Studio/hankoshell-operator/api/v1alpha1"
 )
 
 func checkSensitiveWrites(t *testing.T, ctx context.Context, admin client.Client, environment *envtest.Environment, config *rest.Config, chart, version string) {
-	const name = "sensitive-test"
+	const (
+		name        = "sensitive-test"
+		reservedUID = "11111111-2222-3333-4444-555555555555"
+		foreignUID  = "99999999-2222-3333-4444-555555555555"
+	)
 	installCompatibilityChart(t, ctx, admin, chart, version, []string{"--set-string", "fullnameOverride=" + name,
 		"--set-string", "sensitiveWrites.secrets[0]=reviewed-credential", "--set-string", "sensitiveWrites.deployments[0]=reviewed-provider",
-		"--set-string", "sensitiveWrites.projections[0].namespace=other", "--set-string", "sensitiveWrites.projections[0].secrets[0]=reviewed-projection"})
+		"--set-string", "sensitiveWrites.projections[0].namespace=other", "--set-string", "sensitiveWrites.projections[0].secrets[0]=reviewed-projection",
+		"--set-string", "sensitiveWrites.secrets[1]=reserved-credential", "--set-string", "sensitiveWrites.applicationBindings[0].applicationUID=" + reservedUID,
+		"--set-string", "sensitiveWrites.applicationBindings[0].secrets[0]=reserved-credential"})
 	identity, err := environment.AddUser(envtest.User{Name: "system:serviceaccount:auth:" + name, Groups: []string{"system:authenticated"}}, config)
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +154,40 @@ func checkSensitiveWrites(t *testing.T, ctx context.Context, admin client.Client
 		if err := operator.Delete(ctx, object, client.DryRunAll); !apierrors.IsForbidden(err) {
 			t.Fatal("unapproved Secret delete admitted", err)
 		}
+	}
+	owner := func(kind, uid string) func(*corev1.Secret) {
+		return func(s *corev1.Secret) {
+			s.OwnerReferences = []metav1.OwnerReference{{APIVersion: "hanko.sh/v1alpha1", Kind: kind, Name: "orders", UID: types.UID(uid)}}
+		}
+	}
+	annotation := func(key, uid string) func(*corev1.Secret) {
+		return func(s *corev1.Secret) { s.Annotations = map[string]string{key: uid} }
+	}
+	for _, c := range []struct {
+		name    string
+		mark    func(*corev1.Secret)
+		allowed bool
+	}{
+		{"unmarked", func(*corev1.Secret) {}, false},
+		{"owner", owner("HankoApplication", reservedUID), true},
+		{"foreign-owner", owner("HankoApplication", foreignUID), false},
+		{"other-kind", owner("HankoRealm", reservedUID), false},
+		{"projection", annotation("hanko.sh/application-uid", reservedUID), true},
+		{"runtime", annotation("hanko.sh/runtime-application-uid", reservedUID), true},
+		{"foreign-projection", annotation("hanko.sh/application-uid", foreignUID), false},
+		{"other-annotation", annotation("example.com/application-uid", reservedUID), false},
+	} {
+		t.Run("Secret reservation/"+c.name, func(t *testing.T) {
+			object := secret("auth", "reserved-credential")
+			c.mark(object)
+			err := operator.Create(ctx, object, client.DryRunAll)
+			if c.allowed && err != nil {
+				t.Fatal("reserved application refused", err)
+			}
+			if !c.allowed && (!apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "reserved for another HankoApplication")) {
+				t.Fatal("reservation not enforced", err)
+			}
+		})
 	}
 	projection := secret("other", "reviewed-projection")
 	if err := admin.Create(ctx, projection); err != nil {
@@ -320,5 +366,63 @@ func checkSensitiveWrites(t *testing.T, ctx context.Context, admin client.Client
 		if strings.HasPrefix(p.Name, name+"-") && p.Status.TypeChecking != nil && len(p.Status.TypeChecking.ExpressionWarnings) > 0 {
 			t.Fatalf("admission CEL type warnings in %s: %#v", p.Name, p.Status.TypeChecking.ExpressionWarnings)
 		}
+	}
+}
+
+// checkSensitiveWriteGuard renders the chart against live resources, as an upgrade does.
+func checkSensitiveWriteGuard(t *testing.T, ctx context.Context, admin client.Client, environment *envtest.Environment, config *rest.Config, chart, version string) {
+	user, err := environment.AddUser(envtest.User{Name: "chart-administrator", Groups: []string{"system:masters"}}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kubeconfig, err := user.KubeConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(path, kubeconfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app := &hankoshv1alpha1.HankoApplication{ObjectMeta: metav1.ObjectMeta{Name: "guarded", Namespace: "auth"},
+		Spec: hankoshv1alpha1.HankoApplicationSpec{RealmRef: "guarded", ClientID: "guarded"}}
+	if err := admin.Create(ctx, app); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = admin.Delete(ctx, app) }()
+	app.Status.ManagedClientSecretProjections = []hankoshv1alpha1.ApplicationSecretProjection{{Namespace: "orders", Name: "orders-credentials"}}
+	if err := admin.Status().Update(ctx, app); err != nil {
+		t.Fatal(err)
+	}
+	grant := []string{"sensitiveWrites.projections[0].namespace=orders", "sensitiveWrites.projections[0].secrets[0]=orders-credentials"}
+	reserve := func(uid string) []string {
+		return append(slices.Clone(grant), "sensitiveWrites.applicationBindings[0].applicationUID="+uid,
+			"sensitiveWrites.applicationBindings[0].namespace=orders", "sensitiveWrites.applicationBindings[0].secrets[0]=orders-credentials")
+	}
+	for _, c := range []struct {
+		name, refusal string
+		values        []string
+	}{
+		{"omitted", "orders/orders-credentials (HankoApplication guarded)", nil},
+		{"granted", "", grant},
+		{"revoked", "", []string{"sensitiveWrites.revoked[0]=orders/orders-credentials"}},
+		{"reserved", "", reserve(string(app.UID))},
+		{"reserved-elsewhere", "for another application", reserve("99999999-2222-3333-4444-555555555555")},
+		{"granted-and-revoked", "both grants and revokes", append(slices.Clone(grant), "sensitiveWrites.revoked[0]=orders/orders-credentials")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			args := []string{"template", "guarded", chart, "--namespace", "auth", "--kubeconfig", path, "--dry-run=server", "--kube-version", version,
+				"--set-string", "image.tag=fixture"}
+			for _, value := range c.values {
+				args = append(args, "--set-string", value)
+			}
+			// #nosec G204 -- Fixed executable and argument vector; fixture values never pass through a shell.
+			output, err := exec.CommandContext(ctx, "helm", args...).CombinedOutput()
+			if c.refusal == "" && err != nil {
+				t.Fatalf("upgrade refused: %v: %.500s", err, output)
+			}
+			if c.refusal != "" && (err == nil || !strings.Contains(string(output), c.refusal)) {
+				t.Fatalf("upgrade not refused: %v: %.500s", err, output)
+			}
+		})
 	}
 }

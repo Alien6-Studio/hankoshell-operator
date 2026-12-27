@@ -262,11 +262,7 @@ func setupControllers(mgr ctrl.Manager, deps controllerSetup) {
 	fatalIfError((&controller.HankoEmailProviderReconciler{
 		Client: mgr.GetClient(),
 	}).SetupWithManager(mgr), controllerSetupError, "controller", "HankoEmailProvider")
-	fatalIfError((&controller.HankoIssuerReconciler{
-		Client:            mgr.GetClient(),
-		APIDeploymentName: os.Getenv("HANKO_API_DEPLOYMENT"),
-		APIContainerName:  os.Getenv("HANKO_API_CONTAINER"),
-	}).SetupWithManager(mgr), controllerSetupError, "controller", "HankoIssuer")
+	fatalIfError((&controller.HankoIssuerReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr), controllerSetupError, "controller", "HankoIssuer")
 	fatalIfError((&controller.HankoApplicationReconciler{
 		Client: mgr.GetClient(), OwnershipReader: mgr.GetAPIReader(), SecretProjectionClient: applicationSecretProjectionClient, RuntimeClient: applicationSecretProjectionClient,
 		ProtectedClientIDs: protectedClientIDs, ProtectedRealm: protectedRealm,

@@ -52,6 +52,8 @@ func TestOperationalSecurityControls(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/realms/master/protocol/openid-connect/token":
 			_, _ = w.Write([]byte(`{"access_token":"token","expires_in":60}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/regulated/events/config":
+			_, _ = w.Write([]byte(`{"eventsEnabled":false}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/admin/realms/regulated/events/config":
 			if err := json.NewDecoder(r.Body).Decode(&eventsPayload); err != nil {
 				t.Fatalf("decode events payload: %v", err)
@@ -307,6 +309,8 @@ func TestUpdateRealmNeverManagesSMTP(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/realms/master/protocol/openid-connect/token":
 			_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":60}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/acme":
+			_, _ = w.Write([]byte(`{"realm":"acme","displayName":"Old","smtpServer":{"host":"smtp.example"}}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/admin/realms/acme":
 			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
 				t.Fatalf("decode realm update: %v", err)
@@ -338,6 +342,8 @@ func TestUpdateRealmRemovesOnlyManagedMFARequiredAction(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/authentication/required-actions/CONFIGURE_TOTP":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"alias":"CONFIGURE_TOTP","name":"Configure OTP","providerId":"CONFIGURE_TOTP","enabled":true,"defaultAction":true,"priority":10}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6":
+			_, _ = w.Write([]byte(`{"realm":"alien6","enabled":false}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/admin/realms/alien6":
 			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
 				t.Fatalf("decode update payload: %v", err)
@@ -373,6 +379,8 @@ func TestUpdateRealmLeavesAttributesUnmanagedWithoutFrontendURL(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/realms/master/protocol/openid-connect/token":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":60}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/gifen":
+			_, _ = w.Write([]byte(`{"realm":"gifen","enabled":true,"attributes":{"owner":"kept"}}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/admin/realms/gifen":
 			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
 				t.Fatalf("decode update payload: %v", err)
@@ -652,6 +660,8 @@ func TestUpdateRealmOptionalMFAReconcilesOTP(t *testing.T) {
 				switch {
 				case r.Method == http.MethodPost && r.URL.Path == "/realms/master/protocol/openid-connect/token":
 					_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":60}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/qa":
+					_, _ = w.Write([]byte(`{"realm":"qa","enabled":true}`))
 				case r.Method == http.MethodPut && r.URL.Path == "/admin/realms/qa":
 					if err := json.NewDecoder(r.Body).Decode(&realm); err != nil {
 						t.Error(err)
@@ -700,6 +710,10 @@ func TestUpdateRealmEmailThemeIsOptionalAndCanBeCleared(t *testing.T) {
 				if r.URL.Path == "/realms/master/protocol/openid-connect/token" {
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":60}`))
+					return
+				}
+				if r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6" {
+					_, _ = w.Write([]byte(`{"realm":"alien6","enabled":true,"emailTheme":"previous"}`))
 					return
 				}
 				if r.Method == http.MethodPut && r.URL.Path == "/admin/realms/alien6" {

@@ -284,7 +284,7 @@ def main():
     current = inventory()
     if args.command == "snapshot":
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        # The resource/verb table is human-readable in docs/security-surface.md.
+        # The resource/verb table is human-readable in docs/secure-deployment.md.
         # Keep the full machine inventory within the contributor file budget.
         args.output.write_text(json.dumps(current, sort_keys=True, separators=(",", ":")) + "\n")
     else:

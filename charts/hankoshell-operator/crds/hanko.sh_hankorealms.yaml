@@ -354,6 +354,14 @@ spec:
                     - restricted
                     - disabled
                     type: string
+                  adminEventRetentionDays:
+                    description: |-
+                      AdminEventRetentionDays controls Keycloak admin-event retention for this
+                      realm. Setting it deletes the admin events older than the retention. When
+                      unset, the operator leaves admin-event expiration unmanaged.
+                    maximum: 3650
+                    minimum: 1
+                    type: integer
                   adminEventsEnabled:
                     description: AdminEventsEnabled records administrative realm changes.
                     type: boolean
@@ -525,6 +533,206 @@ spec:
                     description: UserRegistrationEnabled allows public realm self-registration.
                     type: boolean
                 type: object
+              smtp:
+                description: |-
+                  SMTP declares the mail server Keycloak uses for this realm. When omitted,
+                  the operator leaves the existing Keycloak SMTP settings unmanaged.
+                properties:
+                  authentication:
+                    description: Authentication is omitted for a server that accepts
+                      mail without signing in.
+                    properties:
+                      oauth2:
+                        description: OAuth2 obtains an access token with client credentials,
+                          as Office 365 requires.
+                        properties:
+                          clientID:
+                            description: ClientID identifies the application registered
+                              with the mail provider.
+                            maxLength: 255
+                            minLength: 1
+                            pattern: ^[^\x00-\x1F\x7F]+$
+                            type: string
+                          clientSecret:
+                            description: ClientSecret references the application secret.
+                            properties:
+                              secretRef:
+                                description: SecretRef selects a key of a Kubernetes
+                                  Secret in the realm namespace.
+                                properties:
+                                  key:
+                                    maxLength: 253
+                                    minLength: 1
+                                    pattern: "^[-._a-zA-Z0-9]+$"
+                                    description: The key of the secret to select from.  Must
+                                      be a valid secret key.
+                                    type: string
+                                  name:
+                                    maxLength: 253
+                                    pattern: "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+                                    default: ""
+                                    description: |-
+                                      Name of the referent.
+                                      This field is effectively required, but due to backwards compatibility is
+                                      allowed to be empty. Instances of this type with an empty value here are
+                                      almost certainly wrong.
+                                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                    type: string
+                                  optional:
+                                    description: Specify whether the Secret or its
+                                      key must be defined
+                                    type: boolean
+                                required:
+                                - key
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              vaultKey:
+                                description: |-
+                                  VaultKey names an entry of the vault configured in Keycloak. Keycloak reads
+                                  the credential itself, so the operator never sees it.
+                                maxLength: 127
+                                minLength: 1
+                                pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+                                type: string
+                            type: object
+                            x-kubernetes-validations:
+                            - message: set exactly one of secretRef and vaultKey
+                              rule: has(self.secretRef) != has(self.vaultKey)
+                          scope:
+                            description: Scope is the requested scope, for example
+                              https://outlook.office365.com/.default.
+                            maxLength: 1024
+                            minLength: 1
+                            pattern: ^[^\x00-\x1F\x7F]+$
+                            type: string
+                          tokenURL:
+                            description: TokenURL is the HTTPS token endpoint.
+                            maxLength: 2048
+                            minLength: 9
+                            pattern: ^https://[^\s]+$
+                            type: string
+                        required:
+                        - clientID
+                        - clientSecret
+                        - scope
+                        - tokenURL
+                        type: object
+                      password:
+                        description: Password references the account password.
+                        properties:
+                          secretRef:
+                            description: SecretRef selects a key of a Kubernetes Secret
+                              in the realm namespace.
+                            properties:
+                              key:
+                                maxLength: 253
+                                minLength: 1
+                                pattern: "^[-._a-zA-Z0-9]+$"
+                                description: The key of the secret to select from.  Must
+                                  be a valid secret key.
+                                type: string
+                              name:
+                                maxLength: 253
+                                pattern: "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                              optional:
+                                description: Specify whether the Secret or its key
+                                  must be defined
+                                type: boolean
+                            required:
+                            - key
+                            type: object
+                            x-kubernetes-map-type: atomic
+                          vaultKey:
+                            description: |-
+                              VaultKey names an entry of the vault configured in Keycloak. Keycloak reads
+                              the credential itself, so the operator never sees it.
+                            maxLength: 127
+                            minLength: 1
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set exactly one of secretRef and vaultKey
+                          rule: has(self.secretRef) != has(self.vaultKey)
+                      username:
+                        description: Username is the account, or the mailbox when
+                          OAuth2 is used.
+                        maxLength: 254
+                        minLength: 1
+                        pattern: ^[^\x00-\x1F\x7F]+$
+                        type: string
+                    required:
+                    - username
+                    type: object
+                    x-kubernetes-validations:
+                    - message: set exactly one of password and oauth2
+                      rule: has(self.password) != has(self.oauth2)
+                  envelopeFrom:
+                    description: EnvelopeFrom receives the bounces when it differs
+                      from the sender.
+                    format: email
+                    maxLength: 254
+                    type: string
+                  from:
+                    description: From is the sender address.
+                    format: email
+                    maxLength: 254
+                    minLength: 3
+                    type: string
+                  fromName:
+                    description: FromName is the sender display name.
+                    maxLength: 128
+                    pattern: ^[^\x00-\x1F\x7F]*$
+                    type: string
+                  host:
+                    description: Host is the DNS name or IP address of the mail server.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$
+                    type: string
+                  port:
+                    description: Port is the mail server port, usually 587 for StartTLS
+                      and 465 for Implicit.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                  replyTo:
+                    description: ReplyTo receives the replies when it differs from
+                      the sender.
+                    format: email
+                    maxLength: 254
+                    type: string
+                  replyToName:
+                    description: ReplyToName is the display name associated with ReplyTo.
+                    maxLength: 128
+                    pattern: ^[^\x00-\x1F\x7F]*$
+                    type: string
+                  tls:
+                    default: StartTLS
+                    description: TLS selects how the connection is protected.
+                    enum:
+                    - StartTLS
+                    - Implicit
+                    - None
+                    type: string
+                required:
+                - from
+                - host
+                - port
+                type: object
+                x-kubernetes-validations:
+                - message: SMTP credentials require StartTLS or Implicit TLS
+                  rule: '!has(self.authentication) || !has(self.tls) || self.tls !=
+                    ''None'''
             type: object
             x-kubernetes-validations:
             - message: iamProfileRef and securityProfile are mutually exclusive
@@ -634,6 +842,12 @@ spec:
                     alias:
                       maxLength: 255
                       type: string
+                    clientSecretRevision:
+                      description: |-
+                        ClientSecretRevision identifies the Secret revision last sent to Keycloak.
+                        It holds the key, UID and resource version, never the value or a digest.
+                      maxLength: 512
+                      type: string
                     mappers:
                       maxItems: 128
                       items:
@@ -681,6 +895,12 @@ spec:
                   successfully applied. Applications do not interpret this value.
                 format: int64
                 type: integer
+              smtpSecretRevision:
+                description: |-
+                  SMTPSecretRevision identifies the Secret revision last sent to Keycloak.
+                  It holds the key, UID and resource version, never the value or a digest.
+                maxLength: 512
+                type: string
             type: object
         type: object
     served: true

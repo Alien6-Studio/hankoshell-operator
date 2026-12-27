@@ -298,6 +298,8 @@ func TestManagedRealmSecurityBaselineReconcilesAllProviderControls(t *testing.T)
 		switch {
 		case request.Method == http.MethodPost && request.URL.Path == "/realms/master/protocol/openid-connect/token":
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "token", "expires_in": 300})
+		case request.Method == http.MethodGet && request.URL.Path == "/admin/realms/acme/events/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{"eventsEnabled": false})
 		case request.Method == http.MethodPut && request.URL.Path == "/admin/realms/acme/events/config":
 			var payload map[string]any
 			_ = json.NewDecoder(request.Body).Decode(&payload)
@@ -383,7 +385,7 @@ func TestManagedRealmSecurityFailuresAreCheckpointed(t *testing.T) {
 			desired: keycloak.RealmSpec{AdminConsoleExposure: "disabled"},
 			handler: func(w http.ResponseWriter, request *http.Request) {
 				if request.URL.Path == "/admin/realms/acme/events/config" {
-					w.WriteHeader(http.StatusNoContent)
+					convergedEventsConfig(w, request)
 					return
 				}
 				_ = json.NewEncoder(w).Encode([]map[string]string{})
@@ -395,7 +397,7 @@ func TestManagedRealmSecurityFailuresAreCheckpointed(t *testing.T) {
 			desired: keycloak.RealmSpec{IDPBrokerRequireSignature: &requireSignature},
 			handler: func(w http.ResponseWriter, request *http.Request) {
 				if request.URL.Path == "/admin/realms/acme/events/config" {
-					w.WriteHeader(http.StatusNoContent)
+					convergedEventsConfig(w, request)
 					return
 				}
 				http.Error(w, "broker policy denied", http.StatusForbidden)
@@ -482,4 +484,13 @@ func TestRealmMapperOwnershipConflictIsDetected(t *testing.T) {
 	if err := reconciler.findRealmIdentityProviderMapperConflict(context.Background(), realm); err == nil {
 		t.Fatal("two managed owners for one Keycloak mapper must be rejected")
 	}
+}
+
+// convergedEventsConfig answers the read that precedes every managed write.
+func convergedEventsConfig(w http.ResponseWriter, request *http.Request) {
+	if request.Method == http.MethodGet {
+		_, _ = w.Write([]byte(`{"eventsEnabled":false}`))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

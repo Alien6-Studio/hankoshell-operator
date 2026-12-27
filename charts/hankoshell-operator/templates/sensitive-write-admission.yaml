@@ -2,6 +2,7 @@
 {{- $operator := printf "system:serviceaccount:%s:%s" .Release.Namespace $fullname }}
 {{- $secrets := include "hanko-operator.sensitiveWriteNames" (dict "root" . "kind" "secrets") | fromJsonArray }}
 {{- $deployments := include "hanko-operator.sensitiveWriteNames" (dict "root" . "kind" "deployments") | fromJsonArray }}
+{{- $bindings := include "hanko-operator.sensitiveWriteBindings" . | fromJson }}
 {{- $transport := .Values.transportDecommission }}
 {{- if and .Values.hub.enabled $transport.release }}
 {{- if or (gt (len $transport.release) 53) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $transport.release)) }}{{ fail "transportDecommission requires an exact Helm release name" }}{{ end }}
@@ -32,6 +33,12 @@ spec:
   variables:
     - name: target
       expression: "object != null ? object.metadata.name : oldObject.metadata.name"
+    {{- if and (eq $resource "secrets") $bindings }}
+    - name: reservedFor
+      expression: {{ $bindings | toJson | quote }}
+    - name: reservation
+      expression: "request.namespace + '/' + variables.target"
+    {{- end }}
   validations:
     {{- if eq $resource "secrets" }}
     - expression: >-
@@ -62,6 +69,17 @@ spec:
         {{- end }}
       message: Secret writes require an administrator-approved exact target; transport deletion requires the exact release identity
       reason: Forbidden
+    {{- if $bindings }}
+    - expression: >-
+        request.operation == 'DELETE' || !(variables.reservation in variables.reservedFor) ||
+        (has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o,
+          o.kind == 'HankoApplication' && o.uid == variables.reservedFor[variables.reservation])) ||
+        (has(object.metadata.annotations) &&
+         ['hanko.sh/application-uid', 'hanko.sh/runtime-application-uid'].exists(k,
+           k in object.metadata.annotations && object.metadata.annotations[k] == variables.reservedFor[variables.reservation]))
+      message: This Secret is reserved for another HankoApplication UID
+      reason: Forbidden
+    {{- end }}
     {{- else }}
     - expression: >-
         request.namespace == {{ $.Release.Namespace | toJson }} &&

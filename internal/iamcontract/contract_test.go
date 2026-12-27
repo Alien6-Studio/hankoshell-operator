@@ -41,6 +41,20 @@ func TestProviderErrorDoesNotRenderRemoteCredentials(t *testing.T) {
 	}
 }
 
+type authoredFailure struct{ cause error }
+
+func (e authoredFailure) Error() string         { return "authored: " + e.cause.Error() }
+func (e authoredFailure) Unwrap() error         { return e.cause }
+func (e authoredFailure) PublicMessage() string { return "locally authored message" }
+
+func TestProviderErrorRendersOnlyLocallyAuthoredMessage(t *testing.T) {
+	cause := errors.New("fixture-secret-sentinel")
+	err := SafeError(fmt.Errorf("fixture-secret-sentinel: %w", authoredFailure{cause}))
+	if err.Error() != "locally authored message" || !errors.Is(err, cause) {
+		t.Fatalf("message = %q", err.Error())
+	}
+}
+
 func TestFindingsOverflowRetainsRefusalAndIsOrderIndependent(t *testing.T) {
 	findings := []Finding{}
 	for i := range 100 {

@@ -22,7 +22,7 @@ func TestEnsurePositionCreatesThenAdoptsByGroup(t *testing.T) {
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{"positions": positions})
 		case http.MethodPost:
-			positions = append(positions, position{ID: "pos_1", GroupID: "group-1"})
+			positions = append(positions, position{ID: "pos_1", Title: "R&D", GroupID: "group-1", RoleIDs: []string{"DEMO_DEVELOPER"}})
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(positions[0])
 		case http.MethodPatch:
@@ -42,7 +42,7 @@ func TestEnsurePositionCreatesThenAdoptsByGroup(t *testing.T) {
 		t.Fatalf("first EnsurePosition() = %q, %v", first, err)
 	}
 	second, err := client.EnsurePosition(context.Background(), "shared", spec)
-	if err != nil || second != first || patches != 1 {
+	if err != nil || second != first || patches != 0 {
 		t.Fatalf("second EnsurePosition() = %q, %v, patches=%d", second, err, patches)
 	}
 }

@@ -46,7 +46,7 @@ func (e iamEvidence) evaluate(generation int64, identity iamcontract.PlanIdentit
 	*e.backend = string(identity.Backend)
 	*e.intent = string(identity.Intent)
 	*e.evaluatedPlan = string(identity.Plan)
-	*e.qualification = api.IAMCapabilityEvidence{Source: "adapter-and-real-qualification", QualificationWindow: "26.7.5,26.8.2"}
+	*e.qualification = api.IAMCapabilityEvidence{Source: "adapter-and-real-qualification", QualificationWindow: "26.7.5,26.8.4"}
 }
 func (e iamEvidence) observe(generation int64, identity iamcontract.PlanIdentity, observation iamcontract.Observation) {
 	if !iamcontract.ValidDigest(string(observation.StateHash)) {
@@ -79,6 +79,9 @@ func observationError(o iamcontract.Observation) error {
 func iamFailureReason(err error, fallback string) string {
 	if err != nil {
 		observability.Default.Verification("iam", err)
+	}
+	if denied, ok := deniedSecretAccess(err); ok {
+		return denied.reason()
 	}
 	switch {
 	case errors.Is(err, iamcontract.ErrStale):

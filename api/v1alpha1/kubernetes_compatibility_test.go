@@ -112,6 +112,7 @@ func TestKubernetesCompatibility(t *testing.T) {
 	t.Run("public input budgets", func(t *testing.T) { checkPublicInputBudgets(t, ctx, admin) })
 	t.Run("public status budgets", func(t *testing.T) { checkPublicStatusBudgets(t, ctx, admin) })
 	t.Run("every public field admission", func(t *testing.T) { checkEveryPublicField(t, ctx, admin, environment.CRDs) })
+	t.Run("combined field rules", func(t *testing.T) { checkCombinedFieldRules(t, ctx, admin) })
 	t.Run("fresh realm ownership selectors", func(t *testing.T) { checkRealmOwnershipSelectors(t, ctx, admin) })
 	t.Run("fresh paginated realm deletion inventory", func(t *testing.T) { checkRealmDeletionInventory(t, ctx, admin) })
 
@@ -364,6 +365,9 @@ func TestKubernetesCompatibility(t *testing.T) {
 		}
 	})
 	t.Run("sensitive write authority", func(t *testing.T) { checkSensitiveWrites(t, ctx, admin, environment, config, chart, version) })
+	t.Run("sensitive write revocation guard", func(t *testing.T) {
+		checkSensitiveWriteGuard(t, ctx, admin, environment, config, chart, version)
+	})
 }
 
 func installCompatibilityChart(t *testing.T, ctx context.Context, admin client.Client, chart, version string, extra []string) *appsv1.Deployment {

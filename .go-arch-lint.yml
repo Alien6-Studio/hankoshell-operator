@@ -1,5 +1,5 @@
 # go-arch-lint v3 — repository root (module: github.com/Alien6-Studio/hankoshell-operator)
-# Rules derived from ADR-001 and ADR-002.
+# Package dependency rules.
 # Run: go-arch-lint check  (from repository root/)
 version: 3
 workdir: .
@@ -17,14 +17,8 @@ exclude:
 components:
   cmd:
     in: "/cmd/operator"
-  fixture_review:
-    in: "/tools/qualification/fixtures/workload-auth-review"
   fixture_resource:
     in: "/tools/qualification/fixtures/delegation-resource-server"
-  api_surface:
-    in: "/tools/qualification/fixtures/api-surface"
-  api_surface_fixture:
-    in: "/tools/qualification/fixtures/api-surface/testdata/contract"
   controller:
     in: "/internal/controller"
   keycloak:
@@ -99,15 +93,12 @@ deps:
     anyVendorDeps: true
   installation:
     anyVendorDeps: true
-  fixture_review:
-    mayDependOn:
-      - workloadauth
   fixture_resource:
     mayDependOn:
       - httpsecurity
 
-  # ADR-001: Reconcilers may use the Keycloak client, Hub client, CRD types,
-  # and the image validator (ADR-003).
+  Reconcilers may use the Keycloak client, Hub client, CRD types,
+  # and the image validator.
   controller:
     mayDependOn:
       - observability
@@ -136,7 +127,7 @@ deps:
       - selfupdate
       - version
 
-  # ADR-001: HTTP client depends on transport and pure ownership wire contracts.
+  HTTP client depends on transport and pure ownership wire contracts.
   keycloak:
     anyVendorDeps: true
     mayDependOn:
@@ -158,7 +149,7 @@ deps:
   httpsecurity:
     anyVendorDeps: true
 
-  # ADR-006: Provider-neutral authorization drivers may adapt provider clients.
+  Provider-neutral authorization drivers may adapt provider clients.
   iamconformance:
     mayDependOn:
       - iamcontract
@@ -211,7 +202,7 @@ deps:
       - keycloak
       - iamcontract
 
-  # ADR-002: Hub client carries the bounded supervision DTO in heartbeats.
+  Hub client carries the bounded supervision DTO in heartbeats.
   hub:
     mayDependOn:
       - supervision
@@ -223,7 +214,7 @@ deps:
       - httpsecurity
       - iamcontract
 
-  # ADR-001 and ADR-002: CRD type definitions have no runtime project dependencies.
+  CRD type definitions have no runtime project dependencies.
   api_types:
     anyVendorDeps: true
 
@@ -247,7 +238,7 @@ deps:
     mayDependOn:
       - httpsecurity
 
-  # ADR-002: decommission and self-update flows report through the Hub client.
+  decommission and self-update flows report through the Hub client.
   decommission:
     mayDependOn:
       - hub

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	api "github.com/Alien6-Studio/hankoshell-operator/api/v1alpha1"
 	"github.com/Alien6-Studio/hankoshell-operator/internal/controller"
@@ -312,4 +313,51 @@ func TestPositionMetadataNeverAuthorizesProviderAdoption(t *testing.T) {
 
 func testOrganizationOwnership(o *api.HankoOrganization) map[string][]string {
 	return map[string][]string{"hanko.sh/organization-name": {o.Name}, "hanko.sh/organization-namespace": {o.Namespace}, "hanko.sh/organization-uid": {string(o.UID)}}
+}
+
+func TestProjectionRefusalNamesOnlyTheStatusFamily(t *testing.T) {
+	r, _, nodes := organizationTestFixture(t)
+	r.ProjectionMode = hankoapi.ProjectionEnabled
+	r.Positions = &testOrganizationProjector{err: &hankoapi.StatusError{Code: http.StatusBadGateway}}
+	runOrganization(t, r, nodes[0])
+	requireOrganizationCondition(t, nodes[0], "Projection", metav1.ConditionFalse, "ProjectionHTTP5xx")
+	if nodes[0].Status.Phase != "Error" {
+		t.Fatal("a refused projection must be reported as an error")
+	}
+}
+
+func TestThrottledProjectionKeepsTheLastReadyState(t *testing.T) {
+	throttled := &hankoapi.StatusError{Code: http.StatusTooManyRequests, RetryAfter: 42 * time.Second}
+	r, _, nodes := organizationTestFixture(t)
+	r.ProjectionMode = hankoapi.ProjectionEnabled
+	p := &testOrganizationProjector{err: throttled}
+	r.Positions = p
+	o := nodes[0]
+	reconcile := func() time.Duration {
+		t.Helper()
+		result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(o)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Get(context.Background(), client.ObjectKeyFromObject(o), o); err != nil {
+			t.Fatal(err)
+		}
+		return result.RequeueAfter
+	}
+	runOrganization(t, r, o)
+	if o.Status.Phase != "Pending" {
+		t.Fatalf("never projected organization is %q, want Pending", o.Status.Phase)
+	}
+	requireOrganizationCondition(t, o, "Projection", metav1.ConditionFalse, "ProjectionThrottled")
+
+	p.err = nil
+	reconcile()
+	p.err = throttled
+	if delay := reconcile(); delay != 42*time.Second {
+		t.Fatalf("retry after %s, want the announced delay", delay)
+	}
+	if o.Status.Phase != "Ready" {
+		t.Fatalf("projected organization is %q, want Ready", o.Status.Phase)
+	}
+	requireOrganizationCondition(t, o, "Projection", metav1.ConditionTrue, "ProjectionThrottled")
 }

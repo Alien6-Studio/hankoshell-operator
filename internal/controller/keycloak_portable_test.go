@@ -93,6 +93,9 @@ func TestRealKeycloakPortableCorpus(t *testing.T) {
 			if tr, ok := obj.(*api.HankoWorkloadTrust); ok {
 				tr.Spec.Kubernetes.ClusterAnchor.APIServerCAHash = caHash
 			}
+			if fixture.Manifest.Kind == "HankoRealm" {
+				approveFixtureRealm(f, obj)
+			}
 			if err := kube.Create(ctx, obj); err != nil {
 				t.Fatal(err)
 			}

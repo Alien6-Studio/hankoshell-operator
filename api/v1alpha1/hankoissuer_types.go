@@ -46,7 +46,8 @@ type HankoIssuerStatus struct {
 	// +kubebuilder:validation:Enum=Pending;Ready;Error
 	Phase string `json:"phase,omitempty"`
 
-	// ConfiguredHost is the canonical host written to the API deployment.
+	// ConfiguredHost is the canonical validated host. The API release renders
+	// its host-to-realm registry from it.
 	ConfiguredHost string `json:"configuredHost,omitempty"`
 
 	// LastReconciled is the time of the latest reconciliation attempt.

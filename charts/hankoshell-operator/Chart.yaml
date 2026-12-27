@@ -2,8 +2,8 @@ apiVersion: v2
 name: hankoshell-operator
 description: Manage Keycloak sign-in, service accounts and access policies from Kubernetes
 type: application
-version: "1.2.5"
-appVersion: "1.2.5"
+version: "1.3.0"
+appVersion: "1.3.0"
 kubeVersion: ">=1.35.0-0 <1.38.0-0"
 keywords:
   - oidc
@@ -25,12 +25,20 @@ annotations:
   artifacthub.io/prerelease: "false"
   artifacthub.io/changes: |
     - kind: added
-      description: Reconcile optional OIDC consent scopes reserved by the realm for an interactive client.
+      description: Declare the mail server of a realm, with credentials referenced from a Secret or the Keycloak vault.
+    - kind: added
+      description: Retire leftover realm roles and groups explicitly, with a dry run.
+    - kind: added
+      description: Reserve a credential Secret for one application and refuse upgrades that drop a Secret still in use.
     - kind: changed
-      description: Accept the reviewed bounded-delegation extension 0.1.2.
+      description: Write to Keycloak only when the realm differs from its declaration.
+    - kind: security
+      description: Require an explicit approval before managing an existing Keycloak realm.
+    - kind: changed
+      description: Support Keycloak 26.8.4 and the bounded-delegation extension 0.1.3.
   artifacthub.io/images: |
     - name: hankoshell-operator
-      image: ghcr.io/alien6-studio/hankoshell-operator:1.2.5
+      image: ghcr.io/alien6-studio/hankoshell-operator:1.3.0
       platforms:
         - linux/amd64
         - linux/arm64

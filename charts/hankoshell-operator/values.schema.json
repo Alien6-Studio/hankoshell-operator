@@ -64,7 +64,27 @@
       "properties": {
         "secrets": {"$ref": "#/definitions/names"},
         "deployments": {"$ref": "#/definitions/names"},
-        "projections": {"type": "array", "items": {"type": "object"}}
+        "projections": {"type": "array", "items": {"type": "object"}},
+        "applicationBindings": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "type": "object",
+            "required": ["applicationUID", "secrets"],
+            "additionalProperties": false,
+            "properties": {
+              "applicationUID": {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "namespace": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+              "secrets": {"$ref": "#/definitions/names"}
+            }
+          }
+        },
+        "revoked": {
+          "type": "array",
+          "maxItems": 4096,
+          "uniqueItems": true,
+          "items": {"type": "string", "maxLength": 317, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
+        }
       }
     },
     "lifecycle": {"$ref": "#/definitions/feature"},

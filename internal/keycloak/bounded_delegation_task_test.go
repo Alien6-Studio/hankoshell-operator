@@ -17,8 +17,9 @@ func TestTaskCapabilityCannotBeInferredOrWeakened(t *testing.T) {
 	stable := strings.Replace(string(data), "0.1.0-rc.2", "0.1.0", 1)
 	patch := strings.Replace(strings.Replace(string(data), "0.1.0-rc.2", "0.1.1", 1), `"26.8.1"`, `"26.8.2"`, 1)
 	latest := strings.Replace(strings.Replace(string(data), "0.1.0-rc.2", "0.1.2", 1), `"26.8.1"`, `"26.8.2"`, 1)
-	for _, body := range []string{string(data), stable, patch, latest, `{}`, strings.Replace(string(data), `"enabled":true`, `"enabled":false`, 1),
-		strings.Replace(string(data), "0.1.0-rc.2", "0.1.3", 1),
+	current := strings.Replace(strings.Replace(string(data), "0.1.0-rc.2", "0.1.3", 1), `"26.8.1"`, `"26.8.4"`, 1)
+	for _, body := range []string{string(data), stable, patch, latest, current, `{}`, strings.Replace(string(data), `"enabled":true`, `"enabled":false`, 1),
+		strings.Replace(string(data), "0.1.0-rc.2", "0.1.4", 1),
 		strings.Replace(string(data), "0.1.0-rc.2", "0.1.0-SNAPSHOT", 1),
 		strings.Replace(string(data), "0.1.0-rc.2", "0.1.0-rc.1", 1),
 		strings.Replace(string(data), "0.1.0-rc.2", "0.1.0-rc.3", 1),
@@ -39,7 +40,7 @@ func TestTaskCapabilityCannotBeInferredOrWeakened(t *testing.T) {
 		client.httpClient = server.Client()
 		_, err := client.taskDelegationCapability(context.Background(), "managed")
 		server.Close()
-		if (err == nil) != (body == string(data) || body == stable || body == patch || body == latest) {
+		if (err == nil) != (body == string(data) || body == stable || body == patch || body == latest || body == current) {
 			t.Fatal("task capability accepted a missing or weakened invariant")
 		}
 	}

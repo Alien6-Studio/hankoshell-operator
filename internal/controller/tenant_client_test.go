@@ -173,7 +173,7 @@ func TestTenantRoutingSurvivesHubOutageAndControllerRestart(t *testing.T) {
 	defer hubServer.Close()
 	tenant, provider, hubSecret := tenantRoutingFixture(hubServer.URL)
 	provider.Data["HANKO_KEYCLOAK_URL"] = []byte(dedicated.BaseURL())
-	realm := &api.HankoRealm{ObjectMeta: metav1.ObjectMeta{Name: "acme", Namespace: "test", Labels: map[string]string{"hanko.sh/tenant": "tenant"}}}
+	realm := &api.HankoRealm{ObjectMeta: metav1.ObjectMeta{Name: "acme", Namespace: "test", Labels: map[string]string{"hanko.sh/tenant": "tenant"}}, Status: api.HankoRealmStatus{KeycloakRealmID: "realm-uuid"}}
 	kube := controllerTestClient(controllerTestScheme(t), tenant, provider, hubSecret, realm)
 	for range 2 {
 		activePool.Store(keycloak.NewPool(keycloak.New(sharedServer.URL, "shared", "fixture", keycloak.WithInsecureHTTP())))

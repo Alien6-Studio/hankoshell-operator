@@ -1,0 +1,1012 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire",
+      "type": "array",
+      "bounds": {
+        "maxItems": 8
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].groups",
+      "type": "array",
+      "bounds": {
+        "maxItems": 16
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].groups[]",
+      "type": "string",
+      "bounds": {
+        "minLength": 2,
+        "maxLength": 1024,
+        "pattern": "^(/[^\\x00-\\x1F\\x7F/]+)+$"
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].realm",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].realmRoles",
+      "type": "array",
+      "bounds": {
+        "maxItems": 16
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].realmRoles[]",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements",
+      "type": "array",
+      "bounds": {
+        "maxItems": 256
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].kind",
+      "type": "string",
+      "bounds": {
+        "enum": [
+          "RealmRole",
+          "Group"
+        ]
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].message",
+      "type": "string",
+      "bounds": {
+        "maxLength": 512
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].name",
+      "type": "string",
+      "bounds": {
+        "maxLength": 1024
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].realm",
+      "type": "string",
+      "bounds": {
+        "maxLength": 255
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].reason",
+      "type": "string",
+      "bounds": {
+        "maxLength": 64
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].retiredAt",
+      "type": "string",
+      "bounds": {},
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].state",
+      "type": "string",
+      "bounds": {
+        "enum": [
+          "Eligible",
+          "Blocked",
+          "Retired",
+          "Absent"
+        ]
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "RealmRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.clientID",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "oauth2": {
+                "tokenURL": "https://login.example.test/token",
+                "clientID": "mailer",
+                "scope": "smtp",
+                "clientSecret": {
+                  "secretRef": {
+                    "name": "smtp",
+                    "key": "value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.clientSecret.secretRef.key",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^[-._a-zA-Z0-9]+$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "oauth2": {
+                "tokenURL": "https://login.example.test/token",
+                "clientID": "mailer",
+                "scope": "smtp",
+                "clientSecret": {
+                  "secretRef": {
+                    "name": "smtp",
+                    "key": "value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.clientSecret.secretRef.name",
+      "type": "string",
+      "bounds": {
+        "maxLength": 253,
+        "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "oauth2": {
+                "tokenURL": "https://login.example.test/token",
+                "clientID": "mailer",
+                "scope": "smtp",
+                "clientSecret": {
+                  "secretRef": {
+                    "name": "smtp",
+                    "key": "value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.clientSecret.vaultKey",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 127,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "oauth2": {
+                "tokenURL": "https://login.example.test/token",
+                "clientID": "mailer",
+                "scope": "smtp",
+                "clientSecret": {
+                  "vaultKey": "smtp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.scope",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 1024,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "oauth2": {
+                "tokenURL": "https://login.example.test/token",
+                "clientID": "mailer",
+                "scope": "smtp",
+                "clientSecret": {
+                  "secretRef": {
+                    "name": "smtp",
+                    "key": "value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.tokenURL",
+      "type": "string",
+      "bounds": {
+        "minLength": 9,
+        "maxLength": 2048,
+        "pattern": "^https://[^\\s]+$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "oauth2": {
+                "tokenURL": "https://login.example.test/token",
+                "clientID": "mailer",
+                "scope": "smtp",
+                "clientSecret": {
+                  "secretRef": {
+                    "name": "smtp",
+                    "key": "value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.password.secretRef.key",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^[-._a-zA-Z0-9]+$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "password": {
+                "secretRef": {
+                  "name": "smtp",
+                  "key": "value"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.password.secretRef.name",
+      "type": "string",
+      "bounds": {
+        "maxLength": 253,
+        "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "password": {
+                "secretRef": {
+                  "name": "smtp",
+                  "key": "value"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.password.vaultKey",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 127,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "password": {
+                "vaultKey": "smtp"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.username",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 254,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test",
+            "authentication": {
+              "username": "mailer",
+              "password": {
+                "secretRef": {
+                  "name": "smtp",
+                  "key": "value"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.envelopeFrom",
+      "type": "string",
+      "bounds": {
+        "maxLength": 254
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.from",
+      "type": "string",
+      "bounds": {
+        "minLength": 3,
+        "maxLength": 254
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.fromName",
+      "type": "string",
+      "bounds": {
+        "maxLength": 128,
+        "pattern": "^[^\\x00-\\x1F\\x7F]*$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.host",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.replyTo",
+      "type": "string",
+      "bounds": {
+        "maxLength": 254
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.replyToName",
+      "type": "string",
+      "bounds": {
+        "maxLength": 128,
+        "pattern": "^[^\\x00-\\x1F\\x7F]*$"
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.tls",
+      "type": "string",
+      "bounds": {
+        "enum": [
+          "StartTLS",
+          "Implicit",
+          "None"
+        ]
+      },
+      "object": {
+        "spec": {
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "StartTLS",
+            "from": "noreply@example.test",
+            "fromName": "Example",
+            "replyTo": "help@example.test",
+            "replyToName": "Help",
+            "envelopeFrom": "bounce@example.test"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "status.managedIdentityProviders[].clientSecretRevision",
+      "type": "string",
+      "bounds": {
+        "maxLength": 512
+      },
+      "object": {
+        "spec": {},
+        "status": {
+          "smtpSecretRevision": "revision",
+          "managedIdentityProviders": [
+            {
+              "alias": "broker",
+              "clientSecretRevision": "revision"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "status.smtpSecretRevision",
+      "type": "string",
+      "bounds": {
+        "maxLength": 512
+      },
+      "object": {
+        "spec": {},
+        "status": {
+          "smtpSecretRevision": "revision",
+          "managedIdentityProviders": [
+            {
+              "alias": "broker",
+              "clientSecretRevision": "revision"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

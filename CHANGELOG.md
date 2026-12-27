@@ -1,8 +1,80 @@
 # Changelog
 
-## 1.2.5
+## 1.3.0
 
 <!-- release-notes:start -->
+### Release overview
+
+hankoShell Operator 1.3.0 stops rewriting unchanged Keycloak configuration,
+protects existing realms from accidental takeover, and adds realm email settings
+and the retirement of leftover roles and groups. It supports Keycloak 26.8.4 and
+the bounded-delegation extension 0.1.3.
+
+### Before you upgrade
+
+- Install the CRDs of this version first: Helm does not upgrade them.
+- A HankoRealm no longer takes over a Keycloak realm that already exists. It
+  reports `RealmNotOwned` until an administrator adds the
+  [adoption annotation](docs/existing-keycloak-adoption.md#realm-ownership).
+  Realms managed by an earlier version keep working. A HankoRealm restored from a
+  backup needs the annotation.
+- `helm upgrade` is refused when the new values drop a credential Secret that an
+  application still uses. Name an intended removal in `sensitiveWrites.revoked`.
+- The operator no longer updates the `hanko-api` Deployment. The API chart renders
+  the issuer registry from the validated HankoIssuer resources.
+
+### Realms
+
+- The operator compares a realm with its declaration and writes only what differs.
+  A converged fleet no longer fills the Keycloak admin event log.
+- `securityProfile.adminEventRetentionDays` sets how long Keycloak keeps admin
+  events. Setting it deletes older events permanently.
+- `spec.smtp` declares the [mail server of a realm](docs/applications.md#realm-email), with a
+  password or OAuth2. Credentials are references to a Secret or a Keycloak vault
+  entry, never values.
+- Keycloak hides stored credentials, so an identity-provider or mail secret changed
+  directly in Keycloak is not detected. The operator sends it again when the
+  referenced Secret changes.
+
+### Applications and credentials
+
+- `sensitiveWrites.applicationBindings` reserves a credential Secret for one
+  application. An application that is deleted and created again has a new UID:
+  update its binding.
+- A refused Secret write names the Secret and the operation instead of reporting an
+  identity-provider failure.
+- A projection whose namespace is gone no longer blocks its application. The
+  condition `SecretProjections` names the targets to check.
+
+### Organizations and cleanup
+
+- `spec.retire` of a HankoImport deletes
+  [leftover realm roles and groups](docs/existing-keycloak-adoption.md#retire-leftover-roles-and-groups)
+  once nothing uses them, with a dry run.
+- Deleting an organization or a resource server completes when its Keycloak client
+  no longer exists.
+- Unchanged organization positions are no longer rewritten, and API rate limits are
+  respected.
+
+### Security
+
+- Keycloak Admin API paths containing `.` or `..` segments are refused.
+
+### Bounded delegation
+
+- The reviewed extension 0.1.3 is accepted alongside 0.1.0-rc.2, 0.1.0, 0.1.1 and
+  0.1.2.
+
+### Dependencies
+
+- Keycloak 26.8.4 replaces 26.8.2 in the qualification matrix.
+- Refreshed reviewed Go dependencies.
+
+The documentation is shorter and organized by task.
+<!-- release-notes:end -->
+
+## 1.2.5
+
 ### Release overview
 
 hankoShell Operator 1.2.5 adds delegated OAuth consent for interactive OIDC applications.
@@ -34,7 +106,6 @@ provider access and rollback sequence.
 ### Dependencies
 
 - Go 1.27.5 and refreshed reviewed dependencies.
-<!-- release-notes:end -->
 
 ## 1.2.4
 
@@ -116,7 +187,7 @@ service accounts using client secrets.
 - Confirm access rights before delivering new or recovered credentials.
 
 Existing scope declarations now take effect. Review their intended access
-rights and the [upgrade guidance](docs/service-account-oauth-scopes.md) before
+rights and the [upgrade guidance](docs/applications.md#service-account-oauth-scopes) before
 upgrading. Tokens already issued keep their rights until they expire.
 
 ## 1.2.0
@@ -203,8 +274,8 @@ this patch does not change their schema or enable lifecycle operations.
 - Align documentation with the public release and the 17-resource API inventory.
 
 See the [standalone chart guide](charts/hankoshell-operator/README.md),
-[API scope](docs/api-support.md), [support window](docs/support-window.md) and
-[qualification](docs/qualification.md). Historical endurance results retain their
+[API scope](docs/operations.md#upgrade-and-rollback), [support window](docs/secure-deployment.md#upgrade-and-rollback) and
+[qualification](docs/README.md). Historical endurance results retain their
 recorded revisions; the patch has its own final-image qualification.
 
 ## 1.0.0
@@ -245,5 +316,5 @@ Advanced lifecycle operations, portable restore, the second
 provider and connected integrations retain their documented limitations.
 
 See [remaining work](https://github.com/Alien6-Studio/hankoshell-operator/milestone/11),
-[API scope](docs/api-support.md), [support window](docs/support-window.md) and
-[qualification](docs/qualification.md).
+[API scope](docs/operations.md#upgrade-and-rollback), [support window](docs/secure-deployment.md#upgrade-and-rollback) and
+[qualification](docs/README.md).

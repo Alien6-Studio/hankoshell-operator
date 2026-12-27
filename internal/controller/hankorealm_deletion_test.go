@@ -52,7 +52,8 @@ func realmDeletionFixture(t *testing.T) (*api.HankoRealm, client.Client) {
 	}
 	now := metav1.Now()
 	realm := &api.HankoRealm{ObjectMeta: metav1.ObjectMeta{Name: "acme", Namespace: "auth", UID: "realm-owner", Generation: 3,
-		DeletionTimestamp: &now, Finalizers: []string{realmFinalizerName}}}
+		DeletionTimestamp: &now, Finalizers: []string{realmFinalizerName}},
+		Status: api.HankoRealmStatus{KeycloakRealmID: "realm-id"}}
 	return realm, fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.HankoRealm{}).WithObjects(realm).Build()
 }
 

@@ -154,7 +154,20 @@ type Preconditions struct {
 // status, events or logs. The provider HTTP client still enforces byte budgets.
 type providerError struct{ cause error }
 
-func (e providerError) Error() string { return "IAM provider operation failed" }
+// publicError marks a failure whose whole message is authored by the operator.
+// Implementations must never include a remote response or a credential.
+type publicError interface {
+	error
+	PublicMessage() string
+}
+
+func (e providerError) Error() string {
+	var local publicError
+	if errors.As(e.cause, &local) {
+		return local.PublicMessage()
+	}
+	return "IAM provider operation failed"
+}
 func (e providerError) Unwrap() error { return e.cause }
 func SafeError(err error) error {
 	if err == nil {

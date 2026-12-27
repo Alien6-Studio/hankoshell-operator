@@ -161,6 +161,8 @@ func (fixture *clientLifecycleFixture) serveHTTP(w http.ResponseWriter, request 
 	case request.Method == http.MethodPost && request.URL.Path == "/admin/realms":
 		fixture.decode(request, &fixture.createdRealm)
 		w.WriteHeader(http.StatusCreated)
+	case request.Method == http.MethodGet && request.URL.Path == "/admin/realms/master":
+		_ = json.NewEncoder(w).Encode(Realm{ID: "master-uuid", RealmName: "master", Enabled: true})
 	case request.Method == http.MethodPut && request.URL.Path == "/admin/realms/master":
 		fixture.decode(request, &fixture.hardenedMaster)
 		w.WriteHeader(http.StatusNoContent)

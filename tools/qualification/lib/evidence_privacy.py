@@ -5,42 +5,34 @@ regex repeatedly can backtrack quadratically on long attacker-controlled runs.
 These functions recognize credential-shaped text; they never validate a token.
 """
 
-from collections import deque
 import re
 
-_PART = re.compile(r"[\w-]+|\.")
+_RUN = re.compile(r"[\w-]+(?:\.[\w-]+)*")
+
+
+def _header_start(component, json_header):
+    """Return where a credential header starts in a component, or None."""
+    if not json_header:
+        return 0 if len(component) >= 12 else None
+    marker = component.find("eyJ")
+    return marker if 0 <= marker < len(component) - 3 else None
 
 
 def jwt_spans(text, *, json_header=True):
     """Yield nonoverlapping candidate spans with linear input traversal.
 
-The usual evidence guard finds eyJ inside the header component, as its previous
-unanchored detector did. Diagnostic redaction may also mask any header of at
-least twelve characters, including non-JSON headers. Unicode word characters
-remain conservatively eligible; genuine JWTs use the narrower ASCII alphabet.
-"""
-    components = deque(maxlen=3)
-    previous_end, after_component = 0, False
-    for part in _PART.finditer(text):
-        if part.start() != previous_end:
-            components.clear()
-            after_component = False
-        value = part.group()
-        if value == ".":
-            if not after_component:
-                components.clear()
-            after_component = False
-        else:
-            if after_component:
-                components.clear()
-            marker = value.find("eyJ") if json_header else 0
-            eligible = marker >= 0 and (marker + 3 < len(value) if json_header else len(value) >= 12)
-            components.append((part.start() + max(marker, 0), part.end(), eligible))
-            if len(components) == 3 and components[0][2]:
-                yield components[0][0], components[-1][1]
-                components.clear()
-            after_component = True
-        previous_end = part.end()
+    A header may start inside its component. Diagnostic redaction may also mask
+    any header of at least twelve characters, including non-JSON headers.
+    """
+    for run in _RUN.finditer(text):
+        components, offset, index = run.group().split("."), run.start(), 0
+        while index + 2 < len(components):
+            header = _header_start(components[index], json_header)
+            size = 1 if header is None else 3
+            length = sum(len(part) + 1 for part in components[index:index + size])
+            if header is not None:
+                yield offset + header, offset + length - 1
+            offset, index = offset + length, index + size
 
 
 def contains_jwt(text):

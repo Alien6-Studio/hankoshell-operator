@@ -252,6 +252,10 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &status) && status.Code == http.StatusNotFound
 }
 
+// ErrClientNotFound reports that a successful lookup returned no client. It is
+// distinct from a refused or failed lookup, which proves nothing.
+var ErrClientNotFound = errors.New("client does not exist")
+
 // IsForbidden reports whether err came from a Keycloak 403 response.
 func IsForbidden(err error) bool {
 	if err == nil {
@@ -287,6 +291,10 @@ type RealmSpec struct {
 	LoginTheme  string
 	EmailTheme  *string
 	Enabled     bool
+	// OwnerUID identifies the declaring resource. It is stored on the realm.
+	OwnerUID string
+	// SMTP is nil when the mail server is not managed.
+	SMTP *SMTPServer
 
 	// Security profile fields (applied via UpdateRealm)
 	BruteForceProtected   bool
@@ -315,6 +323,7 @@ type RealmSpec struct {
 	EventsEnabled             *bool
 	AdminEventsEnabled        *bool
 	AuditRetentionDays        *int
+	AdminEventRetentionDays   *int
 	AuditExportEnabled        *bool
 	AdminConsoleExposure      string
 	IDPBrokerRequireSignature *bool
@@ -366,8 +375,8 @@ func createRealmPayload(spec RealmSpec) map[string]any {
 	if spec.EmailTheme != nil {
 		payload["emailTheme"] = *spec.EmailTheme
 	}
-	if spec.FrontendURL != "" {
-		payload["attributes"] = map[string]string{"frontendUrl": spec.FrontendURL}
+	if attributes := managedRealmAttributes(spec); len(attributes) > 0 {
+		payload["attributes"] = attributes
 	}
 	applyRealmBruteForce(payload, spec)
 	if spec.PasswordPolicy != "" {
@@ -378,35 +387,12 @@ func createRealmPayload(spec RealmSpec) map[string]any {
 	return payload
 }
 
-// UpdateRealm applies spec settings to an existing realm via PUT.
-// Only non-zero values are included in the payload to avoid overwriting
-// Keycloak defaults for fields not managed by the operator.
+// UpdateRealm corrects the managed settings of an existing realm. The realm is
+// read first and written only when a managed field differs. Unset optional
+// fields stay unmanaged so Keycloak defaults are never overwritten.
 func (c *Client) UpdateRealm(ctx context.Context, realmID string, spec RealmSpec) error {
-	payload, err := c.updateRealmPayload(ctx, realmID, spec)
-	if err != nil {
+	if err := c.writeRealmOnDrift(ctx, adminRealmsPath+realmID, updateRealmPayload(spec), spec.smtpSecretApplied()); err != nil {
 		return err
-	}
-	b, _ := json.Marshal(payload)
-	tok, err := c.bearerToken(ctx)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
-		c.baseURL+adminRealmsPath+realmID, strings.NewReader(string(b)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set(authorizationHeader, bearerPrefix+tok)
-	req.Header.Set(contentTypeHeader, jsonMediaType)
-	req.Header.Set(forwardedProtoHeader, httpsScheme)
-	resp, err := c.do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return &StatusError{Code: resp.StatusCode}
 	}
 	if spec.MFAPolicy != "" {
 		return c.setRequiredActionDefault(ctx, realmID, "CONFIGURE_TOTP", spec.MFAPolicy == "required")
@@ -441,7 +427,7 @@ func (c *Client) LogoutAllRealmSessions(ctx context.Context, realm string) error
 	return &StatusError{Code: resp.StatusCode}
 }
 
-func (c *Client) updateRealmPayload(ctx context.Context, realmID string, spec RealmSpec) (map[string]any, error) {
+func updateRealmPayload(spec RealmSpec) map[string]any {
 	payload := map[string]any{
 		"displayName":          spec.DisplayName,
 		"loginTheme":           spec.LoginTheme,
@@ -455,15 +441,14 @@ func (c *Client) updateRealmPayload(ctx context.Context, realmID string, spec Re
 		// Offline session idle timeout (30 days) — set on update to survive realm recreation.
 		"offlineSessionIdleTimeout": 2592000,
 	}
+	if spec.SMTP != nil {
+		payload[smtpServerField] = spec.SMTP.representation()
+	}
 
 	if spec.EmailTheme != nil {
 		payload["emailTheme"] = *spec.EmailTheme
 	}
-	attributes, err := c.realmFrontendAttributes(ctx, realmID, spec.FrontendURL)
-	if err != nil {
-		return nil, err
-	}
-	if attributes != nil {
+	if attributes := managedRealmAttributes(spec); len(attributes) > 0 {
 		payload["attributes"] = attributes
 	}
 	applyRealmBruteForce(payload, spec)
@@ -473,23 +458,25 @@ func (c *Client) updateRealmPayload(ctx context.Context, realmID string, spec Re
 	}
 	applyOptionalRealmBooleans(payload, spec)
 	applyRealmMFA(payload, spec)
-	return payload, nil
+	return payload
 }
 
-func (c *Client) realmFrontendAttributes(ctx context.Context, realmID, frontendURL string) (map[string]string, error) {
-	if frontendURL == "" {
-		return nil, nil
+// RealmOwnerAttribute records the UID of the HankoRealm that manages a realm.
+const RealmOwnerAttribute = "hanko.sh/realm-owner-uid"
+
+// managedRealmAttributes lists only the realm attributes the operator declares.
+func managedRealmAttributes(spec RealmSpec) map[string]string {
+	attributes := map[string]string{}
+	if spec.FrontendURL != "" {
+		attributes["frontendUrl"] = spec.FrontendURL
 	}
-	current, err := c.GetRealm(ctx, realmID)
-	if err != nil {
-		return nil, fmt.Errorf("read realm before security update: %w", err)
+	if spec.OwnerUID != "" {
+		attributes[RealmOwnerAttribute] = spec.OwnerUID
 	}
-	attributes := make(map[string]string, len(current.Attributes)+1)
-	for key, value := range current.Attributes {
-		attributes[key] = value
+	if spec.AdminEventRetentionDays != nil {
+		attributes["adminEventsExpiration"] = strconv.Itoa(*spec.AdminEventRetentionDays * 24 * 60 * 60)
 	}
-	attributes["frontendUrl"] = frontendURL
-	return attributes, nil
+	return attributes
 }
 
 func applyRealmBruteForce(payload map[string]any, spec RealmSpec) {
@@ -717,7 +704,7 @@ func (c *Client) GetClientRoleClosure(ctx context.Context, realm, clientID, role
 		return nil, err
 	}
 	if uuid == "" {
-		return nil, fmt.Errorf("client %q not found in realm %q", clientID, realm)
+		return nil, fmt.Errorf("%w: "+clientNotFoundFormat, ErrClientNotFound, clientID, realm)
 	}
 	var root RealmRole
 	rolePath := adminRealmsPath + realm + clientsPath + uuid + rolesPath + "/" + url.PathEscape(roleName)
@@ -1062,6 +1049,25 @@ func (c *Client) ClientExists(ctx context.Context, realm, clientID string) (bool
 		if cl.ClientID == clientID {
 			return true, nil
 		}
+	}
+	return false, nil
+}
+
+// ClientAbsent reports whether the client with this provider UUID is proven
+// gone. Only a 404 is a proof: a refusal or an unavailable provider is an error.
+func (c *Client) ClientAbsent(ctx context.Context, realm, uuid string) (bool, error) {
+	if strings.TrimSpace(uuid) == "" {
+		return false, errors.New("client UUID is required to prove absence")
+	}
+	var current struct {
+		ID string `json:"id"`
+	}
+	err := c.get(ctx, applicationPath(realm, uuid), &current)
+	if IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lookup client by UUID in realm %q: %w", realm, err)
 	}
 	return false, nil
 }
@@ -1484,7 +1490,12 @@ func (c *Client) syncClientAttributes(ctx context.Context, realm, clientID, owne
 		}
 	}
 	delete(payload, "secret")
-	payload["attributes"] = nextClientAttributes(payload, attrs)
+	current, _ := payload["attributes"].(map[string]any)
+	next := nextClientAttributes(payload, attrs)
+	if clientAttributesConverged(current, next) {
+		return nil
+	}
+	payload["attributes"] = next
 
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -1639,10 +1650,6 @@ func joinURIs(uris []string) string {
 // The master realm controls all admin API access and must never be left at defaults.
 // Instance reconciliation calls this only with spec.hardenMasterRealm enabled.
 func (c *Client) HardenMasterRealm(ctx context.Context) error {
-	tok, err := c.bearerToken(ctx)
-	if err != nil {
-		return err
-	}
 	payload := map[string]any{
 		"bruteForceProtected":          true,
 		"failureFactor":                3,
@@ -1656,35 +1663,16 @@ func (c *Client) HardenMasterRealm(ctx context.Context) error {
 		"revokeRefreshToken":           true,
 		"refreshTokenMaxReuse":         0,
 	}
-	b, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
-		c.baseURL+"/admin/realms/master", strings.NewReader(string(b)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set(authorizationHeader, bearerPrefix+tok)
-	req.Header.Set(contentTypeHeader, jsonMediaType)
-	req.Header.Set(forwardedProtoHeader, httpsScheme)
-	resp, err := c.do(req)
-	if err != nil {
+	if err := c.writeOnDrift(ctx, "/admin/realms/master", payload); err != nil {
 		return fmt.Errorf("harden master realm: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return &StatusError{Code: resp.StatusCode}
 	}
 	return nil
 }
 
 // ConfigureRealmEvents enables Keycloak's native event log for the given realm,
 // capturing security-relevant events (login failures, password changes, etc.).
-// This is idempotent and called on every HankoRealm reconcile cycle after UpdateRealm.
+// It runs on every HankoRealm reconcile cycle and writes only on a difference.
 func (c *Client) ConfigureRealmEvents(ctx context.Context, realm string, spec RealmSpec) error {
-	tok, err := c.bearerToken(ctx)
-	if err != nil {
-		return err
-	}
 	eventsEnabled := true
 	if spec.EventsEnabled != nil {
 		eventsEnabled = *spec.EventsEnabled
@@ -1708,10 +1696,10 @@ func (c *Client) ConfigureRealmEvents(ctx context.Context, realm string, spec Re
 	payload := map[string]any{
 		"eventsEnabled":      eventsEnabled,
 		"adminEventsEnabled": adminEventsEnabled,
-		// Admin events have no built-in expiration in Keycloak (eventsExpiration
-		// below only prunes login/user events), so full request/response bodies
-		// per event would accumulate unbounded. Keep the audit trail (who/what/when)
-		// without the heavy payload.
+		// eventsExpiration below only prunes user events. Admin events expire
+		// through the adminEventsExpiration realm attribute, which UpdateRealm
+		// manages when a retention is declared. Keep the audit trail
+		// (who/what/when) without the request bodies.
 		"adminEventsDetailsEnabled": false,
 		"eventsExpiration":          retentionSeconds,
 		"eventsListeners":           listeners,
@@ -1733,24 +1721,8 @@ func (c *Client) ConfigureRealmEvents(ctx context.Context, realm string, spec Re
 			"IDENTITY_PROVIDER_LOGIN", "IDENTITY_PROVIDER_LOGIN_ERROR",
 		},
 	}
-	b, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
-		c.baseURL+adminRealmsPath+realm+"/events/config",
-		strings.NewReader(string(b)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set(authorizationHeader, bearerPrefix+tok)
-	req.Header.Set(contentTypeHeader, jsonMediaType)
-	req.Header.Set(forwardedProtoHeader, httpsScheme)
-	resp, err := c.do(req)
-	if err != nil {
+	if err := c.writeOnDrift(ctx, adminRealmsPath+realm+"/events/config", payload); err != nil {
 		return fmt.Errorf("configure realm events %q: %w", realm, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return &StatusError{Code: resp.StatusCode}
 	}
 	return nil
 }

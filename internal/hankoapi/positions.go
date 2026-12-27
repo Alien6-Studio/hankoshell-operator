@@ -10,13 +10,21 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Alien6-Studio/hankoshell-operator/internal/httpsecurity"
 )
 
-const maxResponseBytes = 1 << 20
+const (
+	maxResponseBytes = 1 << 20
+	// positionListWindow lets the organizations of one realm, reconciled in the
+	// same burst, share a single list. It stays below the reconcile interval so
+	// that every periodic reconcile still observes drift.
+	positionListWindow = 15 * time.Second
+)
 
 // PositionSpec is the API projection of one HankoOrganization node.
 type PositionSpec struct {
@@ -27,8 +35,29 @@ type PositionSpec struct {
 }
 
 type position struct {
-	ID      string `json:"id"`
-	GroupID string `json:"group_id"`
+	ID       string   `json:"id"`
+	Title    string   `json:"title"`
+	ParentID string   `json:"parent_id"`
+	GroupID  string   `json:"group_id"`
+	RoleIDs  []string `json:"role_ids"`
+}
+
+// matches reports whether the position already carries the declared state.
+// Roles are a set: neither their order nor a repetition is drift.
+func (p position) matches(spec PositionSpec) bool {
+	return p.Title == spec.Title && p.ParentID == spec.ParentID && p.GroupID == spec.GroupID &&
+		slices.Equal(roleSet(p.RoleIDs), roleSet(spec.RoleIDs))
+}
+
+func roleSet(roles []string) []string {
+	sorted := slices.Clone(roles)
+	slices.Sort(sorted)
+	return slices.Compact(sorted)
+}
+
+type positionList struct {
+	positions []position
+	readAt    time.Time
 }
 
 // PositionClient converges operator-owned nodes into the hankoShell API model used
@@ -37,6 +66,11 @@ type PositionClient struct {
 	baseURL    string
 	adminToken string
 	httpClient *http.Client
+	now        func() time.Time
+
+	mu             sync.Mutex
+	lists          map[string]positionList
+	throttledUntil time.Time
 }
 
 // NewPositionClient validates the cluster-local API endpoint and credential.
@@ -51,7 +85,10 @@ func NewPositionClient(rawURL, adminToken string, httpClient *http.Client) (*Pos
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Second}
 	}
-	return &PositionClient{baseURL: baseURL, adminToken: strings.TrimSpace(adminToken), httpClient: httpClient}, nil
+	return &PositionClient{
+		baseURL: baseURL, adminToken: strings.TrimSpace(adminToken), httpClient: httpClient,
+		now: time.Now, lists: map[string]positionList{},
+	}, nil
 }
 
 // RequireHTTPS secures the enterprise projector before it is used.
@@ -68,40 +105,72 @@ func (c *PositionClient) RequireHTTPS() error {
 }
 
 // EnsurePosition adopts the unique position already bound to groupID or
-// creates it, then replaces its writable state. This makes CRD reconciliation
-// idempotent across operator restarts and adoption of pre-existing UI data.
+// creates it, and writes only when its state differs from the declaration. This
+// makes CRD reconciliation idempotent across operator restarts and adoption of
+// pre-existing UI data.
 func (c *PositionClient) EnsurePosition(ctx context.Context, realm string, spec PositionSpec) (string, error) {
 	if c == nil {
 		return "", ErrProjectorUnavailable
 	}
-	positions, err := c.list(ctx, realm)
+	// Reads and writes are serialized so that a shared list never hides a
+	// position that another organization is creating.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	matched, shared, err := c.find(ctx, realm, spec.GroupID, false)
 	if err != nil {
 		return "", err
 	}
-	var matched string
-	for _, candidate := range positions {
-		if candidate.GroupID != spec.GroupID {
-			continue
-		}
-		if matched != "" {
-			return "", fmt.Errorf("multiple Hanko positions are bound to group %q", spec.GroupID)
-		}
-		matched = candidate.ID
-	}
-	if matched == "" {
-		var created position
-		if err := c.request(ctx, http.MethodPost, collectionPath(realm), spec, &created, http.StatusCreated); err != nil {
+	if shared && (matched == nil || !matched.matches(spec)) {
+		// Never write from a list that may be out of date.
+		if matched, _, err = c.find(ctx, realm, spec.GroupID, true); err != nil {
 			return "", err
 		}
-		if created.ID == "" {
-			return "", fmt.Errorf("hanko position create response has no id")
-		}
-		return created.ID, nil
 	}
-	if err := c.request(ctx, http.MethodPatch, itemPath(realm, matched), spec, nil, http.StatusNoContent); err != nil {
+	if matched == nil {
+		return c.create(ctx, realm, spec)
+	}
+	if matched.matches(spec) {
+		return matched.ID, nil
+	}
+	delete(c.lists, realm)
+	if err := c.request(ctx, http.MethodPatch, itemPath(realm, matched.ID), spec, nil, http.StatusNoContent); err != nil {
 		return "", err
 	}
-	return matched, nil
+	return matched.ID, nil
+}
+
+func (c *PositionClient) create(ctx context.Context, realm string, spec PositionSpec) (string, error) {
+	delete(c.lists, realm)
+	var created position
+	if err := c.request(ctx, http.MethodPost, collectionPath(realm), spec, &created, http.StatusCreated); err != nil {
+		return "", err
+	}
+	if created.ID == "" {
+		return "", fmt.Errorf("hanko position create response has no id")
+	}
+	return created.ID, nil
+}
+
+// find returns the only position bound to groupID, or nil, and whether it comes
+// from a list that was read earlier.
+func (c *PositionClient) find(ctx context.Context, realm, groupID string, fresh bool) (*position, bool, error) {
+	positions, shared, err := c.list(ctx, realm, fresh)
+	if err != nil {
+		return nil, false, err
+	}
+	var matched *position
+	for i := range positions {
+		if positions[i].GroupID != groupID {
+			continue
+		}
+		if matched != nil {
+			// The duplicate may already be resolved: read again next time.
+			delete(c.lists, realm)
+			return nil, false, fmt.Errorf("multiple Hanko positions are bound to group %q", groupID)
+		}
+		matched = &positions[i]
+	}
+	return matched, shared, nil
 }
 
 // DeletePosition removes a previously projected position. A missing position
@@ -113,20 +182,32 @@ func (c *PositionClient) DeletePosition(ctx context.Context, realm, positionID s
 	if positionID == "" {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.lists, realm)
 	return c.request(ctx, http.MethodDelete, itemPath(realm, positionID), nil, nil, http.StatusNoContent, http.StatusNotFound)
 }
 
-func (c *PositionClient) list(ctx context.Context, realm string) ([]position, error) {
+func (c *PositionClient) list(ctx context.Context, realm string, fresh bool) ([]position, bool, error) {
+	if known, ok := c.lists[realm]; ok && !fresh && c.now().Sub(known.readAt) < positionListWindow {
+		return known.positions, true, nil
+	}
+	delete(c.lists, realm)
 	var response struct {
 		Positions []position `json:"positions"`
 	}
 	if err := c.request(ctx, http.MethodGet, collectionPath(realm), nil, &response, http.StatusOK); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return response.Positions, nil
+	c.lists[realm] = positionList{positions: response.Positions, readAt: c.now()}
+	return response.Positions, false, nil
 }
 
 func (c *PositionClient) request(ctx context.Context, method, path string, body, output any, expected ...int) error {
+	// Once the API has asked to wait, no organization insists before the delay.
+	if wait := c.throttledUntil.Sub(c.now()); wait > 0 {
+		return &StatusError{Code: http.StatusTooManyRequests, RetryAfter: wait}
+	}
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -150,7 +231,11 @@ func (c *PositionClient) request(ctx context.Context, method, path string, body,
 	}
 	defer func() { _ = response.Body.Close() }()
 	if !hasStatus(expected, response.StatusCode) {
-		return fmt.Errorf("hanko position projection returned status %d", response.StatusCode)
+		status := newStatusError(response, c.now())
+		if status.RetryAfter > 0 {
+			c.throttledUntil = c.now().Add(status.RetryAfter)
+		}
+		return status
 	}
 	if output == nil || response.StatusCode == http.StatusNoContent || response.StatusCode == http.StatusNotFound {
 		return nil
