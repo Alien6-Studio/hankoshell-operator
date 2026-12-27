@@ -202,6 +202,10 @@ class System:
         attributes["allowedProtocolMapperTypesForClientAdministrators"] = ",".join(OPERATOR_MAPPER_TYPES)
         self.api("PUT", "/admin/realms/" + realm, {"attributes": attributes})
 
+    def adoption(self, realm):
+        # The operator only manages a realm it did not create when told its exact provider ID.
+        return {"hanko.sh/adopt-keycloak-realm-id": self.api("GET", "/admin/realms/" + realm)["id"]}
+
     def authorization_cleaned(self, client_id):
         # This fixture has no unowned authorization objects. Complete cleanup
         # disables Authorization Services; Keycloak then returns 404 for the
@@ -455,7 +459,8 @@ class System:
         # existing organization-writer profile. The two-version suite qualifies
         # authorization separately with manage-clients + view-users only.
         self.apply_approved({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm",
-                    "metadata": {"name": realm, "namespace": namespace}, "spec": {"roles": [{"name": "reader"}]}},
+                    "metadata": {"name": realm, "namespace": namespace, "annotations": self.adoption(realm)},
+                    "spec": {"roles": [{"name": "reader"}]}},
                    {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication",
                     "metadata": {"name": "organization-api", "namespace": namespace},
                     "spec": {"realmRef": realm, "clientID": "system-organization-api", "type": "m2m"}})
@@ -1429,7 +1434,8 @@ class System:
     def reconcile(self):
         self.reject_wrong_ca()
         self.api("POST", "/admin/realms/managed/clients", {"clientId": "unmanaged", "enabled": True, "publicClient": True})
-        self.apply_approved({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm", "metadata": {"name": "managed", "namespace": "auth"},
+        self.apply_approved({"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoRealm",
+                    "metadata": {"name": "managed", "namespace": "auth", "annotations": self.adoption("managed")},
                     "spec": {"displayName": "System qualification", "roles": [{"name": "reader"}]}},
                    {"apiVersion": "hanko.sh/v1alpha1", "kind": "HankoApplication", "metadata": {"name": "app", "namespace": "auth"},
                     "spec": {"realmRef": "managed", "clientID": "system-app", "type": "web", "redirectURIs": ["https://app.example/callback"],
