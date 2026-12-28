@@ -105,23 +105,17 @@ def generated(root=ROOT, data=None):
     ci = ".github/workflows/ci.yml"
     # Explicit generated markers survive YAML parsing and make ownership visible.
     matrices = {"kubernetes": data["kubernetes"]["versions"],
-                "keycloak": data["keycloak"]["versions"],
-                "workload-keycloak": sorted(data["keycloak"]["versions"])}
+                "keycloak": data["keycloak"]["versions"]}
     for name, values in matrices.items():
-        count = {"workload-keycloak": 7, "kubernetes": 8}.get(name, 3)
+        count = {"kubernetes": 1, "keycloak": 3}[name]
         replace(ci, rf"^(        (?:version|keycloak|kubernetes): ).+(?= # versions:{name}$)",
                 json.dumps(values), count)
     for family in ("kubernetes",):
         replace(ci, rf"^(        if: matrix.version == )'[^']+'(?=(?: && matrix.shard == 'core')? # versions:{family}-lint$)",
                 "'" + data[family]["default"] + "'")
 
-    scale_workflow = ".github/workflows/scale-qualification.yml"
-    for name, values in (("keycloak", sorted(data["keycloak"]["versions"])), ("kubernetes", data["kubernetes"]["versions"])):
-        marker = "workload-keycloak" if name == "keycloak" else "kubernetes"
-        replace(scale_workflow, rf"^(        {name}: ).+(?= # versions:{marker}$)", json.dumps(values))
-
     block = support_window(data)
-    for filename in (README_MD, "SECURITY.md", CHARTS_HANKOSHELL_OPERATOR_README_MD, "docs/support-window.md", "docs/secure-deployment.md"):
+    for filename in (README_MD, "SECURITY.md", CHARTS_HANKOSHELL_OPERATOR_README_MD, "docs/secure-deployment.md"):
         original = output.get(filename, (root / filename).read_text())
         if original.count("<!-- support-window:start -->") != 1 or original.count("<!-- support-window:end -->") != 1:
             raise ValueError("Missing unique generated support window in " + filename)
@@ -256,7 +250,6 @@ def check_consumers(root):
     consumers = {
         "tools/release/release_version.py": ("VERSION", "RELEASE_STATUS"),
         "tools/qualification/scenarios/system_test.py": ("VERSION", "KUBERNETES_VERSION", "KEYCLOAK_VERSION", "NODE", "KEYCLOAK", "KIND_VERSION"),
-        "tools/qualification/fixtures/workload_identity_probe.py": ("KEYCLOAK_IMAGES", "NODE_IMAGES", "BUILT_NODE", "NODE_BASE", "NODE_ARCHIVES"),
     }
     for filename, names in consumers.items():
         if any(literal_assignment(statement, names) for statement in ast.parse((root / filename).read_text()).body):

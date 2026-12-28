@@ -319,6 +319,13 @@
     },
     {
       "kind": "HankoImport",
+      "path": "status.retirements[].retiredAt",
+      "limits": {
+        "maxLength": 64
+      }
+    },
+    {
+      "kind": "HankoImport",
       "path": "status.completedAt",
       "limits": {
         "maxLength": 64

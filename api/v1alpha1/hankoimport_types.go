@@ -23,6 +23,7 @@ type HankoImport struct {
 }
 
 // HankoImportSpec defines the desired state of an import operation.
+// +kubebuilder:validation:XValidation:rule="!has(self.retire) || size(self.retire) == 0 || !has(self.realms) || size(self.realms) == 0",message="retire is a separate operation and cannot be combined with realms"
 type HankoImportSpec struct {
 	// SourceRef is the name of the HankoKeycloakInstance to import from.
 	// +kubebuilder:validation:Required
@@ -49,8 +50,82 @@ type HankoImportSpec struct {
 	// +kubebuilder:default=true
 	IncludeIdentityProviders *bool `json:"includeIdentityProviders,omitempty"`
 
-	// DryRun generates the import report without applying any CRDs.
+	// DryRun generates the import report without applying any CRDs. With retire,
+	// it reports what would be deleted and what blocks it, without deleting.
 	DryRun bool `json:"dryRun,omitempty"`
+
+	// Retire deletes named realm roles and groups left behind in Keycloak, once
+	// nothing uses or declares them. An operation with retire imports nothing.
+	// Provider state the operator did not create is otherwise always kept.
+	// +listType=map
+	// +listMapKey=realm
+	// +kubebuilder:validation:MaxItems=8
+	Retire []RealmRetirement `json:"retire,omitempty"`
+}
+
+// RealmRetirement names the leftover objects to delete from one realm.
+// +kubebuilder:validation:XValidation:rule="(has(self.realmRoles) && size(self.realmRoles) > 0) || (has(self.groups) && size(self.groups) > 0)",message="name at least one realm role or group"
+type RealmRetirement struct {
+	// Realm is the Keycloak realm name. The master realm is always refused.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._-]*$`
+	Realm string `json:"realm"`
+
+	// RealmRoles lists the exact names of the realm roles to delete.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=255
+	// +kubebuilder:validation:items:Pattern=`^[^\x00-\x1F\x7F]+$`
+	RealmRoles []string `json:"realmRoles,omitempty"`
+
+	// Groups lists the full paths of the groups to delete, such as /team/legacy.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=2
+	// +kubebuilder:validation:items:MaxLength=1024
+	// +kubebuilder:validation:items:Pattern=`^(/[^\x00-\x1F\x7F/]+)+$`
+	Groups []string `json:"groups,omitempty"`
+}
+
+// RetirementStatus reports one named object of a retirement operation.
+type RetirementStatus struct {
+	// Realm is the Keycloak realm name.
+	// +kubebuilder:validation:MaxLength=255
+	Realm string `json:"realm"`
+
+	// Kind is RealmRole or Group.
+	// +kubebuilder:validation:Enum=RealmRole;Group
+	Kind string `json:"kind"`
+
+	// Name is the role name or the group path.
+	// +kubebuilder:validation:MaxLength=1024
+	Name string `json:"name"`
+
+	// State is Eligible (dry run only), Blocked, Retired or Absent.
+	// +kubebuilder:validation:Enum=Eligible;Blocked;Retired;Absent
+	State string `json:"state"`
+
+	// Reason is a stable code explaining a Blocked state.
+	// +kubebuilder:validation:MaxLength=64
+	Reason string `json:"reason,omitempty"`
+
+	// Message explains what to do, without naming any user.
+	// +kubebuilder:validation:MaxLength=512
+	Message string `json:"message,omitempty"`
+
+	// Holders counts what still uses the object, up to 100.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	Holders int `json:"holders,omitempty"`
+
+	// HoldersTruncated is true when there are more than 100 holders.
+	HoldersTruncated bool `json:"holdersTruncated,omitempty"`
+
+	// RetiredAt is when this operation deleted the object.
+	RetiredAt *metav1.Time `json:"retiredAt,omitempty"`
 }
 
 // HankoImportStatus describes the observed state of the import operation.
@@ -70,6 +145,13 @@ type HankoImportStatus struct {
 	// +listMapKey=code
 	// +kubebuilder:validation:MaxItems=32
 	Findings []AuthorizationFinding `json:"findings,omitempty"`
+	// Retirements reports every object named by spec.retire.
+	// +listType=map
+	// +listMapKey=realm
+	// +listMapKey=kind
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=256
+	Retirements []RetirementStatus `json:"retirements,omitempty"`
 	// Phase: Pending | Scanning | Applying | Done | Failed
 	// +kubebuilder:validation:Enum=Pending;Scanning;Applying;Done;Failed
 	Phase string `json:"phase,omitempty"`

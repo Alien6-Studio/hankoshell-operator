@@ -146,3 +146,23 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- $names | uniq | sortAlpha | toJson -}}
 {{- end -}}
+
+{{/* Secrets reserved for one application: "namespace/name" to HankoApplication UID. */}}
+{{- define "hanko-operator.sensitiveWriteBindings" -}}
+{{- $result := dict -}}
+{{- $names := "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" -}}
+{{- range $binding := .Values.sensitiveWrites.applicationBindings -}}
+{{- $uid := required "sensitiveWrites.applicationBindings requires applicationUID" $binding.applicationUID -}}
+{{- if not (regexMatch "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" $uid) }}{{ fail "sensitiveWrites.applicationBindings requires an exact application UID" }}{{ end -}}
+{{- $namespace := $binding.namespace | default $.Release.Namespace -}}
+{{- if not $binding.secrets }}{{ fail "sensitiveWrites.applicationBindings requires exact Secret names" }}{{ end -}}
+{{- range $name := $binding.secrets -}}
+{{- if not (regexMatch $names $name) }}{{ fail "sensitiveWrites.applicationBindings requires exact Secret names" }}{{ end -}}
+{{- $target := printf "%s/%s" $namespace $name -}}
+{{- if hasKey $result $target }}{{ fail (printf "sensitiveWrites.applicationBindings reserves %s twice" $target) }}{{ end -}}
+{{- $_ := set $result $target $uid -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (len $result) 4096 }}{{ fail "sensitiveWrites.applicationBindings exceeds the 4096-name budget" }}{{ end -}}
+{{- $result | toJson -}}
+{{- end -}}

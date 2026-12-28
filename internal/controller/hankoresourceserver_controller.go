@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -210,32 +211,81 @@ func (r *HankoResourceServerReconciler) reconcileResourceServerDeletion(ctx cont
 	owned := managedObjectsFromStatus(resourceServer.Status)
 	var app hankoshv1alpha1.HankoApplication
 	if err := r.authorityReader().Get(ctx, client.ObjectKey{Namespace: resourceServer.Namespace, Name: resourceServer.Spec.ApplicationRef}, &app); err != nil {
+		if apierrors.IsNotFound(err) && r.resourceServerClientAbsent(ctx, resourceServer) {
+			return ctrl.Result{}, r.releaseResourceServer(ctx, resourceServer)
+		}
 		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupConflict", err)
 	}
-	if app.UID == "" || app.Spec.RealmRef != resourceServer.Spec.RealmRef || r.protectedBackingApplication(resourceServer, &app, nil) {
+	if !r.cleanupApplicationAllowed(resourceServer, &app) {
 		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupConflict", keycloak.ErrAuthorizationCleanupConflict)
 	}
 	model.ApplicationRef, model.ApplicationUID = app.Spec.ClientID, string(app.UID)
 	if r.Pool != nil {
-		kc := kcForObject(r.Pool, resourceServer.Namespace, resourceServer.Labels)
-		current, err := kc.GetApplication(ctx, resourceServer.Spec.RealmRef, app.Spec.ClientID)
-		if err != nil || app.Spec.RealmRef != resourceServer.Spec.RealmRef || current == nil || r.protectedBackingApplication(resourceServer, &app, kc) || !keycloak.ApplicationOwned(current, string(app.UID)) {
-			return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupConflict", keycloak.ErrAuthorizationCleanupConflict)
+		clientID, err := r.cleanupClient(ctx, resourceServer, &app)
+		if err != nil {
+			return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, "CleanupConflict", err)
 		}
-		owned.ResourceServerID = current.ID
+		if clientID == "" {
+			return ctrl.Result{}, r.releaseResourceServer(ctx, resourceServer)
+		}
+		owned.ResourceServerID = clientID
 	}
 	if err := driver.DeleteOwned(ctx, model, owned, string(resourceServer.UID)); err != nil {
-		reason := "CleanupFailed"
-		if errors.Is(err, keycloak.ErrAuthorizationCleanupConflict) {
-			reason = "CleanupConflict"
-		}
-		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, reason, err)
+		return ctrl.Result{RequeueAfter: requeueOnError}, r.statusError(ctx, resourceServer, cleanupFailureReason(err), err)
 	}
+	return ctrl.Result{}, r.releaseResourceServer(ctx, resourceServer)
+}
+
+// cleanupApplicationAllowed rejects an application that cannot back the cleanup.
+func (r *HankoResourceServerReconciler) cleanupApplicationAllowed(resourceServer *hankoshv1alpha1.HankoResourceServer, app *hankoshv1alpha1.HankoApplication) bool {
+	return app.UID != "" && app.Spec.RealmRef == resourceServer.Spec.RealmRef && !r.protectedBackingApplication(resourceServer, app, nil)
+}
+
+// cleanupClient returns the owned client whose authorization objects can be
+// removed, or an empty UUID when nothing is left to clean.
+func (r *HankoResourceServerReconciler) cleanupClient(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer, app *hankoshv1alpha1.HankoApplication) (string, error) {
+	kc := kcForObject(r.Pool, resourceServer.Namespace, resourceServer.Labels)
+	current, err := kc.GetApplication(ctx, resourceServer.Spec.RealmRef, app.Spec.ClientID)
+	if err == nil && current == nil && r.nothingLeftToClean(ctx, resourceServer) {
+		return "", nil
+	}
+	if err != nil || current == nil || current.ID == "" || r.protectedBackingApplication(resourceServer, app, kc) || !keycloak.ApplicationOwned(current, string(app.UID)) {
+		return "", keycloak.ErrAuthorizationCleanupConflict
+	}
+	return current.ID, nil
+}
+
+func cleanupFailureReason(err error) string {
+	if errors.Is(err, keycloak.ErrAuthorizationCleanupConflict) {
+		return "CleanupConflict"
+	}
+	return "CleanupFailed"
+}
+
+// nothingLeftToClean holds when no client was ever recorded, or when the
+// recorded one is proven gone.
+func (r *HankoResourceServerReconciler) nothingLeftToClean(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer) bool {
+	return resourceServer.Status.ProviderResourceServerID == "" || r.resourceServerClientAbsent(ctx, resourceServer)
+}
+
+func (r *HankoResourceServerReconciler) releaseResourceServer(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer) error {
 	controllerutil.RemoveFinalizer(resourceServer, resourceServerFinalizerName)
 	if err := r.Update(ctx, resourceServer); err != nil {
-		return ctrl.Result{}, fmt.Errorf("remove resource-server finalizer: %w", err)
+		return fmt.Errorf("remove resource-server finalizer: %w", err)
 	}
-	return ctrl.Result{}, nil
+	return nil
+}
+
+// resourceServerClientAbsent proves that the client this resource server was
+// applied to is gone. Keycloak removes authorization objects with their client,
+// so nothing is left to clean. Without a recorded UUID there is no proof.
+func (r *HankoResourceServerReconciler) resourceServerClientAbsent(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer) bool {
+	if r.Pool == nil || resourceServer.Status.ProviderResourceServerID == "" {
+		return false
+	}
+	absent, err := kcForObject(r.Pool, resourceServer.Namespace, resourceServer.Labels).
+		ClientAbsent(ctx, resourceServer.Spec.RealmRef, resourceServer.Status.ProviderResourceServerID)
+	return err == nil && absent
 }
 
 func (r *HankoResourceServerReconciler) observeResourceServer(ctx context.Context, resourceServer *hankoshv1alpha1.HankoResourceServer, driver authorization.Driver, plan authorization.Plan) (ctrl.Result, error) {

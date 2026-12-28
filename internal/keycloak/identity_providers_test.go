@@ -66,6 +66,62 @@ func TestEnsureIdentityProviderIsIdempotentAndCorrectsDeclaredDrift(t *testing.T
 	}
 }
 
+// Keycloak never returns a stored secret, so only the caller can tell whether
+// the declared one was already applied.
+func TestEnsureIdentityProviderWritesAMaskedSecretOnlyWhenItChanged(t *testing.T) {
+	const mask = "**********"
+	stored := keycloak.IdentityProvider{}
+	updates, written := 0, ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/realms/master/protocol/openid-connect/token":
+			_, _ = w.Write([]byte(`{"access_token":"token","expires_in":60}`))
+		case r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode([]keycloak.IdentityProvider{stored})
+		case r.Method == http.MethodPut:
+			if err := json.NewDecoder(r.Body).Decode(&stored); err != nil {
+				t.Errorf("decode update: %v", err)
+			}
+			updates++
+			written = stored.Config["clientSecret"]
+			stored.Config["clientSecret"] = mask
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := keycloak.New(server.URL, "client", "secret", keycloak.WithInsecureHTTP())
+	desired := func(secret string, applied bool) keycloak.IdentityProvider {
+		return keycloak.IdentityProvider{Alias: "entra", ProviderID: "oidc", Enabled: true, SecretApplied: applied,
+			Config: map[string]string{"clientId": "hanko", "clientSecret": secret}}
+	}
+	stored = desired(mask, false)
+	steps := []struct {
+		name    string
+		desired keycloak.IdentityProvider
+		drift   bool
+		updates int
+		written string
+	}{
+		{name: "never applied", desired: desired("first", false), updates: 1, written: "first"},
+		{name: "already applied", desired: desired("first", true), updates: 1, written: "first"},
+		{name: "rotated", desired: desired("second", false), updates: 2, written: "second"},
+		{name: "drift keeps the secret", desired: desired("second", true), drift: true, updates: 3, written: "second"},
+	}
+	for _, step := range steps {
+		if step.drift {
+			stored.Config["clientId"] = "drifted"
+		}
+		if _, err := client.EnsureIdentityProvider(context.Background(), "alien6", step.desired); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if updates != step.updates || written != step.written || stored.Config["clientId"] != "hanko" {
+			t.Fatalf("%s: updates=%d want %d, secret matches=%t, clientId=%q", step.name, updates, step.updates, written == step.written, stored.Config["clientId"])
+		}
+	}
+}
+
 func TestDeleteIdentityProviderAcceptsMissingProvider(t *testing.T) {
 	var paths []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

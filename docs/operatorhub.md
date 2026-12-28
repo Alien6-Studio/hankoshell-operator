@@ -1,10 +1,5 @@
 # OperatorHub installation
 
-OperatorHub accepted **1.2.0** in the [upstream contribution](https://github.com/k8s-operatorhub/community-operators/pull/9782).
-**1.2.3**, with service-account realm roles and the installation approval wait,
-was accepted in [community-operators#9835](https://github.com/k8s-operatorhub/community-operators/pull/9835)
-on 2026-11-09; it supersedes the 1.2.1 submission and replaces 1.2.0 in the alpha channel.
-The **1.2.4** catalogue update, which qualifies Keycloak 26.8.2, is being prepared.
 See the [OperatorHub listing](https://operatorhub.io/operator/hankoshell-operator)
 for the version currently available.
 
@@ -76,22 +71,3 @@ Removing the Subscription and CSV retains custom resources and provider objects.
 Do not delete CRDs to uninstall the operator: doing so deletes their Kubernetes
 objects. Resolve finalizers while a compatible operator is still running. Remove
 administrator preparation resources separately when no installation uses them.
-
-## Maintain the bundle
-
-Generate from a clean source checkout matching the qualified image:
-
-```sh
-python3 -m tools.bootstrap.install operator_sdk --directory .tools/bin/olm
-make olm-bundle IMAGE=ghcr.io/alien6-studio/hankoshell-operator@sha256:IMAGE_DIGEST \
-  OPERATOR_SDK=.tools/bin/olm/operator-sdk OLM_OUTPUT=dist/olm-bundle
-```
-
-Generation takes deployment, RBAC and CRDs from `helm template`; no second
-handwritten installation is maintained. Site values are rejected in public
-bundles. For subsequent catalog versions, pass `REPLACES` with the preceding CSV.
-The output has the community repository's `manifests`, `metadata` and `tests`
-layout. Submit it under `operators/hankoshell-operator/VERSION` in
-[community-operators](https://github.com/k8s-operatorhub/community-operators)
-with a signed-off commit, after final-image installation and replacement tests.
-Catalog acceptance and the public listing are separate upstream steps.

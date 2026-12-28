@@ -1,0 +1,74 @@
+{{- /* Refuse an upgrade whose values revoke a credential Secret that existing resources still use. */ -}}
+{{- /* Renders nothing. Without a cluster (template, lint, OLM bundle) there is nothing to compare. */ -}}
+{{- $granted := dict -}}
+{{- range $name := include "hanko-operator.sensitiveWriteNames" (dict "root" . "kind" "secrets") | fromJsonArray -}}
+{{- $_ := set $granted (printf "%s/%s" $.Release.Namespace $name) true -}}
+{{- end -}}
+{{- range $grant := .Values.sensitiveWrites.projections -}}
+{{- range $name := $grant.secrets -}}
+{{- $_ := set $granted (printf "%s/%s" $grant.namespace $name) true -}}
+{{- end -}}
+{{- end -}}
+{{- $bindings := include "hanko-operator.sensitiveWriteBindings" . | fromJson -}}
+{{- range $target, $_ := $bindings -}}
+{{- if not (hasKey $granted $target) -}}
+{{- fail (printf "sensitiveWrites.applicationBindings names %s, which neither sensitiveWrites.secrets nor sensitiveWrites.projections grants" $target) -}}
+{{- end -}}
+{{- end -}}
+{{- $revoked := dict -}}
+{{- range $target := .Values.sensitiveWrites.revoked -}}
+{{- if hasKey $granted $target -}}
+{{- fail (printf "sensitiveWrites both grants and revokes %s" $target) -}}
+{{- end -}}
+{{- $_ := set $revoked $target true -}}
+{{- end -}}
+{{- $missing := list -}}
+{{- $rebound := list -}}
+{{- if .Capabilities.APIVersions.Has "hanko.sh/v1alpha1/HankoApplication" -}}
+{{- range $app := (lookup "hanko.sh/v1alpha1" "HankoApplication" .Release.Namespace "").items -}}
+{{- if ne (dig "spec" "mode" "" $app) "Observe" -}}
+{{- $used := list -}}
+{{- with dig "status" "clientSecret" "secretRef" "name" "" $app -}}
+{{- $used = append $used (printf "%s/%s" $app.metadata.namespace .) -}}
+{{- end -}}
+{{- range $projection := dig "status" "managedClientSecretProjections" list $app -}}
+{{- $used = append $used (printf "%s/%s" $projection.namespace $projection.name) -}}
+{{- end -}}
+{{- $delivered := dict -}}
+{{- range $binding := dig "status" "runtimeBindings" list $app -}}
+{{- $_ := set $delivered $binding.name true -}}
+{{- end -}}
+{{- range $binding := dig "spec" "runtimeBindings" list $app -}}
+{{- if and $binding.credentials (hasKey $delivered $binding.name) -}}
+{{- $used = append $used (printf "%s/%s" $binding.workload.namespace $binding.credentials.secretRef) -}}
+{{- end -}}
+{{- end -}}
+{{- range $target := $used -}}
+{{- if and (not (hasKey $granted $target)) (not (hasKey $revoked $target)) -}}
+{{- $missing = append $missing (printf "%s (HankoApplication %s)" $target $app.metadata.name) -}}
+{{- end -}}
+{{- if and (hasKey $bindings $target) (ne (get $bindings $target) $app.metadata.uid) -}}
+{{- $rebound = append $rebound (printf "%s (HankoApplication %s has UID %s)" $target $app.metadata.name $app.metadata.uid) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if .Capabilities.APIVersions.Has "hanko.sh/v1alpha1/HankoServiceAccount" -}}
+{{- range $account := (lookup "hanko.sh/v1alpha1" "HankoServiceAccount" .Release.Namespace "").items -}}
+{{- if ne (dig "spec" "mode" "" $account) "Observe" -}}
+{{- with dig "status" "secretRef" "secretRef" "name" "" $account -}}
+{{- $target := printf "%s/%s" $account.metadata.namespace . -}}
+{{- if and (not (hasKey $granted $target)) (not (hasKey $revoked $target)) -}}
+{{- $missing = append $missing (printf "%s (HankoServiceAccount %s)" $target $account.metadata.name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $missing -}}
+{{- fail (printf "these values revoke credential Secrets still in use: %s. Add them to sensitiveWrites.secrets or sensitiveWrites.projections, or list them in sensitiveWrites.revoked to revoke them on purpose" (join ", " ($missing | uniq | sortAlpha))) -}}
+{{- end -}}
+{{- if $rebound -}}
+{{- fail (printf "sensitiveWrites.applicationBindings reserves Secrets for another application than the one using them: %s" (join ", " ($rebound | uniq | sortAlpha))) -}}
+{{- end -}}

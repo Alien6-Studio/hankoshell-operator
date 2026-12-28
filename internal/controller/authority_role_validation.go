@@ -97,7 +97,7 @@ func validateEffectiveAuthorityRoleReference(ctx context.Context, kc *keycloak.C
 	} else {
 		closure, err = kc.GetClientRoleClosure(ctx, targetRealm, reference.clientID, reference.role)
 	}
-	if err != nil && reference.allowMissing && keycloak.IsNotFound(err) {
+	if reference.allowMissing && (keycloak.IsNotFound(err) || errors.Is(err, keycloak.ErrClientNotFound)) {
 		return nil
 	}
 	if err != nil {
@@ -208,6 +208,11 @@ func validateOrganizationEffectiveAuthorityRoles(ctx context.Context, org *hanko
 		for _, role := range clientRoles.Roles {
 			references = append(references, clientAuthorityRoleReference(clientRoles.Client, role))
 		}
+	}
+	// A role that no longer exists grants nothing. It must not hold a deletion:
+	// the effective roles of the group itself are still inspected before cleanup.
+	for index := range references {
+		references[index].allowMissing = !org.DeletionTimestamp.IsZero()
 	}
 	return validateEffectiveAuthorityRoleReferences(ctx, kc, protectedRealm, org.Spec.RealmRef,
 		fmt.Sprintf("HankoOrganization %q", org.Name), references)

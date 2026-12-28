@@ -20,6 +20,7 @@ func TestFeatureEligibilityAcrossUpgradeBoundaries(t *testing.T) {
 		{"26.8.1", true, true, true},
 		// Synthetic future versions exercise eligibility, not native qualification.
 		{"26.8.2", true, true, true},
+		{"26.8.4", true, true, true},
 		{"26.9.0", true, true, true},
 		{"26.10.0", true, true, true},
 		{"25.0.0", false, false, false},

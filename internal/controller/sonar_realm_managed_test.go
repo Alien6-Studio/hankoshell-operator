@@ -54,6 +54,8 @@ func (fixture *managedRealmAPIFixture) serveHTTP(w http.ResponseWriter, request 
 	case request.Method == http.MethodPut && request.URL.Path == "/admin/realms/acme/authentication/required-actions/CONFIGURE_TOTP":
 		fixture.decode(request, &fixture.requiredAction)
 		w.WriteHeader(http.StatusNoContent)
+	case request.Method == http.MethodGet && request.URL.Path == "/admin/realms/acme/events/config":
+		_ = json.NewEncoder(w).Encode(map[string]any{"eventsEnabled": false})
 	case request.Method == http.MethodPut && request.URL.Path == "/admin/realms/acme/events/config":
 		fixture.decode(request, &fixture.eventsPayload)
 		w.WriteHeader(http.StatusNoContent)
@@ -113,6 +115,7 @@ func TestManagedRealmReconcileAppliesSecurityBaselineEndToEnd(t *testing.T) {
 				IDPBrokerRequireSignature: &requireSignature, IDPBrokerTrustEmail: &disabled,
 			},
 		},
+		Status: hankoshv1alpha1.HankoRealmStatus{KeycloakRealmID: "realm-uuid"},
 	}
 	scheme := controllerTestScheme(t)
 	k8sClient := controllerTestClient(scheme, realm)
@@ -182,6 +185,7 @@ func TestManagedRealmDeletionRemovesOnlyValidatedRealmResources(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "acme", Namespace: "test", Finalizers: []string{realmFinalizerName}, DeletionTimestamp: &now,
 		},
+		Status: hankoshv1alpha1.HankoRealmStatus{KeycloakRealmID: "realm-uuid"},
 	}
 	scheme := controllerTestScheme(t)
 	k8sClient := controllerTestClient(scheme, realm)

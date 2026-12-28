@@ -59,8 +59,9 @@ spec:
             description: HankoImportSpec defines the desired state of an import operation.
             properties:
               dryRun:
-                description: DryRun generates the import report without applying any
-                  CRDs.
+                description: |-
+                  DryRun generates the import report without applying any CRDs. With retire,
+                  it reports what would be deleted and what blocks it, without deleting.
                 type: boolean
               includeClients:
                 default: true
@@ -86,6 +87,56 @@ spec:
                   type: string
                 maxItems: 16
                 type: array
+              retire:
+                description: |-
+                  Retire deletes named realm roles and groups left behind in Keycloak, once
+                  nothing uses or declares them. An operation with retire imports nothing.
+                  Provider state the operator did not create is otherwise always kept.
+                items:
+                  description: RealmRetirement names the leftover objects to delete
+                    from one realm.
+                  properties:
+                    groups:
+                      description: Groups lists the full paths of the groups to delete,
+                        such as /team/legacy.
+                      items:
+                        maxLength: 1024
+                        minLength: 2
+                        pattern: ^(/[^\x00-\x1F\x7F/]+)+$
+                        type: string
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-type: set
+                    realm:
+                      description: Realm is the Keycloak realm name. The master realm
+                        is always refused.
+                      maxLength: 255
+                      minLength: 1
+                      pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+                      type: string
+                    realmRoles:
+                      description: RealmRoles lists the exact names of the realm roles
+                        to delete.
+                      items:
+                        maxLength: 255
+                        minLength: 1
+                        pattern: ^[^\x00-\x1F\x7F]+$
+                        type: string
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-type: set
+                  required:
+                  - realm
+                  type: object
+                  x-kubernetes-validations:
+                  - message: name at least one realm role or group
+                    rule: (has(self.realmRoles) && size(self.realmRoles) > 0) || (has(self.groups)
+                      && size(self.groups) > 0)
+                maxItems: 8
+                type: array
+                x-kubernetes-list-map-keys:
+                - realm
+                x-kubernetes-list-type: map
               sourceRef:
                 description: SourceRef is the name of the HankoKeycloakInstance to
                   import from.
@@ -96,6 +147,11 @@ spec:
             required:
             - sourceRef
             type: object
+            x-kubernetes-validations:
+            - message: retire is a separate operation and cannot be combined with
+                realms
+              rule: '!has(self.retire) || size(self.retire) == 0 || !has(self.realms)
+                || size(self.realms) == 0'
           status:
             description: HankoImportStatus describes the observed state of the import
               operation.
@@ -418,6 +474,72 @@ spec:
                 - Done
                 - Failed
                 type: string
+              retirements:
+                description: Retirements reports every object named by spec.retire.
+                items:
+                  description: RetirementStatus reports one named object of a retirement
+                    operation.
+                  properties:
+                    holders:
+                      description: Holders counts what still uses the object, up to
+                        100.
+                      maximum: 100
+                      minimum: 0
+                      type: integer
+                    holdersTruncated:
+                      description: HoldersTruncated is true when there are more than
+                        100 holders.
+                      type: boolean
+                    kind:
+                      description: Kind is RealmRole or Group.
+                      enum:
+                      - RealmRole
+                      - Group
+                      type: string
+                    message:
+                      description: Message explains what to do, without naming any
+                        user.
+                      maxLength: 512
+                      type: string
+                    name:
+                      description: Name is the role name or the group path.
+                      maxLength: 1024
+                      type: string
+                    realm:
+                      description: Realm is the Keycloak realm name.
+                      maxLength: 255
+                      type: string
+                    reason:
+                      description: Reason is a stable code explaining a Blocked state.
+                      maxLength: 64
+                      type: string
+                    retiredAt:
+                      maxLength: 64
+                      description: RetiredAt is when this operation deleted the object.
+                      format: date-time
+                      type: string
+                    state:
+                      description: State is Eligible (dry run only), Blocked, Retired
+                        or Absent.
+                      enum:
+                      - Eligible
+                      - Blocked
+                      - Retired
+                      - Absent
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  - realm
+                  - state
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - realm
+                - kind
+                - name
+                x-kubernetes-list-type: map
               skipped:
                 description: Skipped holds counts of resources that were not imported
                   (dry-run or already exist).

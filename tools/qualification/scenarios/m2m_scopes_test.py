@@ -1,17 +1,97 @@
 """Upgrade the pinned public operator, then qualify native M2M API access."""
 import argparse
 import base64
+import copy
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 from urllib.request import urlopen
 
-from tools.qualification.scenarios import system_test as system, cross_version_installed_test as historical
+import yaml
+
+from tools.qualification.lib.sensitive_write_probe import probe as sensitive_write_probe
+from tools.qualification.scenarios import system_test as system
 from tools.qualification.scenarios import service_account_scopes_installed as scopes
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+class PredecessorSystem(system.System):
+    """Installs the published predecessor from its own chart."""
+
+    def install(self):
+        service = self.get("service", "kubernetes", "default")["spec"]["clusterIP"]
+        endpoints = self.get("endpoints", "kubernetes", "default")["subsets"][0]["addresses"]
+        values = {"fullnameOverride": "system-operator", "image": {"repository": self.registry + "/hankoshell-operator", "digest": self.args.digest},
+                  "resources": {"limits": {"cpu": "1", "memory": "256Mi"}},
+                  "keycloak": {"url": "https://keycloak.auth.svc:8443", "credentialsSecret": "operator-credentials", "caSecret": "operator-ca"},
+                  "networkPolicy": {"kubernetesAPIServiceCIDRs": [service + "/32"],
+                                    "kubernetesAPIEndpointCIDRs": [item["ip"] + "/32" for item in endpoints]}}
+        if getattr(self, "workload_grants", None):
+            values["workloadBinding"] = {"grants": self.workload_grants}
+        values.update(getattr(self, "install_values", {}))
+        values["sensitiveWrites"] = {kind: sorted(set(values.get("sensitiveWrites", {}).get(kind, [])) | names)
+                                    for kind, names in self.sensitive_write_names.items()} | {"projections": values.get("sensitiveWrites", {}).get("projections", [])}
+        file = self.private / "values.yaml"
+        file.write_text(yaml.safe_dump(values))
+        system.run([self.args.helm, "install", "system", self.chart_path, "--namespace", "auth",
+             "--kubeconfig", self.config, "--values", file, "--wait", "--timeout", "180s"])
+        self.sensitive_write_values = file
+        pod = json.loads(self.kubectl("get", "pods", "-n", "auth", "-l", "app.kubernetes.io/instance=system", "-o", "json"))["items"][0]
+        container = pod["spec"]["containers"][0]
+        if container["image"] != self.registry + "/hankoshell-operator@" + self.args.digest:
+            raise ValueError("Installed image is not the scanned graph")
+        self.sensitive_write_checks = sensitive_write_probe(self)
+        if hasattr(self, "record"):
+            for label, passed in self.sensitive_write_checks.items():
+                self.record("sensitive_writes_" + label, passed)
+        if (pod["spec"]["securityContext"]["runAsNonRoot"] is not True or container["securityContext"]["readOnlyRootFilesystem"] is not True
+                or (("--metrics-bind-address=0" in container["args"]) != (not values.get("metrics", {}).get("enabled", False)))):
+            raise ValueError("Installed chart hardening/metrics contract differs")
+        for namespace, expected in (("auth", "yes"), ("other", "no")):
+            result = self.kubectl("auth", "can-i", "get", "secrets", "-n", namespace, "--as", "system:serviceaccount:auth:system-operator") if expected == "yes" else subprocess.run(
+                [str(self.args.kubectl), "--kubeconfig", str(self.config), "auth", "can-i", "get", "secrets", "-n", namespace,
+                 "--as", "system:serviceaccount:auth:system-operator"], capture_output=True, timeout=30).stdout.decode().strip()
+            if result != expected:
+                raise ValueError("Operator Kubernetes namespace boundary differs")
+
+    def refresh_sensitive_grants(self, values):
+        """Replay the predecessor's own chart grants, never candidate RBAC."""
+        self.sensitive_write_values.write_text(yaml.safe_dump(values))
+        manifest = system.run([self.args.helm, "template", "system", self.chart_path, "--namespace", "auth",
+            "--kube-version", self.args.kubernetes_version, "--values", self.sensitive_write_values])
+        grants = [doc for doc in yaml.safe_load_all(manifest) if doc and
+            (doc["kind"] in ("Role", "RoleBinding") and doc["metadata"]["name"] in ("system-operator", "system-operator-sensitive-projections") or
+             doc["kind"] == "ValidatingAdmissionPolicy" and "-sensitive-" in doc["metadata"]["name"])]
+        if not any(doc["kind"] == "Role" and doc["metadata"]["name"] == "system-operator" for doc in grants) or sum(doc["kind"] == "ValidatingAdmissionPolicy" for doc in grants) != 2:
+            raise ValueError("Authentic predecessor chart cannot provide the declared sensitive-write boundary")
+        self.kubectl("apply", "-f", "-", input=yaml.safe_dump_all(grants).encode())
+
+
+def transition(fixture, chart, digest, deployments):
+    for namespace, name, release, _ in deployments:
+        fixture.kubectl("scale", "deployment/" + name, "-n", namespace, "--replicas=0")
+        system.wait("previous manager stopped", lambda namespace=namespace, release=release: not json.loads(
+            fixture.kubectl("get", "pods", "-n", namespace, "-l", "app.kubernetes.io/instance=" + release, "-o", "json"))["items"], seconds=120)
+    crds = system.run([fixture.args.helm, "show", "crds", chart])
+    if not list(yaml.safe_load_all(crds)):
+        raise ValueError("Historical or candidate chart has no CRDs")
+    fixture.kubectl("apply", "-f", "-", input=crds.encode())
+    for namespace, name, release, values in deployments:
+        values = copy.deepcopy(values)
+        values["image"] = {"repository": fixture.registry + "/hankoshell-operator", "digest": digest, "tag": ""}
+        values["replicaCount"] = 1
+        config = fixture.private / (namespace + "-transition.yaml")
+        config.write_text(yaml.safe_dump(values))
+        system.run([fixture.args.helm, "upgrade", release, chart, "--namespace", namespace,
+                    "--kubeconfig", fixture.config, "--values", config, "--wait", "--timeout", "180s"])
+        fixture.kubectl("rollout", "status", "deployment/" + name, "-n", namespace, "--timeout=180s")
+        pods = json.loads(fixture.kubectl("get", "pods", "-n", namespace, "-l", "app.kubernetes.io/instance=" + release, "-o", "json"))["items"]
+        if not pods or any(container["image"] != fixture.registry + "/hankoshell-operator@" + digest for pod in pods for container in pod["spec"]["containers"]):
+            raise ValueError("Transition did not install the selected immutable image")
 
 
 def retained(fixture, name):
@@ -47,7 +127,7 @@ def qualify(args, predecessor):
     candidate = args.digest
     old_digest = predecessor["image"].split("@", 1)[1]
     with tempfile.TemporaryDirectory(prefix="hanko-m2m-scopes-private-") as directory:
-        fixture = historical.HistoricalSystem(args, Path(directory))
+        fixture = PredecessorSystem(args, Path(directory))
         try:
             fixture.create_cluster()
             system.run([args.oras, "cp", predecessor["image"], "--to-plain-http", fixture.registry + "/hankoshell-operator:predecessor"])
@@ -74,9 +154,10 @@ def qualify(args, predecessor):
             reconciled = {name: fixture.get("hankoserviceaccount", name).get("status", {}).get("lastReconciled") for name in before}
             if scopes.READ in {s["name"] for s in before["scope-reader"]["defaults"]}:
                 raise ValueError("Predecessor did not reproduce the missing scope behavior")
-            values = json.loads(system.run([args.helm, "get", "values", "system", "-n", "auth", "--kubeconfig", fixture.config, "-o", "json"]))
+            # Every grant approved so far: the chart refuses to revoke a credential Secret still in use.
+            values = yaml.safe_load(fixture.sensitive_write_values.read_text())
             args.digest, fixture.chart_path = candidate, ROOT / "charts/hankoshell-operator"
-            historical.transition(fixture, fixture.chart_path, candidate, [("auth", "system-operator", "system", values)])
+            transition(fixture, fixture.chart_path, candidate, [("auth", "system-operator", "system", values)])
             for name in before:
                 upgraded_retained(fixture, name, before[name], reconciled[name])
             if scopes.READ not in {s["name"] for s in retained(fixture, "scope-reader")["defaults"]}:

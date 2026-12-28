@@ -72,6 +72,47 @@ func fixtureGet(f *keycloakFixture, ctx context.Context, k8s client.Client, obje
 	}
 }
 
+// approveFixtureRealm records the review of a realm that already exists in
+// Keycloak, by naming its immutable identifier on the resource.
+func approveFixtureRealm(f *keycloakFixture, object client.Object) {
+	f.t.Helper()
+	var provider struct {
+		ID string `json:"id"`
+	}
+	f.admin(http.MethodGet, "/admin/realms/"+object.GetName(), nil, &provider)
+	if provider.ID == "" {
+		f.t.Fatal("existing realm has no provider identifier")
+	}
+	annotations := object.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations["hanko.sh/adopt-keycloak-realm-id"] = provider.ID
+	object.SetAnnotations(annotations)
+}
+
+// assertUnownedRealmRefused proves that an existing realm is left unchanged
+// until its review is recorded, then refreshes the resource.
+func assertUnownedRealmRefused(f *keycloakFixture, ctx context.Context, k8s client.Client, r fixtureReconciler, realm *hanko.HankoRealm) {
+	f.t.Helper()
+	path := "/admin/realms/" + realm.Name
+	var before, after map[string]any
+	f.admin(http.MethodGet, path, nil, &before)
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(realm)})
+	if err != nil && !strings.Contains(err.Error(), "not owned") {
+		f.requireNoError(err)
+	}
+	f.admin(http.MethodGet, path, nil, &after)
+	fixtureEqual(f.t, "unowned realm", after, before)
+	fixtureGet(f, ctx, k8s, realm)
+	for _, condition := range realm.Status.Conditions {
+		if condition.Reason == "RealmNotOwned" && condition.Status == metav1.ConditionFalse {
+			return
+		}
+	}
+	f.t.Fatal("an existing realm was not refused as unowned")
+}
+
 func fixtureSecretValue(secret *corev1.Secret) string {
 	if value := secret.Data["client_secret"]; len(value) != 0 {
 		return string(value)
@@ -216,6 +257,9 @@ func TestRealKeycloakCompatibility(t *testing.T) {
 	}}
 	f.requireNoError(k8s.Create(ctx, profile))
 	f.requireNoError(k8s.Create(ctx, realm))
+	assertUnownedRealmRefused(f, ctx, k8s, rr, realm)
+	approveFixtureRealm(f, realm)
+	f.requireNoError(k8s.Update(ctx, realm))
 	fixtureReconcile(f, ctx, rr, realm)
 	fixtureGet(f, ctx, k8s, realm)
 	fixtureEqual(t, "realm phase", realm.Status.Phase, "Ready")

@@ -23,7 +23,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": false,
           "statusReason": ""
@@ -31,7 +31,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "identity_domain_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -57,7 +57,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": false,
           "statusReason": ""
@@ -65,7 +65,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "iam_profile_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -95,7 +95,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -103,7 +103,7 @@
         "authentik": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -133,7 +133,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -141,7 +141,7 @@
         "authentik": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -168,7 +168,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -176,7 +176,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "machine_identity_requires_user",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -208,7 +208,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -216,7 +216,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "protocol_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -242,7 +242,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -250,7 +250,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "realm_roles_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -279,7 +279,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -287,7 +287,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "composite_roles_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -316,7 +316,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": false,
           "statusReason": ""
@@ -324,7 +324,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "organization_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -380,7 +380,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -388,7 +388,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "resource_server_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -413,7 +413,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": false,
           "statusReason": ""
@@ -421,7 +421,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "service_account_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -457,7 +457,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": false,
           "statusReason": ""
@@ -465,7 +465,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "workload_federation_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -533,7 +533,7 @@
         "keycloak": {
           "classification": "unsupported",
           "reason": "bounded_delegation_unsupported",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "DelegationUnsupported"
@@ -541,7 +541,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "bounded_delegation_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"
@@ -573,7 +573,7 @@
         "keycloak": {
           "classification": "lossless",
           "reason": "",
-          "evidence": "docs/architecture/provider-boundaries.md",
+          "evidence": "internal/keycloak",
           "phase": "Ready",
           "planEvidence": true,
           "statusReason": ""
@@ -581,7 +581,7 @@
         "authentik": {
           "classification": "unsupported",
           "reason": "native_extension_unsupported",
-          "evidence": "docs/architecture/second-provider.md",
+          "evidence": "internal/authentik",
           "phase": "Error",
           "planEvidence": false,
           "statusReason": "ExperimentalUnsupported"

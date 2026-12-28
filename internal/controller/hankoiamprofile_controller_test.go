@@ -157,7 +157,7 @@ func TestNamedIAMProfileSecurityAppliesToIdentityProvider(t *testing.T) {
 		IDPBrokerTrustEmail:       &trustEmail,
 	}
 
-	provider, err := reconciler.identityProviderForRealmWithSecurity(context.Background(), realm, security, hankoshv1alpha1.RealmIdentityProvider{
+	provider, _, err := reconciler.identityProviderForRealmWithSecurity(context.Background(), realm, security, hankoshv1alpha1.RealmIdentityProvider{
 		Alias: "entra", ProviderID: "oidc", TrustEmail: boolPointer(true), Config: map[string]string{"validateSignature": "false"},
 	})
 	if err != nil {

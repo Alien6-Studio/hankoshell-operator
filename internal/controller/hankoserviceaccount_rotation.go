@@ -221,7 +221,13 @@ func (r *HankoServiceAccountReconciler) rotateServiceAccountOutput(ctx context.C
 		secret.Annotations = map[string]string{}
 	}
 	secret.Annotations[saRotationOutputKey] = j.RequestID
-	_ = r.Patch(ctx, secret, patch)
+	// An ambiguous response is settled by the read-back that follows. A refusal
+	// is definitive: name it instead of reporting an unconfirmed output.
+	if err := secretWriteError("update", secret, r.Patch(ctx, secret, patch)); err != nil {
+		if _, denied := deniedSecretAccess(err); denied {
+			return err
+		}
+	}
 	return nil
 }
 

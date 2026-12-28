@@ -51,10 +51,10 @@ func checkWorkloadTrustAdmission(t *testing.T, ctx context.Context, kube client.
 	}{
 		{"26.7.5", false, true}, {"26.7.6", false, true},
 		{"26.8.0", true, true}, {"26.8.1", true, true},
-		{"26.8.2", true, true}, {"26.10.0", true, true},
+		{"26.8.4", true, true}, {"26.10.0", true, true},
 		{"26.7.5", true, false}, {"26.7.10", true, false},
 		{"26.7.4", false, false}, {"26.0.0", false, false},
-		{"27.0.0", true, false}, {"26.8.2-rc.1", false, false},
+		{"27.0.0", true, false}, {"26.8.4-rc.1", false, false},
 		{"26.08.1", false, false}, {"26.8.01", false, false},
 		{"26.8", false, false}, {"", false, false},
 	} {

@@ -766,7 +766,7 @@ func applyWorkloadStatusEvidence(t *api.HankoWorkloadTrust, s *workloadSnapshot,
 		t.Status.DependentInventoryHash = s.plan.References().DependenciesHash
 		t.Status.Dependents = &s.dependentCounts
 	}
-	t.Status.CapabilityEvidence = api.IAMCapabilityEvidence{Source: "adapter-and-real-qualification", QualificationWindow: "26.7.5,26.8.2"}
+	t.Status.CapabilityEvidence = api.IAMCapabilityEvidence{Source: "adapter-and-real-qualification", QualificationWindow: "26.7.5,26.8.4"}
 	t.Status.Capabilities = &api.WorkloadTrustCapabilities{KubernetesWorkloadIdentity: true, FederatedClientAuthentication: true, ShortLivedClientAssertion: true, IssuerDiscoveryOverride: workloadtrust.SupportsDiscoveryOverride(s.plan.Intent().QualifiedVersion)}
 	if s.provider != nil {
 		applyWorkloadProviderStatus(t, s)

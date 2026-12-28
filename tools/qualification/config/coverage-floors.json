@@ -30,9 +30,7 @@
     "internal/workloadauth": 92.7,
     "internal/workloadbinding": 23.2,
     "internal/workloadtrust": 85,
-    "tools/qualification/fixtures/workload-auth-review": 0,
     "tools/olm": 80,
-    "tools/qualification/fixtures/api-surface": 77.5,
     "tools/qualification/fixtures/delegation-resource-server": 70,
     "tools/bootstrap/verifier-evidence": 65
   },

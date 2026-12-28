@@ -57,6 +57,38 @@ func (r *HankoOrganizationReconciler) projectionFailure(ctx context.Context, org
 	return r.finishOrganization(ctx, org, patch, requeueOnError)
 }
 
+// projectionFailureReason names the family of an HTTP refusal, and nothing else
+// about the response.
+func projectionFailureReason(err error) string {
+	if _, throttled := hankoapi.Throttled(err); throttled {
+		return "ProjectionThrottled"
+	}
+	var status *hankoapi.StatusError
+	switch {
+	case errors.Is(err, errProjectorUnavailable):
+		return "ProjectorUnavailable"
+	case errors.As(err, &status):
+		return "ProjectionHTTP" + status.Class()
+	default:
+		return "ProjectionFailed"
+	}
+}
+
+// projectionThrottled waits for the delay announced by the platform API. A rate
+// limit says nothing about the organization: one that was projected for this
+// generation stays Ready.
+func (r *HankoOrganizationReconciler) projectionThrottled(ctx context.Context, org *api.HankoOrganization, patch client.Patch, delay time.Duration, projected bool) (ctrl.Result, error) {
+	const message = "organization platform projection is rate limited and will be retried"
+	status := metav1.ConditionFalse
+	org.Status.Phase = "Pending"
+	if projected {
+		status = metav1.ConditionTrue
+		org.Status.Phase = "Ready"
+	}
+	setCondition(&org.Status.Conditions, "Projection", status, "ProjectionThrottled", message)
+	return r.finishOrganization(ctx, org, patch, delay)
+}
+
 func organizationConditionCurrent(org *api.HankoOrganization, kind string, status metav1.ConditionStatus) bool {
 	for _, c := range org.Status.Conditions {
 		if c.Type == kind && c.Status == status && c.ObservedGeneration == org.Generation {
@@ -209,7 +241,7 @@ func (r *HankoOrganizationReconciler) cleanupOrganizationProjection(ctx context.
 	}
 	if org.Status.PositionID != "" {
 		if err := r.Positions.DeletePosition(ctx, org.Spec.RealmRef, org.Status.PositionID); err != nil {
-			return "ProjectionFailed"
+			return projectionFailureReason(err)
 		}
 		org.Status.PositionID = ""
 	}

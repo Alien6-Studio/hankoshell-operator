@@ -1,5 +1,15 @@
 # Helm chart changelog
 
+## 1.3.0
+
+hankoShell Helm chart 1.3.0 ships operator 1.3.0 and its updated CRDs. Install the
+CRDs before upgrading.
+
+- `sensitiveWrites.applicationBindings` reserves a credential Secret for one
+  application UID.
+- `helm upgrade` is refused when the values drop a Secret still used by an
+  application or a service account. `sensitiveWrites.revoked` accepts the removal.
+
 ## 1.2.5
 
 hankoShell Helm chart 1.2.5 includes operator 1.2.5 and the HankoRealm and

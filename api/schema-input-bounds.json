@@ -117,6 +117,40 @@
       }
     },
     {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.clientSecret.secretRef.key",
+      "limits": {
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^[-._a-zA-Z0-9]+$"
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.oauth2.clientSecret.secretRef.name",
+      "limits": {
+        "maxLength": 253,
+        "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.password.secretRef.key",
+      "limits": {
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^[-._a-zA-Z0-9]+$"
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.smtp.authentication.password.secretRef.name",
+      "limits": {
+        "maxLength": 253,
+        "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+      }
+    },
+    {
       "kind": "HankoRole",
       "path": "spec.attributes{}",
       "limits": {

@@ -99,7 +99,7 @@ func checkDelegationAdmission(t *testing.T, ctx context.Context, c client.Client
 
 func checkAgentAuthorityExamples(t *testing.T, ctx context.Context, c client.Client) {
 	t.Helper()
-	file, err := os.Open("../../examples/agent-authority/identities.yaml")
+	file, err := os.Open("testdata/agent-authority.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

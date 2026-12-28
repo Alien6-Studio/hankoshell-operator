@@ -145,8 +145,9 @@ spec:
                 x-kubernetes-list-type: map
               configuredHost:
                 maxLength: 253
-                description: ConfiguredHost is the canonical host written to the API
-                  deployment.
+                description: |-
+                  ConfiguredHost is the canonical validated host. The API release renders
+                  its host-to-realm registry from it.
                 type: string
               lastReconciled:
                 maxLength: 64

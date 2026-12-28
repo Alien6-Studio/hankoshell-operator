@@ -73,6 +73,14 @@ spec:
                     - restricted
                     - disabled
                     type: string
+                  adminEventRetentionDays:
+                    description: |-
+                      AdminEventRetentionDays controls Keycloak admin-event retention for this
+                      realm. Setting it deletes the admin events older than the retention. When
+                      unset, the operator leaves admin-event expiration unmanaged.
+                    maximum: 3650
+                    minimum: 1
+                    type: integer
                   adminEventsEnabled:
                     description: AdminEventsEnabled records administrative realm changes.
                     type: boolean

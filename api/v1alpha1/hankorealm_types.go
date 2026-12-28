@@ -93,6 +93,121 @@ type HankoRealmSpec struct {
 	// Provider credentials, tests and sending belong to the platform API.
 	// The operator does not route messages or change Keycloak SMTP with this field.
 	Email *RealmEmailRouteSpec `json:"email,omitempty"`
+
+	// SMTP declares the mail server Keycloak uses for this realm. When omitted,
+	// the operator leaves the existing Keycloak SMTP settings unmanaged.
+	SMTP *RealmSMTPSpec `json:"smtp,omitempty"`
+}
+
+// RealmSMTPSpec declares the outgoing mail server of a realm.
+// +kubebuilder:validation:XValidation:rule="!has(self.authentication) || !has(self.tls) || self.tls != 'None'",message="SMTP credentials require StartTLS or Implicit TLS"
+type RealmSMTPSpec struct {
+	// Host is the DNS name or IP address of the mail server.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`
+	Host string `json:"host"`
+
+	// Port is the mail server port, usually 587 for StartTLS and 465 for Implicit.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port"`
+
+	// TLS selects how the connection is protected.
+	// +kubebuilder:validation:Enum=StartTLS;Implicit;None
+	// +kubebuilder:default=StartTLS
+	TLS string `json:"tls,omitempty"`
+
+	// From is the sender address.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Format=email
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=254
+	From string `json:"from"`
+
+	// FromName is the sender display name.
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]*$`
+	FromName string `json:"fromName,omitempty"`
+
+	// ReplyTo receives the replies when it differs from the sender.
+	// +kubebuilder:validation:Format=email
+	// +kubebuilder:validation:MaxLength=254
+	ReplyTo string `json:"replyTo,omitempty"`
+
+	// ReplyToName is the display name associated with ReplyTo.
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]*$`
+	ReplyToName string `json:"replyToName,omitempty"`
+
+	// EnvelopeFrom receives the bounces when it differs from the sender.
+	// +kubebuilder:validation:Format=email
+	// +kubebuilder:validation:MaxLength=254
+	EnvelopeFrom string `json:"envelopeFrom,omitempty"`
+
+	// Authentication is omitted for a server that accepts mail without signing in.
+	Authentication *RealmSMTPAuthentication `json:"authentication,omitempty"`
+}
+
+// RealmSMTPAuthentication signs in with a password or an OAuth2 access token.
+// +kubebuilder:validation:XValidation:rule="has(self.password) != has(self.oauth2)",message="set exactly one of password and oauth2"
+type RealmSMTPAuthentication struct {
+	// Username is the account, or the mailbox when OAuth2 is used.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=254
+	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]+$`
+	Username string `json:"username"`
+
+	// Password references the account password.
+	Password *RealmSMTPSecretSource `json:"password,omitempty"`
+
+	// OAuth2 obtains an access token with client credentials, as Office 365 requires.
+	OAuth2 *RealmSMTPOAuth2 `json:"oauth2,omitempty"`
+}
+
+// RealmSMTPOAuth2 describes the client-credentials request Keycloak sends.
+type RealmSMTPOAuth2 struct {
+	// TokenURL is the HTTPS token endpoint.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=9
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https://[^\s]+$`
+	TokenURL string `json:"tokenURL"`
+
+	// ClientID identifies the application registered with the mail provider.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]+$`
+	ClientID string `json:"clientID"`
+
+	// Scope is the requested scope, for example https://outlook.office365.com/.default.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
+	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]+$`
+	Scope string `json:"scope"`
+
+	// ClientSecret references the application secret.
+	// +kubebuilder:validation:Required
+	ClientSecret RealmSMTPSecretSource `json:"clientSecret"`
+}
+
+// RealmSMTPSecretSource references a credential and never contains its value.
+// +kubebuilder:validation:XValidation:rule="has(self.secretRef) != has(self.vaultKey)",message="set exactly one of secretRef and vaultKey"
+type RealmSMTPSecretSource struct {
+	// SecretRef selects a key of a Kubernetes Secret in the realm namespace.
+	SecretRef *corev1.SecretKeySelector `json:"secretRef,omitempty"`
+
+	// VaultKey names an entry of the vault configured in Keycloak. Keycloak reads
+	// the credential itself, so the operator never sees it.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._-]*$`
+	VaultKey string `json:"vaultKey,omitempty"`
 }
 
 // RealmEmailRouteSpec retains API messaging preferences without managing Keycloak SMTP.
@@ -322,6 +437,13 @@ type RealmSecurityProfile struct {
 	// +kubebuilder:validation:Maximum=3650
 	AuditRetentionDays *int `json:"auditRetentionDays,omitempty"`
 
+	// AdminEventRetentionDays controls Keycloak admin-event retention for this
+	// realm. Setting it deletes the admin events older than the retention. When
+	// unset, the operator leaves admin-event expiration unmanaged.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3650
+	AdminEventRetentionDays *int `json:"adminEventRetentionDays,omitempty"`
+
 	// AuditExportEnabled sends realm events to Keycloak's external logging listener.
 	AuditExportEnabled *bool `json:"auditExportEnabled,omitempty"`
 
@@ -399,6 +521,11 @@ type HankoRealmStatus struct {
 	// +listMapKey=alias
 	ManagedIdentityProviders []ManagedRealmIdentityProviderReference `json:"managedIdentityProviders,omitempty"`
 
+	// SMTPSecretRevision identifies the Secret revision last sent to Keycloak.
+	// It holds the key, UID and resource version, never the value or a digest.
+	// +kubebuilder:validation:MaxLength=512
+	SMTPSecretRevision string `json:"smtpSecretRevision,omitempty"`
+
 	// Conditions holds standard Kubernetes condition objects.
 	// +listType=map
 	// +listMapKey=type
@@ -409,6 +536,11 @@ type HankoRealmStatus struct {
 // child mapper IDs so interrupted reconciliations remain safely recoverable.
 type ManagedRealmIdentityProviderReference struct {
 	Alias string `json:"alias"`
+
+	// ClientSecretRevision identifies the Secret revision last sent to Keycloak.
+	// It holds the key, UID and resource version, never the value or a digest.
+	// +kubebuilder:validation:MaxLength=512
+	ClientSecretRevision string `json:"clientSecretRevision,omitempty"`
 
 	// +listType=map
 	// +listMapKey=name

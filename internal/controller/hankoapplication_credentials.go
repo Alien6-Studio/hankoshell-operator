@@ -27,7 +27,7 @@ func checkCredentialAuthority(ctx context.Context, guard func(context.Context) e
 func (r *HankoApplicationReconciler) acknowledgeApplicationCredential(ctx context.Context, app *api.HankoApplication, written *corev1.Secret, value string, guard func(context.Context) error) error {
 	var current corev1.Secret
 	if err := r.applicationCredentialReader().Get(ctx, client.ObjectKeyFromObject(written), &current); err != nil {
-		return err
+		return secretWriteError("read", written, err)
 	}
 	if !ownedApplicationCredential(&current, app) || current.UID != written.UID || value == "" || string(current.Data["client_secret"]) != value {
 		return fmt.Errorf("canonical application credential write is not proven current")
@@ -41,7 +41,7 @@ func (r *HankoApplicationReconciler) acknowledgeApplicationCredential(ctx contex
 func (r *HankoApplicationReconciler) acknowledgeSecretProjection(ctx context.Context, app *api.HankoApplication, written *corev1.Secret, value string, cleanup bool, guard func(context.Context) error) error {
 	var current corev1.Secret
 	if err := r.secretProjectionClient().Get(ctx, client.ObjectKeyFromObject(written), &current); err != nil {
-		return err
+		return secretWriteError("read", written, err)
 	}
 	if !secretProjectionOwnedBy(&current, app) || current.UID != written.UID ||
 		(!cleanup && string(current.Data["client_secret"]) != value) || (cleanup && len(current.Data) != 0) {

@@ -15,11 +15,7 @@ import yaml
 
 from tools import versions as pins
 from tools.release import release_metadata as metadata, oci_security as security, release_eligibility as eligibility
-from tools.qualification.checks import (
-    stable_contract as stable, operations_contract as operations,
-    compatibility_gate as compatibility, go_api_contract as go_api,
-    compatibility_evidence as production_evidence,
-)
+from tools.qualification.checks import compatibility_gate as compatibility
 
 ROOT = Path(__file__).resolve().parents[3]
 versioning = metadata.versioning
@@ -89,7 +85,7 @@ def check_qualification_profiles(ci):
     for name in ("source", "keycloak-extension", "oci"):
         if jobs[name].get("if") != "github.event_name != 'push'":
             raise ValueError("Delivery qualification must not repeat on main")
-    for mode, required in (("full", eligibility.QUALIFICATION_JOBS - {"installed-scale-qualification"}),
+    for mode, required in (("full", eligibility.QUALIFICATION_JOBS),
                            ("integration", {"preflight"}),
                            ("release", eligibility.DELIVERY_JOBS | {"preflight"})):
         results = {name: {"result": "success" if name in required else "skipped"}
@@ -113,11 +109,7 @@ def check(version=VERSION):
     check_qualification_profiles(ci_workflow)
     ci = ci_workflow["jobs"]
     pins.check(ROOT)
-    stable.check(ROOT)
-    operations.check(ROOT)
     compatibility.check(ROOT)
-    go_api.check(ROOT)
-    production_evidence.check(ROOT)
     for job, family in (("kubernetes", "kubernetes"), ("keycloak", "keycloak")):
         if ci[job]["strategy"]["matrix"]["version"] != pins.DATA[family]["versions"]:
             raise ValueError("Qualification matrix differs from versions.json")

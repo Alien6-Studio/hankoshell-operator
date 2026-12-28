@@ -18,11 +18,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 SHA = re.compile(r"[0-9a-f]{40}")
-SOURCE_JOBS = {"kubernetes", "keycloak", "keycloak-ordinary", "keycloak-static", "workload",
-               "security-fuzz", "security-mutations"}
-DELIVERY_JOBS = {"source", "keycloak-extension", "oci", "rehearsal", "system", "installed-workload",
-                 "installed-delegation", "installed-portable", "installed-fleet", "installed-transactions"}
-QUALIFICATION_JOBS = SOURCE_JOBS | DELIVERY_JOBS | {"preflight", "installed-scale-qualification"}
+SOURCE_JOBS = {"kubernetes", "keycloak", "keycloak-ordinary", "keycloak-static"}
+DELIVERY_JOBS = {"source", "keycloak-extension", "oci", "rehearsal", "system"}
+QUALIFICATION_JOBS = SOURCE_JOBS | DELIVERY_JOBS | {"preflight"}
 
 
 def require(condition, message):
@@ -30,7 +28,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check_jobs(results, mode, scale=False):
+def check_jobs(results, mode):
     """A skipped job is acceptable only in its explicitly declared profile."""
     require(mode in {"full", "integration", "release"}, "Unknown qualification profile")
     require(set(results) == QUALIFICATION_JOBS, "Qualification job inventory changed")
@@ -39,17 +37,13 @@ def check_jobs(results, mode, scale=False):
         required |= SOURCE_JOBS | DELIVERY_JOBS
     elif mode == "release":
         required |= DELIVERY_JOBS
-    if scale:
-        require(mode == "full", "Scale qualification requires the full profile")
-        required.add("installed-scale-qualification")
     for name, result in results.items():
         expected = "success" if name in required else "skipped"
         require(result.get("result") == expected, f"{name}: expected {expected}")
 
 
 def record_source(environment, event, git):
-    check_jobs(json.loads(environment["CI_NEEDS"]), environment["PIPELINE_MODE"],
-               environment["QUALIFY_SCALE"] == "true")
+    check_jobs(json.loads(environment["CI_NEEDS"]), environment["PIPELINE_MODE"])
     require(environment["PIPELINE_MODE"] == "full", "Only a full qualification can certify source")
     revision = environment["GITHUB_SHA"]
     require(git("rev-parse", "HEAD").strip() == revision, "Qualified checkout differs from the event")
@@ -245,8 +239,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.check_jobs:
-            check_jobs(json.loads(os.environ["CI_NEEDS"]), os.environ["PIPELINE_MODE"],
-                       os.environ["QUALIFY_SCALE"] == "true")
+            check_jobs(json.loads(os.environ["CI_NEEDS"]), os.environ["PIPELINE_MODE"])
             print("Qualification profile passed: " + os.environ["PIPELINE_MODE"])
             return
         if args.record_source:

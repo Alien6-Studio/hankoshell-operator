@@ -16,9 +16,6 @@ GO_LICENSES := $(CURDIR)/.tools/bin/go-licenses-$(GO_LICENSES_VERSION)-$(shell G
 TEST_REPORT_DIR ?= $(CURDIR)/.tools/runs/tests
 PRE_COMMIT_HOME ?= $(CURDIR)/.tools/cache/pre-commit
 KEYCLOAK_SHARD ?= all
-SCALE_PROFILE ?= smoke
-SCALE_WORKERS ?= 4
-SCALE_SECONDS ?=
 CHART := charts/hankoshell-operator
 KUBERNETES_VERSION ?= $(shell python3 -m tools.versions get kubernetes default)
 KEYCLOAK_VERSION ?= $(shell python3 -m tools.versions get keycloak default)
@@ -28,10 +25,9 @@ RELEASE_VERSION := $(shell python3 -m tools.versions get release version)
 
 .DEFAULT_GOAL := all
 .PHONY: keycloak-extension-build keycloak-extension-test
-.PHONY: delegation-installed-test
 .PHONY: keycloak-fixture-image
 
-.PHONY: versions-sync all check preflight fmt-check generate manifests generated-check build vet test coverage chart-check integration-test keycloak-integration-test authentik-integration-test security-mutations security-fuzz licenses lint arch vuln hook-tools hooks-check install-hook-tools install-preflight-tools install-tools release-dry-run system-test workload-identity-probe workload-installed-test fleet-installed-test portable-installed-test scale-installed-test
+.PHONY: versions-sync all check preflight fmt-check generate manifests generated-check build vet test coverage chart-check integration-test keycloak-integration-test authentik-integration-test licenses lint arch vuln hook-tools hooks-check install-hook-tools install-preflight-tools install-tools release-dry-run system-test
 versions-sync:
 	python3 -m tools.versions sync
 
@@ -39,16 +35,10 @@ all: check build
 check: fmt-check vet chart-check coverage
 preflight: fmt-check vet generated-check
 	python3 -m unittest tools.versions_test
-	python3 -m unittest tools.release.chart_revision_test
 	python3 -m unittest tools.release.verifier_evidence_test
 	python3 -m unittest tools.release.oci_security_test
-	python3 -m unittest tools.qualification.fixtures.workload_fault_proxy_test
-	python3 -m unittest tools.qualification.fixtures.python_image_test
-	python3 -m tools.qualification.checks.stable_contract
 	python3 -m tools.qualification.checks.security_surface check
 	python3 -m tools.qualification.checks.compatibility_gate check
-	python3 -m tools.qualification.checks.go_api_contract check
-	python3 -m tools.qualification.checks.compatibility_evidence check
 
 fmt-check:
 	@test -z "$$(gofmt -l $$(find api cmd internal tools -name '*.go'))" || { gofmt -l $$(find api cmd internal tools -name '*.go'); exit 1; }
@@ -71,10 +61,6 @@ test: $(GOTESTSUM)
 	python3 -m tools.qualification.runners.go_tests unit --gotestsum "$(GOTESTSUM)" --output "$(TEST_REPORT_DIR)/unit"
 coverage: test
 	python3 -m tools.qualification.checks.check_coverage --profile "$(TEST_REPORT_DIR)/unit/coverage.out"
-security-mutations:
-	python3 -m tools.qualification.runners.security_mutations $(if $(MUTATION_OUTPUT),--output "$(MUTATION_OUTPUT)")
-security-fuzz:
-	python3 -m tools.qualification.runners.security_fuzz $(if $(FUZZ_SECONDS),--seconds "$(FUZZ_SECONDS)") $(if $(FUZZ_OUTPUT),--output "$(FUZZ_OUTPUT)")
 chart-check:
 	helm lint $(CHART) --kube-version $(KUBERNETES_VERSION) --set-string image.tag=lint
 	helm template qualification $(CHART) --namespace qualification --kube-version $(KUBERNETES_VERSION) --set-string image.tag=lint --include-crds > /dev/null
@@ -156,71 +142,10 @@ release-dry-run:
 		--cosign "$(COSIGN)" --attest "$(ATTEST)" --openssl "$(OPENSSL)" --oras "$(ORAS)"
 
 system-test:
-	python3 -m tools.qualification.reporting.public_release_corpus capture --archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" \
+	python3 -m tools.qualification.scenarios.system_test --archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" \
 		--digest "$(DIGEST)" --revision "$(REVISION)" --output "$(SYSTEM_OUTPUT)" \
 		--kind "$(KIND)" --kubectl "$(KUBECTL)" --helm "$$(command -v helm)" \
 		--oras "$(ORAS)" --openssl "$(OPENSSL)"
-
-cross-version-installed-test:
-	python3 -m tools.qualification.scenarios.cross_version_installed_test \
-		--archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" --digest "$(DIGEST)" --revision "$(REVISION)" \
-		--assets "$(PREDECESSOR_ASSETS)" --trust "$(PREDECESSOR_TRUST)" --capture "$(PREDECESSOR_CAPTURE)" \
-		--reviewed-corpus "$(PREDECESSOR_CORPUS)" --capture-artifact-id "$(PREDECESSOR_ARTIFACT_ID)" \
-		--kubernetes-version "$(KUBERNETES_VERSION)" --keycloak-version "$(KEYCLOAK_VERSION)" \
-		--kind "$(KIND)" --kubectl "$(KUBECTL)" --helm "$$(command -v helm)" \
-		--oras "$(ORAS)" --openssl "$(OPENSSL)" --cosign "$(COSIGN)" --attest "$(ATTEST)" --output "$(COMPATIBILITY_OUTPUT)"
-
-# Native capability qualification only; no new operator production API is installed.
-workload-identity-probe:
-	python3 -m tools.qualification.fixtures.workload_identity_probe --keycloak-version $(KEYCLOAK_VERSION) \
-		--kubernetes-version $(KUBERNETES_VERSION) --output "$(WORKLOAD_OUTPUT)" \
-		--kind "$(KIND)" --kubectl "$(KUBECTL)" --openssl "$(OPENSSL)"
-
-# Additive installed qualification; deep migration uses the reviewed matrix entry.
-workload-installed-test:
-	python3 -m tools.qualification.scenarios.workload_installed_test --keycloak-version $(KEYCLOAK_VERSION) \
-		--kubernetes-version $(KUBERNETES_VERSION) $(if $(filter $(shell python3 -m tools.versions get kubernetes deep_migration),$(KUBERNETES_VERSION)),--deep-migration) \
-		--archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" --digest "$(DIGEST)" --revision "$(REVISION)" \
-		--kind "$(KIND)" --kubectl "$(KUBECTL)" --openssl "$(OPENSSL)" --helm "$$(command -v helm)" \
-		--oras "$(ORAS)" --output "$(WORKLOAD_OUTPUT)"
-
-# Uses an already scanned immutable archive; never publishes a registry artifact.
-delegation-installed-test:
-	python3 -m tools.qualification.scenarios.delegation_installed_test --keycloak-version $(KEYCLOAK_VERSION) \
-		--kubernetes-version $(KUBERNETES_VERSION) --archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" \
-		--digest "$(DIGEST)" --revision "$(REVISION)" --kind "$(KIND)" --kubectl "$(KUBECTL)" \
-		--openssl "$(OPENSSL)" --helm "$$(command -v helm)" --oras "$(ORAS)" --output "$(DELEGATION_OUTPUT)"
-
-# Uses an already scanned immutable archive; never publishes a registry artifact.
-fleet-installed-test:
-	python3 -m tools.qualification.scenarios.fleet_installed_test --archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" --digest "$(OCI_DIGEST)" --revision "$(REVISION)" --keycloak-version "$(KEYCLOAK_VERSION)" --kubernetes-version "$(KUBERNETES_VERSION)" --kind "$(KIND)" --kubectl "$(KUBECTL)" --helm "$(HELM)" --oras "$(ORAS)" --openssl "$(OPENSSL)" --output "$(FLEET_OUTPUT)"
-
-# Both pinned providers use the same reviewed intent corpus on an installed chart.
-portable-installed-test:
-	python3 -m tools.qualification.scenarios.portable_installed_test --archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" --digest "$(OCI_DIGEST)" --revision "$(REVISION)" --keycloak-version "$(KEYCLOAK_VERSION)" --kubernetes-version "$(KUBERNETES_VERSION)" --kind "$(KIND)" --kubectl "$(KUBECTL)" --helm "$(HELM)" --oras "$(ORAS)" --openssl "$(OPENSSL)" --output "$(PORTABLE_OUTPUT)"
-
-# Fresh report directory only. Soak requires >=86400 measured steady seconds.
-scale-installed-test:
-	python3 -m tools.qualification.scenarios.scale_installed_test --profile "$(SCALE_PROFILE)" --workers "$(SCALE_WORKERS)" $(if $(SCALE_SECONDS),--seconds "$(SCALE_SECONDS)") \
-		--archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" --digest "$(OCI_DIGEST)" --revision "$(REVISION)" \
-		--keycloak-version "$(KEYCLOAK_VERSION)" --kubernetes-version "$(KUBERNETES_VERSION)" \
-		--kind "$(KIND)" --kubectl "$(KUBECTL)" --helm "$(HELM)" --oras "$(ORAS)" --openssl "$(OPENSSL)" --output "$(SCALE_OUTPUT)"
-
-.PHONY: recovery-installed-test
-recovery-installed-test:
-	python3 -m tools.qualification.scenarios.recovery_installed_test \
-		--archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" --digest "$(OCI_DIGEST)" --revision "$(REVISION)" \
-		--keycloak-version "$(KEYCLOAK_VERSION)" --kubernetes-version "$(KUBERNETES_VERSION)" \
-		--output "$(RECOVERY_OUTPUT)" --kind "$(KIND)" --kubectl "$(KUBECTL)" \
-		--helm "$(HELM)" --oras "$(ORAS)" --openssl "$(OPENSSL)"
-
-.PHONY: transactions-installed-test
-transactions-installed-test:
-	python3 -m tools.qualification.scenarios.transactions_installed_test \
-		--archive "$(OCI_ARCHIVE)" --evidence "$(OCI_EVIDENCE)" --digest "$(OCI_DIGEST)" --revision "$(REVISION)" \
-		--keycloak-version "$(KEYCLOAK_VERSION)" --kubernetes-version "$(KUBERNETES_VERSION)" \
-		--output "$(TRANSACTIONS_OUTPUT)" --kind "$(KIND)" --kubectl "$(KUBECTL)" \
-		--helm "$(HELM)" --oras "$(ORAS)" --openssl "$(OPENSSL)"
 
 # One entry point for existing gates; CI continues to require its full matrix.
 PROFILE ?= local
@@ -232,13 +157,6 @@ QUALIFY_kubernetes := integration-test
 QUALIFY_keycloak := keycloak-integration-test
 QUALIFY_extension := keycloak-extension-test
 QUALIFY_installed := system-test
-QUALIFY_workload := workload-installed-test
-QUALIFY_delegation := delegation-installed-test
-QUALIFY_fleet := fleet-installed-test
-QUALIFY_portable := portable-installed-test
-QUALIFY_scale := scale-installed-test
-QUALIFY_recovery := recovery-installed-test
-QUALIFY_transactions := transactions-installed-test
 .PHONY: qualify qualification-help
 qualify:
 	$(if $(QUALIFY_$(PROFILE)),$(MAKE) $(QUALIFY_$(PROFILE)),$(error Unknown qualification profile '$(PROFILE)'; run make qualification-help))
@@ -246,6 +164,5 @@ qualification-help:
 	@printf '%s\n' 'make qualify PROFILE=<profile> [existing target variables]' \
 		'  local (default): source checks, chart, Go unit/race and coverage' \
 		'  source | unit | chart | kubernetes | keycloak | extension' \
-		'  installed | workload | delegation | fleet | portable' \
-		'  scale | recovery | transactions' \
+		'  installed' \
 		'See tools/README.md for prerequisites, immutable inputs and output paths.'

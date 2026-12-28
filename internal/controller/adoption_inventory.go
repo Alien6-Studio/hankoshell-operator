@@ -571,7 +571,7 @@ func (r *HankoImportReconciler) discoverInventoryRoles(ctx context.Context, kc *
 		r.observeInventoryRole(ctx, kc, item, realm, role, "role")
 		item.fact("name", textValue(role.Name))
 		item.fact("owner", textValue("unmarked"))
-		if isReservedAuthorityRole(role.Name) || strings.HasPrefix(role.Name, "default-roles-") || role.Name == "offline_access" || role.Name == "uma_authorization" {
+		if isReservedAuthorityRole(role.Name) || isProviderManagedRole(role.Name) {
 			item.finding("reserved_role_native", "internal roles remain provider-native inventory", true)
 		} else {
 			direct, err := kc.GetRealmRoleCompositeNames(ctx, realm, role.Name)

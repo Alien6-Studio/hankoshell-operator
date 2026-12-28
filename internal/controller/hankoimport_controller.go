@@ -87,8 +87,12 @@ func (r *HankoImportReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.importReader().Get(ctx, req.NamespacedName, &operation); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !operation.DeletionTimestamp.IsZero() || operation.Status.Phase == "Done" || operation.Status.Phase == "Failed" {
+	if importSettled(&operation) {
 		return ctrl.Result{}, nil
+	}
+
+	if len(operation.Spec.Retire) > 0 {
+		return r.reconcileRetirement(ctx, &operation)
 	}
 
 	// A retry performs a new observation. Counts and evidence describe this
@@ -141,6 +145,11 @@ func (r *HankoImportReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return r.completeImport(ctx, &operation, applyErrors, patch)
 }
 
+// importSettled reports an operation that has ended or is being deleted.
+func importSettled(operation *hankoshv1alpha1.HankoImport) bool {
+	return !operation.DeletionTimestamp.IsZero() || operation.Status.Phase == "Done" || operation.Status.Phase == "Failed"
+}
+
 func (r *HankoImportReconciler) failImport(ctx context.Context, operation *hankoshv1alpha1.HankoImport, patch client.Patch, reason, message string) error {
 	operation.Status.Phase = "Failed"
 	operation.Status.Coverage.Complete = false
@@ -152,7 +161,16 @@ func (r *HankoImportReconciler) failImport(ctx context.Context, operation *hanko
 	return nil
 }
 
+// importKeycloakClient returns a client that cannot write to the provider.
 func (r *HankoImportReconciler) importKeycloakClient(ctx context.Context, operation *hankoshv1alpha1.HankoImport, patch client.Patch) (*keycloak.Client, error) {
+	kc, err := r.sourceKeycloakClient(ctx, operation, patch)
+	if kc != nil {
+		kc.RestrictToInventory()
+	}
+	return kc, err
+}
+
+func (r *HankoImportReconciler) sourceKeycloakClient(ctx context.Context, operation *hankoshv1alpha1.HankoImport, patch client.Patch) (*keycloak.Client, error) {
 	var instance hankoshv1alpha1.HankoKeycloakInstance
 	err := r.importReader().Get(ctx, types.NamespacedName{Name: operation.Spec.SourceRef, Namespace: operation.Namespace}, &instance)
 	if err != nil {
@@ -169,7 +187,6 @@ func (r *HankoImportReconciler) importKeycloakClient(ctx context.Context, operat
 		log.FromContext(ctx).Error(iamcontract.SafeError(err), "failed to build Keycloak client from instance")
 		return nil, r.failImport(ctx, operation, patch, "KCClientError", "cannot initialize the sourceRef inventory identity and verified transport")
 	}
-	kc.RestrictToInventory()
 	return kc, nil
 }
 

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -205,6 +206,9 @@ func (r *HankoRealmReconciler) reconcileRealmDeletion(ctx context.Context, realm
 	if err := kc.EnsureRealmDeletionAccess(ctx, realm.Name); err != nil {
 		return ctrl.Result{RequeueAfter: requeueOnError}, fmt.Errorf("ensure realm deletion access: %w", err)
 	}
+	if released, err := r.releaseUnownedRealm(ctx, realm, kc); err != nil || released {
+		return ctrl.Result{}, err
+	}
 	if err := r.verifyRealmDeletionAuthority(ctx, realm); err != nil {
 		return ctrl.Result{RequeueAfter: requeueOnError}, err
 	}
@@ -308,7 +312,9 @@ func markManagedRealmReady(realm *hankoshv1alpha1.HankoRealm, kcRealm *keycloak.
 	realm.Status.EffectiveIAMProfile = effectiveProfile.Name
 	realm.Status.EffectivePolicyHash = effectiveProfile.Hash
 	realm.Status.AppliedMFAPolicy = normalizedMFAPolicy(desiredRealm.MFAPolicy)
-	setRealmSMTPCondition(&realm.Status.Conditions, kcRealm.SMTPServer)
+	if realm.Spec.SMTP == nil {
+		setRealmSMTPCondition(&realm.Status.Conditions, kcRealm.SMTPServer)
+	}
 	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionTrue, "Reconciled", "realm present in Keycloak")
 }
 
@@ -387,7 +393,7 @@ func (r *HankoRealmReconciler) waitForRealmTheme(ctx context.Context, realm *han
 }
 
 func (r *HankoRealmReconciler) ensureRealmAndManagementAccess(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, profile *hankoshv1alpha1.RealmSecurityProfile, kc *keycloak.Client, patch client.Patch) (*keycloak.Realm, error) {
-	_, err := kc.GetRealm(ctx, realm.Name)
+	existing, err := kc.GetRealm(ctx, realm.Name)
 	if keycloak.IsNotFound(err) {
 		if createErr := kc.CreateRealm(ctx, realmSpecWithSecurity(realm, profile)); createErr != nil {
 			return nil, r.realmSyncError(ctx, realm, patch, fmt.Errorf("create realm in keycloak: %w", createErr), "patch status after create failure")
@@ -395,6 +401,8 @@ func (r *HankoRealmReconciler) ensureRealmAndManagementAccess(ctx context.Contex
 		log.FromContext(ctx).Info("HankoRealm created in Keycloak", "realm", realm.Name)
 	} else if err != nil {
 		return nil, r.realmSyncError(ctx, realm, patch, fmt.Errorf("get realm from keycloak: %w", err), "patch status")
+	} else if ownershipErr := checkRealmOwnership(realm, existing); ownershipErr != nil {
+		return nil, r.realmSyncError(ctx, realm, patch, ownershipErr, "patch status after ownership refusal")
 	}
 	if err := kc.EnsureRealmManagementAccess(ctx, realm.Name); err != nil {
 		return nil, r.realmSyncError(ctx, realm, patch, fmt.Errorf("ensure realm management access: %w", err), "patch status after realm access failure")
@@ -408,7 +416,11 @@ func (r *HankoRealmReconciler) ensureRealmAndManagementAccess(ctx context.Contex
 
 func (r *HankoRealmReconciler) realmSyncError(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, patch client.Patch, err error, patchMessage string) error {
 	realm.Status.Phase = "Error"
-	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, "KeycloakError", err.Error())
+	reason := "KeycloakError"
+	if errors.Is(err, errRealmNotOwned) {
+		reason = "RealmNotOwned"
+	}
+	setCondition(&realm.Status.Conditions, "Synced", metav1.ConditionFalse, reason, err.Error())
 	if patchErr := r.Status().Patch(ctx, realm, patch); patchErr != nil {
 		log.FromContext(ctx).Error(patchErr, patchMessage)
 	}
@@ -417,9 +429,17 @@ func (r *HankoRealmReconciler) realmSyncError(ctx context.Context, realm *hankos
 
 func (r *HankoRealmReconciler) applyManagedRealmConfiguration(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, profile *hankoshv1alpha1.RealmSecurityProfile, kc *keycloak.Client, patch client.Patch) (keycloak.RealmSpec, error) {
 	desired := realmSpecWithSecurity(realm, profile)
+	smtp, revision, smtpErr := r.resolveRealmSMTP(ctx, realm)
+	desired.SMTP = smtp
+	// A missing mail credential never delays the security settings of the realm.
 	if err := kc.UpdateRealm(ctx, realm.Name, desired); err != nil {
 		return desired, r.realmSyncError(ctx, realm, patch, fmt.Errorf("update realm in keycloak: %w", err), "patch status after update failure")
 	}
+	if smtpErr != nil {
+		setCondition(&realm.Status.Conditions, "EmailDeliveryReady", metav1.ConditionFalse, "SMTPSecretUnavailable", smtpErr.Error())
+		return desired, r.realmSyncError(ctx, realm, patch, smtpErr, "patch status after SMTP credential failure")
+	}
+	recordRealmSMTP(realm, revision)
 	return desired, nil
 }
 
@@ -477,7 +497,7 @@ func (r *HankoRealmReconciler) reconcileManagedRealmSecurity(ctx context.Context
 
 func hasOperationalSecuritySpec(spec keycloak.RealmSpec) bool {
 	return spec.EventsEnabled != nil || spec.AdminEventsEnabled != nil || spec.AuditRetentionDays != nil ||
-		spec.AuditExportEnabled != nil || spec.AdminConsoleExposure != "" ||
+		spec.AdminEventRetentionDays != nil || spec.AuditExportEnabled != nil || spec.AdminConsoleExposure != "" ||
 		spec.IDPBrokerRequireSignature != nil || spec.IDPBrokerTrustEmail != nil
 }
 
@@ -598,14 +618,16 @@ func (r *HankoRealmReconciler) reconcileRealmIdentityProviderWithSecurity(ctx co
 	if err := validateRealmIdentityProvider(provider, inventory.seen); err != nil {
 		return hankoshv1alpha1.ManagedRealmIdentityProviderReference{}, err
 	}
-	desired, err := r.identityProviderForRealmWithSecurity(ctx, realm, security, provider)
+	desired, revision, err := r.identityProviderForRealmWithSecurity(ctx, realm, security, provider)
 	if err != nil {
 		return hankoshv1alpha1.ManagedRealmIdentityProviderReference{}, fmt.Errorf("prepare identity provider %q: %w", provider.Alias, err)
 	}
+	applied, _ := managedRealmIdentityProvider(previous, provider.Alias)
+	desired.SecretApplied = revision != "" && applied.ClientSecretRevision == revision
 	if _, err := kc.EnsureIdentityProvider(ctx, realm.Name, desired); err != nil {
 		return hankoshv1alpha1.ManagedRealmIdentityProviderReference{}, fmt.Errorf("ensure identity provider %q: %w", provider.Alias, err)
 	}
-	providerRef := hankoshv1alpha1.ManagedRealmIdentityProviderReference{Alias: provider.Alias}
+	providerRef := hankoshv1alpha1.ManagedRealmIdentityProviderReference{Alias: provider.Alias, ClientSecretRevision: revision}
 	realm.Status.ManagedIdentityProviders = checkpointManagedRealmIdentityProviders(append(managed, providerRef), previous)
 	providerRef, err = reconcileRealmIdentityProviderMappers(ctx, realm, kc, provider, providerRef, managed, previous)
 	if err != nil {
@@ -678,12 +700,15 @@ func deleteStaleRealmIdentityProviders(ctx context.Context, realmName string, kc
 }
 
 func (r *HankoRealmReconciler) identityProviderForRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, spec hankoshv1alpha1.RealmIdentityProvider) (keycloak.IdentityProvider, error) {
-	return r.identityProviderForRealmWithSecurity(ctx, realm, realm.Spec.SecurityProfile, spec)
+	provider, _, err := r.identityProviderForRealmWithSecurity(ctx, realm, realm.Spec.SecurityProfile, spec)
+	return provider, err
 }
 
-func (r *HankoRealmReconciler) identityProviderForRealmWithSecurity(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, security *hankoshv1alpha1.RealmSecurityProfile, spec hankoshv1alpha1.RealmIdentityProvider) (keycloak.IdentityProvider, error) {
+// identityProviderForRealmWithSecurity also returns the revision of the client
+// secret it read, or an empty string without a secret reference.
+func (r *HankoRealmReconciler) identityProviderForRealmWithSecurity(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, security *hankoshv1alpha1.RealmSecurityProfile, spec hankoshv1alpha1.RealmIdentityProvider) (keycloak.IdentityProvider, string, error) {
 	if _, forbidden := spec.Config["clientSecret"]; forbidden {
-		return keycloak.IdentityProvider{}, fmt.Errorf("config.clientSecret is forbidden; use clientSecretRef")
+		return keycloak.IdentityProvider{}, "", fmt.Errorf("config.clientSecret is forbidden; use clientSecretRef")
 	}
 	desired := keycloak.IdentityProvider{
 		Alias: spec.Alias, DisplayName: spec.DisplayName, ProviderID: spec.ProviderID,
@@ -707,22 +732,28 @@ func (r *HankoRealmReconciler) identityProviderForRealmWithSecurity(ctx context.
 		}
 	}
 	if spec.ClientSecretRef == nil {
-		return desired, nil
+		return desired, "", nil
 	}
 	var secret corev1.Secret
 	secretName := types.NamespacedName{Name: spec.ClientSecretRef.Name, Namespace: realm.Namespace}
 	if err := r.Get(ctx, secretName, &secret); err != nil {
-		return keycloak.IdentityProvider{}, fmt.Errorf("read client secret %s/%s: %w", realm.Namespace, spec.ClientSecretRef.Name, err)
+		return keycloak.IdentityProvider{}, "", fmt.Errorf("read client secret %s/%s: %w", realm.Namespace, spec.ClientSecretRef.Name, err)
 	}
 	value, ok := secret.Data[spec.ClientSecretRef.Key]
 	if !ok || len(value) == 0 {
-		return keycloak.IdentityProvider{}, fmt.Errorf("client secret %s/%s key %q is missing or empty", realm.Namespace, spec.ClientSecretRef.Name, spec.ClientSecretRef.Key)
+		return keycloak.IdentityProvider{}, "", fmt.Errorf("client secret %s/%s key %q is missing or empty", realm.Namespace, spec.ClientSecretRef.Name, spec.ClientSecretRef.Key)
 	}
 	if desired.Config == nil {
 		desired.Config = map[string]string{}
 	}
 	desired.Config["clientSecret"] = string(value)
-	return desired, nil
+	return desired, clientSecretRevision(&secret, spec.ClientSecretRef.Key), nil
+}
+
+// clientSecretRevision detects a rotation without recording anything derived
+// from the value.
+func clientSecretRevision(secret *corev1.Secret, key string) string {
+	return fmt.Sprintf("%s@%s/%s", key, secret.UID, secret.ResourceVersion)
 }
 
 func (r *HankoRealmReconciler) findRealmIdentityProviderMapperConflict(ctx context.Context, realm *hankoshv1alpha1.HankoRealm) error {
@@ -821,7 +852,7 @@ func (r *HankoRealmReconciler) failOperationalSecurity(ctx context.Context, real
 }
 
 func hasOperationalSecurityControls(profile *hankoshv1alpha1.RealmSecurityProfile) bool {
-	return profile != nil && (profile.AuditRetentionDays != nil || profile.AuditExportEnabled != nil ||
+	return profile != nil && (profile.AuditRetentionDays != nil || profile.AdminEventRetentionDays != nil || profile.AuditExportEnabled != nil ||
 		profile.ClientSecretRotationDays != nil || profile.AdminConsoleExposure != "" ||
 		profile.IDPBrokerRequireSignature != nil || profile.IDPBrokerTrustEmail != nil)
 }
@@ -939,6 +970,7 @@ func realmSpecWithSecurity(realm *hankoshv1alpha1.HankoRealm, profile *hankoshv1
 		LoginTheme:  realm.Spec.LoginTheme,
 		EmailTheme:  realm.Spec.EmailTheme,
 		Enabled:     true,
+		OwnerUID:    string(realm.UID),
 	}
 	if profile != nil {
 		applyRealmSecurityProfile(&rs, profile)
@@ -979,6 +1011,7 @@ func applyRealmSecurityProfile(spec *keycloak.RealmSpec, profile *hankoshv1alpha
 	spec.EventsEnabled = profile.UserEventsEnabled
 	spec.AdminEventsEnabled = profile.AdminEventsEnabled
 	spec.AuditRetentionDays = profile.AuditRetentionDays
+	spec.AdminEventRetentionDays = profile.AdminEventRetentionDays
 	spec.AuditExportEnabled = profile.AuditExportEnabled
 	spec.AdminConsoleExposure = profile.AdminConsoleExposure
 	spec.IDPBrokerRequireSignature = profile.IDPBrokerRequireSignature

@@ -158,6 +158,7 @@ func (r *HankoOrganizationReconciler) reconcileOrganizationProvider(ctx context.
 	patch := client.MergeFrom(org.DeepCopy())
 	now := metav1.Now()
 	org.Status.ObservedGeneration = org.Generation
+	projected := org.Status.PositionID != "" && organizationConditionCurrent(org, "Projection", metav1.ConditionTrue)
 	r.initializeProjectionCondition(org)
 
 	// ── Reject domains on internal nodes ──────────────────────────────────────
@@ -208,7 +209,7 @@ func (r *HankoOrganizationReconciler) reconcileOrganizationProvider(ctx context.
 	org.Status.OrgID = orgID
 	org.Status.LastReconciled = &now
 	setCondition(&org.Status.Conditions, "Synced", metav1.ConditionTrue, "Reconciled", "organization provider state reconciled")
-	return r.projectOrganization(ctx, org, patch, groupID)
+	return r.projectOrganization(ctx, org, patch, groupID, projected)
 }
 
 // ensureOrganizationGroup converges the Keycloak group of the organization and
@@ -330,8 +331,9 @@ func (r *HankoOrganizationReconciler) reconcileOrganizationRoot(ctx context.Cont
 }
 
 // projectOrganization mirrors the reconciled group into the platform API
-// model when projection is enabled.
-func (r *HankoOrganizationReconciler) projectOrganization(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, patch client.Patch, groupID string) (ctrl.Result, error) {
+// model when projection is enabled. projected tells whether the last reconcile
+// left this generation projected.
+func (r *HankoOrganizationReconciler) projectOrganization(ctx context.Context, org *hankoshv1alpha1.HankoOrganization, patch client.Patch, groupID string, projected bool) (ctrl.Result, error) {
 	if r.ProjectionMode == hankoapi.ProjectionDisabled {
 		org.Status.Phase = "Ready"
 		return r.finishOrganization(ctx, org, patch, requeueWithJitter())
@@ -348,12 +350,11 @@ func (r *HankoOrganizationReconciler) projectOrganization(ctx context.Context, o
 	positionID, err := r.Positions.EnsurePosition(ctx, org.Spec.RealmRef, hankoapi.PositionSpec{
 		Title: org.Spec.Name, ParentID: parentPositionID, GroupID: groupID, RoleIDs: org.Spec.Roles,
 	})
+	if delay, throttled := hankoapi.Throttled(err); throttled {
+		return r.projectionThrottled(ctx, org, patch, delay, projected)
+	}
 	if err != nil {
-		reason := "ProjectionFailed"
-		if errors.Is(err, errProjectorUnavailable) {
-			reason = "ProjectorUnavailable"
-		}
-		return r.projectionFailure(ctx, org, patch, reason)
+		return r.projectionFailure(ctx, org, patch, projectionFailureReason(err))
 	}
 	if positionID == "" {
 		return r.projectionFailure(ctx, org, patch, "ProjectionFailed")

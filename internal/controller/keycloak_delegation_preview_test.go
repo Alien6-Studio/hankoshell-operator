@@ -243,6 +243,10 @@ func (e *exchangeExperiment) login(c exchangeClient, username, password, scope s
 			// a button rather than an input, so select the form by that code.
 			action, values, consent = protocolHTMLForm(data, "code")
 			if !consent {
+				// Keycloak 26.8.4 renamed the hidden field.
+				action, values, consent = protocolHTMLForm(data, "session_code")
+			}
+			if !consent {
 				f.t.Fatal("expected native delegation consent form (body withheld)")
 			}
 			values.Del("cancel")
