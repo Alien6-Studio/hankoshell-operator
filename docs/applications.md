@@ -32,29 +32,25 @@ userinfo, query or fragment). `requireSignedAssertions` defaults to true and can
 rejects `type`, `webOrigins`, OIDC callbacks, `tokenClaims`, `identityMappings`,
 `realmRoleScopes`, `serviceAccountRealmRoles`, rotation policies and secret projections.
 Unsupported: single logout, signed SP requests, encrypted assertions, artifact and ECP
-flows, IdP-initiated login. Unsigned AuthnRequests do not authenticate the SP: the
-application must validate each response.
+flows, IdP-initiated login.
 
-Status: `status.oidcEndpoints` or `status.samlEndpoints`. `Ready` proves the provider
-configuration and `Operational` the discovery or metadata check; neither proves every
-production login. Observe reports findings without writes.
+Status: `status.oidcEndpoints` or `status.samlEndpoints`. `Ready` and `Operational` do not
+prove every production login. Observe reports findings without writes.
 
 ### Ownership and legacy clients
 
-A client carrying another HankoApplication UID cannot be adopted, updated or deleted. A
-protocol conflict reports `ProtocolMismatch`; converting an owned client between OIDC and
-SAML reports `ProtocolChangeRequiresRecreation`: delete the HankoApplication, wait for
-cleanup, then create the new one (new Keycloak UUID; roles, credentials and sessions can be
-invalidated). A client created before UID markers needs an administrator migration:
+A client carrying another HankoApplication UID cannot be adopted, updated or deleted.
+`ProtocolMismatch` is a protocol conflict; `ProtocolChangeRequiresRecreation` means switching
+an owned client between OIDC and SAML: delete the HankoApplication, wait for cleanup, then
+create the new one (new Keycloak UUID). A client created before UID markers needs an
+administrator migration:
 
 1. Reconcile; `OwnershipApprovalRequired` exposes `status.observedStateHash`. Review the
-   actual client, roles and mappers.
-2. Set `hanko.sh/migrate-keycloak-client-uuid` (the exact client UUID) and
+   client, roles and mappers.
+2. Set `hanko.sh/migrate-keycloak-client-uuid` (the client UUID) and
    `hanko.sh/migrate-keycloak-observation` (the reviewed hash), then reconcile.
-3. For a confidential client with an existing Secret, an ownerless Secret can be attached by
-   an administrator with a controller owner reference; a foreign-owned one is never rebound.
-4. Verify Ready, then remove the annotations. UUIDs, roles, mappers and credentials are
-   preserved; old undeclared broker mappers need manual cleanup.
+3. Verify Ready, then remove the annotations. An ownerless existing Secret can be attached
+   with a controller owner reference; a foreign-owned one is never rebound.
 
 ## Runtime bindings
 
@@ -86,13 +82,12 @@ a Role for the operator's ServiceAccount, limited by `resourceNames`: `get` on t
 ServiceAccount, `get` and `patch` on the ConfigMap and (unless metadata-only) the Secret.
 A recreated ServiceAccount or application has a new UID and needs fresh annotations.
 
-The ConfigMap receives `data.identity.json` (at most 16 KiB; protocol, clientID, endpoints,
-credentials reference, `bindingRevision`; no credential) and the Secret only
-`data.client_secret`. Overlap with legacy `clientSecretProjections` is rejected. Delivery
-starts after the current generation is applied and read back; the two writes are not atomic,
-so accept a new configuration only when both carry the same
-`hanko.sh/runtime-binding-revision`. The operator never restarts workloads. Status is in
-`status.runtimeBindings` and the `RuntimeBindings` condition.
+The ConfigMap receives `data.identity.json` (protocol, clientID, endpoints, `bindingRevision`;
+no credential) and the Secret only `data.client_secret`. Overlap with legacy
+`clientSecretProjections` is rejected. The two writes are not atomic: accept a new
+configuration only when both carry the same `hanko.sh/runtime-binding-revision`. The operator
+never restarts workloads. Status: `status.runtimeBindings` and the `RuntimeBindings`
+condition.
 
 | Reason | Action |
 | --- | --- |
@@ -109,8 +104,8 @@ before switching to Observe. For a login without a client secret see
 ## Service-account OAuth scopes
 
 `HankoServiceAccount.spec.scopes` lists existing native OpenID client scopes, resolved by
-exact name in the realm. The operator never creates scope definitions: an administrator
-creates a missing one and reviews its mappers, since a shared scope affects every client.
+exact name in the realm. The operator never creates scopes: an administrator creates a
+missing one.
 
 ```yaml
 spec:
@@ -128,8 +123,8 @@ spec:
 - Only Secret authentication supports scopes: Kubernetes authentication and Secret fallback
   reject any list with `OAuthScopesAuthenticationUnsupported`.
 - Reading needs `view-clients` or `manage-clients`; attaching needs `manage-clients`.
-- Issued tokens stay valid until expiry. Before rolling back to an older operator, apply
-  `[]` and wait for tokens to expire: older versions do not enforce declarations.
+- Issued tokens keep their scopes until they expire, even after a scope is removed. Before
+  rolling back to an older operator, apply `[]` and wait for tokens to expire.
 
 ## Realm email
 
@@ -151,7 +146,6 @@ spec:
 
 Omit `authentication` for an open relay; credentials require TLS. For OAuth2 replace
 `password` with `oauth2` (`tokenURL`, `clientID`, `scope`, `clientSecret.secretRef`).
-`secretRef` is read from the realm namespace and re-sent when the Secret changes (direct
-Keycloak edits are not detected); `vaultKey` makes Keycloak read its own vault. Values are
-never accepted inline. `EmailDeliveryReady=True` means Keycloak accepted the settings, not
+`secretRef` is read from the realm namespace and re-sent when the Secret changes;
+`vaultKey` makes Keycloak read its own vault. Values are never accepted inline. `EmailDeliveryReady=True` means Keycloak accepted the settings, not
 that mail is delivered: send a test. `SMTPSecretUnavailable` means a missing or empty Secret.

@@ -130,8 +130,7 @@ contents**, including objects created outside the operator: back it up first.
 `Observe` mode leaves Keycloak unchanged on delete. A credential Secret with
 another owner is a conflict; changing an application's protocol means recreating it.
 
-Tested Keycloak versions are in the table at the end. Realm-scoped credentials
-cannot read the server version, so `status.keycloakVersion` can be empty.
+Tested Keycloak versions are in the table at the end.
 
 ## Keycloak transport
 
@@ -146,18 +145,15 @@ an empty URL fails rendering.
 | HTTP, `keycloak.allowInsecureHTTP: true` | Accepted | Rejected | None |
 
 Standard needs TLS 1.2 or later, enterprise TLS 1.3. Certificate chain and hostname
-are always verified, redirects are refused and there is no skip-verify option.
-Responses are capped (1 MiB Admin, 64 KiB token, 8 KiB errors) and never used
-partially: check Keycloak before retrying a write by hand. URLs must be HTTP(S)
-origins with an optional context path such as `/auth`; userinfo, queries and
-fragments are rejected.
+are always verified, redirects are refused and there is no skip-verify option. URLs must be
+HTTP(S) origins with an optional context path such as `/auth`.
 
 The HTTP exception gives **no confidentiality, integrity or server authentication**; use
 it only on an independently trusted network (`profile: standard`,
 `keycloak.allowInsecureHTTP: true`, `networkPolicy.keycloakPorts: [8080]`).
 
-Outside Helm the switch is `HANKO_KEYCLOAK_ALLOW_INSECURE_HTTP=true`. It is
-process-wide and never granted by a CRD. Old HTTP values are not converted on upgrade.
+Outside Helm the switch is `HANKO_KEYCLOAK_ALLOW_INSECURE_HTTP=true` (process-wide, never
+granted by a CRD).
 
 ### Managed Keycloak
 
@@ -188,13 +184,12 @@ holds its keys. Set the exact HTTPS Hub origin, the private relay IP and the Hub
 hostname (TLS 1.3, no proxies or redirects). Enrollment needs a single-use token, an HTTPS
 bootstrap endpoint and bootstrap CIDRs; afterwards remove the token and clear the CIDRs.
 
-- By default a bundle is authenticated by an HMAC derived from the bearer token: integrity
-  for token holders, not publisher identity, with no expiry or replay protection. Use HTTPS,
-  rotate the token, and revoke it after a leak. Better: [signed fleet plans](operations.md#signed-fleet-plans).
+- By default a bundle is authenticated by an HMAC derived from the bearer token: no
+  publisher identity, expiry or replay protection. Rotate the token and revoke it after a
+  leak. Better: [signed fleet plans](operations.md#signed-fleet-plans).
 - A bundle (at most 200 objects) writes only objects labelled with its exact
-  `hanko.sh/tenant` (else `BundleTenantConflict`), never owner references, finalizers, status
-  or `hanko.sh/` metadata; a field owned by another manager gives `BundleObjectConflict`.
-  Applying is not transactional. A resource of an unregistered tenant reports
+  `hanko.sh/tenant` (else `BundleTenantConflict`); a field owned by another manager gives
+  `BundleObjectConflict`. A resource of an unregistered tenant reports
   `TenantClientUnavailable` and keeps its finalizers.
 - **Operator update.** The operator patches itself only with a local `operator-update`
   approval matching digest, version and revision plus a valid publisher signature. Set
@@ -228,17 +223,17 @@ The default Role covers reconciliation and Jobs in the release namespace includi
 its Secrets, so keep hostile tenants out of it. Cluster-scoped access is node `get`,
 named `kube-system` Namespace `get`, and for Hub decommission `get`, `patch`,
 `delete` on the release's two named reader ClusterRoles and bindings. Transport
-decommission needs namespace-wide Secret `get/list/delete` for Helm bookkeeping:
-use a dedicated transport namespace.
+decommission needs namespace-wide Secret `get/list/delete`: use a dedicated namespace.
 
 ## Lifecycle operations (experimental)
 
 `HankoOperation` (`Upgrade`, `Clone`, `DBSwitch`) and `HankoSnapshot` are off by default
 (`lifecycle.enabled: false`: no RBAC, no controllers). `Upgrade` changes a managed
-instance's image without checking compatibility; `Clone` aliases an instance and imports its
-configuration (no database or data copy; `includeData: true` is refused); `DBSwitch` changes
-the database Secret reference and moves no data. There is no rollback and `dryRun` does not
-check feasibility: back up and test the restore first, and run one operation at a time.
+instance's image without checking compatibility; `Clone` imports configuration only (no
+data); `DBSwitch` changes the database Secret reference and moves no data. There is no
+rollback and `dryRun` does not check feasibility: back up, test the restore, then run one
+operation at a time. Restoring a backup into another Keycloak version is not tested, nor are
+the managed `Upgrade` and `DBSwitch` paths.
 
 Enable with `lifecycle.adminGroups: [platform-lifecycle-admins]`. A request waits with
 `Authorized=False/ApprovalRequired` until an independent administrator approves it:
@@ -249,8 +244,7 @@ kubectl patch hankooperation upgrade -n auth --type=merge --patch-file=approval.
 ```
 
 A spec or source change invalidates the approval; remove it with
-`kubectl annotate hankooperation upgrade -n auth hanko.sh/lifecycle-approval-` (accepted
-Jobs and patches continue, so inspect the real state).
+`kubectl annotate hankooperation upgrade -n auth hanko.sh/lifecycle-approval-`.
 
 A `HankoSnapshot` with `spec.includeData: true` (managed mode, `backupPVC`, `backupImage`,
 `backupSecretRef`) runs a `pg_dump` Job. There is no default image: approve the digest in
@@ -259,9 +253,8 @@ A `HankoSnapshot` with `spec.includeData: true` (managed mode, `backupPVC`, `bac
 Without a valid approval the snapshot fails with `UntrustedBackupImage` and no Job runs. The
 backup Secret provides `PGHOST`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` (optionally `PGPORT`,
 `PGSSLMODE`), must differ from the instance's admin, database and TLS Secrets, and should use
-a read-only database identity. The image needs `pg_dump` and runs as UID/GID 70, read-only
-root, no capabilities; configure default-deny networking and verified database TLS
-yourself. Cross-version backup and restore are not qualified.
+a read-only database identity. The image needs `pg_dump` and runs as UID/GID 70; configure
+default-deny networking and verified database TLS yourself.
 
 ## Upgrade and rollback
 

@@ -7,10 +7,10 @@ The Keycloak permissions the operator needs, verified against real Keycloak
 ## Trust model
 
 Anyone who may submit managed CRDs can use the operator's Keycloak authority. Keycloak
-roles apply to a whole realm, not to Kubernetes namespaces; ownership markers prevent
-accidents but do not contain a compromised operator. `manage-clients` can read and rotate
-every client secret in its realm; `manage-realm` can change security policy, delete the
-realm and manage organizations. Use separate realms and identities across trust boundaries.
+roles apply to a whole realm, not to Kubernetes namespaces. `manage-clients` can read and
+rotate every client secret in its realm; `manage-realm` can change security policy, delete
+the realm and manage organizations. Use separate realms and identities across trust
+boundaries.
 
 The credential client authenticates in **master**; target-realm authority comes from the
 **`<target-realm>-realm` client in master**. Never substitute master `admin` or the
@@ -62,11 +62,11 @@ set the realm attribute `allowedProtocolMapperTypesForClientAdministrators` to
 | Harden master (`spec.hardenMasterRealm: true`) | `manage-realm` of **`master-realm`** |
 | Rotate the operator's own credential (`spec.rotateAdminCredentials: true`) | `manage-clients` of **`master-realm`** |
 
-The operator does not provision user passwords or memberships, impersonate users, send
-email or manage administrative role bindings. A `HankoOperation` Clone also needs
-`view-users` on its source identity. Target-scoped credentials cannot read the server
-version, so `status.keycloakVersion` can be empty. **On 26.7.5 `view-clients` can read
-client secrets**; from 26.8.2 that takes `manage-clients`.
+The operator does not provision user passwords or memberships, impersonate users or send
+email. A `HankoOperation` Clone also needs `view-users` on its source identity.
+Target-scoped credentials cannot read the server version, so `status.keycloakVersion` can
+be empty. **On 26.7.5 `view-clients` can read client secrets**; from 26.8.2 that takes
+`manage-clients`.
 
 ## Workload identity credentials
 
@@ -100,10 +100,9 @@ oauthConsent:
     - {name: report:read, consentText: Read reports}
 ```
 
-The operator creates a consent-only definition, enables user consent, attaches the scope as
-optional and sets `OAuthConsentReady`. A definition owned by another resource is a conflict.
-Removing `oauthConsent` or the realm approval leaves consent and inert definitions in
-Keycloak; revoke active grants separately.
+The operator creates a consent-only definition, enables user consent and attaches the scope
+as optional (`OAuthConsentReady`). Removing `oauthConsent` leaves consent and inert
+definitions in Keycloak; revoke active grants separately.
 
 ## Organization principals
 
@@ -118,10 +117,9 @@ principals:
     includeDescendants: true
 ```
 
-`ref` is a HankoOrganization name in the same namespace and realm. Limits: 1,024
-organizations per namespace, 128 groups per permission. The result is an **applied
-snapshot**: revoking access takes a successful reconciliation and does not invalidate
-issued tokens, so revoke in Keycloak during an incident.
+`ref` is a HankoOrganization name in the same namespace and realm (at most 1,024
+organizations per namespace, 128 groups per permission). The result is an **applied
+snapshot**: revoking access takes a reconciliation and does not invalidate issued tokens.
 
 ## Application protocols
 
@@ -145,8 +143,7 @@ read identity, never the writer pool.
 | Native Organizations | `view-organizations` |
 | Authorization services | `view-authorization` |
 
-A failed family read yields incomplete coverage, never a false complete inventory. Writers
-for [ownership acquisition](existing-keycloak-adoption.md) are separate from the reader:
+Writers for [ownership acquisition](existing-keycloak-adoption.md) are separate from the reader:
 
 | Resource | Reader | Writer |
 | --- | --- | --- |
@@ -175,26 +172,17 @@ profile, and omit `manage-users` and `manage-identity-providers` unless used.
 ## Credential rotation
 
 Rotate the operator's own master credential through an administrator or secret manager:
-update the Secret, restart or reconcile, verify authentication, retire the old secret.
-With `spec.rotateAdminCredentials: true` the operator rotates the master client secret
-after `HANKO_KC_SA_MAX_AGE` (90 days by default); this needs master `manage-clients` and
-audit delivery. Disabling it with a pending credential reports `RotationNotRequested`:
-resolve it manually or re-enable. Rotation does not revoke issued tokens.
+update the Secret, reconcile, verify authentication, retire the old secret. With
+`spec.rotateAdminCredentials: true` the operator rotates it after `HANKO_KC_SA_MAX_AGE` (90
+days by default); this needs master `manage-clients` and audit delivery. Disabling it with a
+pending credential reports `RotationNotRequested`: resolve it manually or re-enable.
 
 ## Revocation and incident response
 
 Disable the compromised client, revoke its sessions and roles, and verify a fresh token
-cannot be issued. Stop the operator, restrict network access, preserve Keycloak admin
-events and Kubernetes audit records, inspect every client and policy in the authorized
-realms and rotate every secret the identity could read. Rolling back the operator does not
-undo deleted realms or rotated secrets.
-
-## Verify the configuration
-
-In a disposable realm, authenticate as the operator client with `client_credentials` over
-verified HTTPS, exercise realm, client and role updates, and check that master, unrelated
-realms, user management, realm creation and impersonation are denied. Observe and import
-must produce no writes in the admin events.
+cannot be issued. Stop the operator, preserve Keycloak admin events and Kubernetes audit
+records, inspect every client and policy in the authorized realms and rotate every secret
+the identity could read.
 
 ## Complete Admin API operation inventory
 

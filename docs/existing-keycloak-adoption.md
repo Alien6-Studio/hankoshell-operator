@@ -18,8 +18,7 @@ approve (review the declaration first: the realm then receives it):
 kubectl annotate hankorealm my-realm -n auth hanko.sh/adopt-keycloak-realm-id=REALM-ID
 ```
 
-A realm recreated in Keycloak has a new ID, and a HankoRealm restored from backup a new UID:
-update the annotation. Deleting a HankoRealm that does not own its realm leaves it in place
+A recreated realm has a new ID: update the annotation. Deleting a HankoRealm that does not own its realm leaves it in place
 (`RealmReleased`); deleting one that owns it deletes the realm and everything in it.
 
 ## Discover with HankoImport
@@ -29,8 +28,7 @@ A `HankoImport` reads an existing Keycloak and generates `Observe` declarations
 `HankoKeycloakInstance` whose AdminRef is a dedicated read-only identity. An import is
 one-shot: `Done` and `Failed` are final, and `Done` does not mean complete. Read
 `status.coverage` and `InventoryComplete` (`Complete`, `Partial`, `Incomplete`, `Truncated`);
-after a `Failed` with `PartialFailure`, inspect the report before a new import. Client
-secrets, tokens and passwords are never read. Imported objects stay `Observe` and carry the
+after `PartialFailure`, inspect the report before a new import. Secrets are never read. Imported objects stay `Observe` and carry the
 label `hanko.sh/imported-by`.
 
 ## Acquire an object
@@ -70,8 +68,8 @@ python3 -m tools.operations.claim_existing --context CONTEXT apply \
   --plan claim.json --approve PRINTED-APPROVAL-HASH
 ```
 
-A stale target stops the run before its first patch; an interrupted batch can be resumed
-and is not atomic. Add `--resume-manage` when planning and run `finish` with the same
+A stale target stops the run before its first patch; an interrupted batch can be resumed.
+Add `--resume-manage` when planning and run `finish` with the same
 `--plan` and `--approve` to authorize the later move to Manage.
 
 ### Deleting adopted objects
@@ -111,11 +109,7 @@ is permanent.**
 | `UsersRemain`, `GroupsRemain`, `CompositeRemain`, `SubgroupsRemain` | Remove the remaining users, groups, composites or subgroups |
 | `StillDeclared` | Delete the resource that declares the object, including an Observe HankoRole |
 | `ProtectedRealm`, `ProtectedRole` | None: master, Keycloak and platform roles are never deleted |
-| `IdentityMismatch`, `Replaced` | The object changed during the checks; it is examined again |
 | `RealmNotFound` | Correct the realm name |
 
-Check yourself what the operator does not: authorization policies, scope mappings and
-identity-provider mappers that no HankoRealm declares. Group names containing `/` are not
-supported. A HankoImport deletes with its instance's credentials (`manage-realm` for roles,
-`manage-users` for groups): limit who can create one. Serialize administrator edits during
-acquisition; Keycloak has no atomic compare-and-swap.
+Group names containing `/` are not supported. A HankoImport deletes with its instance's
+credentials (`manage-realm` for roles, `manage-users` for groups): limit who can create one.
