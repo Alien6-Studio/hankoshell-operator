@@ -8,4 +8,5 @@
 - [Workload identity](workload-identity.md): federated service accounts and delegation
 - [Operations](operations.md): metrics, fleet plans, upgrade, recovery
 - [OperatorHub](operatorhub.md): install through OLM
+- [Architecture decisions](adr/README.md): why the operator works this way
 - [Contributing](../CONTRIBUTING.md)

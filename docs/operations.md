@@ -1,8 +1,7 @@
 # Operations
 
 Runbooks for running the operator. Install and hardening are in
-[secure deployment](secure-deployment.md). Several paths below have not been qualified against a live Hub or production cluster:
-test them in your environment first. Never put `helm get values --all` in a report: values
+[secure deployment](secure-deployment.md). Test these paths in your environment first. Never put `helm get values --all` in a report: values
 can hold credentials.
 
 ## Secure metrics
@@ -48,15 +47,13 @@ With the Hub enabled, the operator verifies Ed25519-signed plans against a local
 `FleetSignatureInvalid`, expiry, sequence rollback, target mismatch, revoked trust or a local
 pause stop mutation: keep the checkpoint and ask the issuer for a fresh signed plan. Never
 lower the checkpoint, extend an expiry or set trust from remote input. Once a signed
-checkpoint exists, removing the setting or the trust fails closed, and an older binary cannot
-enforce it: to roll back, suspend the operator and review the real child state. Controllers
-keep acting on declarations delivered before a plan expired.
+checkpoint exists, removing the setting or the trust fails closed: to roll back, suspend the
+operator and review the real child state.
 
 ## Upgrade and rollback
 
-All CRDs serve and store the experimental `v1alpha1` API; there is no supported public
-cross-release migration path yet, and the managed Upgrade and database-switch operations are
-not qualified. Do not use those resources in place of a tested migration.
+All CRDs serve and store the experimental `v1alpha1` API; there is no supported
+cross-release migration path yet.
 
 - Helm does not update CRDs in `crds/`. Apply the reviewed CRDs **before** changing the
   image (`kubectl apply --server-side -f "$chart_path/crds/"`), keep a private backup of the
@@ -65,10 +62,9 @@ not qualified. Do not use those resources in place of a tested migration.
   `kubectl -n "$namespace" get hankoapplications --field-selector="spec.realmRef=$realm" --limit=1 -o name`
   (same for `hankoserviceaccounts`); an unsupported-selector error blocks the upgrade.
 - Keep object UIDs, owner references, approvals, ownership markers, rotation journals and
-  checkpoints. Clearing status or adding markers to bypass a refusal is not a migration.
-  An older image may not understand newer checkpoints: inspect in-flight operations and
-  stop writers when their state is unclear. Keycloak changes and runtime outputs do not
-  roll back with the image.
+  checkpoints; never clear status or add markers to bypass a refusal. An older image may not
+  understand newer checkpoints. Keycloak changes and runtime outputs do not roll back with
+  the image.
 - `helm upgrade` back to the previous chart and values reverts configuration only. Old
   releases served metrics over plain HTTP: disable metrics or restore equivalent trust
   before such a rollback.
@@ -76,19 +72,13 @@ not qualified. Do not use those resources in place of a tested migration.
   [SECURITY.md](../SECURITY.md)). The supported Kubernetes and Keycloak window is the
   generated block in [secure deployment](secure-deployment.md#upgrade-and-rollback).
 
-Changing the API (contributors): prefer additive optional fields; a required field, tighter
-validation, changed default, rename or removal needs fixtures and migration and rollback
-notes in the same change. `make preflight` compares exported types and CRD schemas with
-reviewed snapshots: review a difference, never regenerate a snapshot to silence it.
-
 ## Leader failover and provider outage
 
 `kubectl -n "$namespace" get lease hanko-operator.hanko.sh -o jsonpath='{.spec.holderIdentity}'`
 shows the leader; deleting the confirmed leader Pod hands the lease to another replica.
 During a provider outage keep fail-closed states and do not restart every replica. Repair
-the CA, endpoint or credential through your administrator process, restart the Deployment
-only when the Keycloak trust loaded at start changed, and wait for the current
-`observedGeneration`. Never disable TLS verification or paste provider error bodies in a ticket.
+the CA, endpoint or credential, restart the Deployment only when the Keycloak trust loaded at
+start changed, and wait for the current `observedGeneration`. Never disable TLS verification.
 
 ### Provider refusal reasons
 
@@ -128,14 +118,12 @@ gone: delete them in dependency order, never force-remove finalizers.
 For when normal recovery cannot finish and two administrators accept **orphaned Keycloak
 state and Kubernetes garbage collection**. The tool never contacts Keycloak. Supported kinds:
 Application, Realm, Role, Organization, ServiceAccount, WorkloadTrust, Theme and
-ResourceServer (finalizers allowlisted in `tools/operations/finalizer_recovery.py`); never
-patch `finalizers: []`.
+ResourceServer; never patch `finalizers: []`.
 
 1. A cluster administrator installs `config/recovery/{approval-policy,audit-access,target-access}.yaml`
    (the last in the target namespace); the operator gets none of these rights. Map two human
    identities to the groups `hanko:recovery-executors` and `hanko:recovery-approvers` with
-   distinct usernames (service accounts and `system:` users are refused). These are privileged
-   roles: restrict them and keep external API audit logs.
+   distinct usernames (service accounts and `system:` users are refused). Restrict these privileged roles.
 2. Freeze Helm and GitOps and scale **every** operator Deployment to zero; the tool refuses
    otherwise.
 3. Plan, request, approve (by the other identity, after reviewing the effects) and execute.
