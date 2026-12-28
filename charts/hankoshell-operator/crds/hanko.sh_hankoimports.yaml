@@ -96,6 +96,38 @@ spec:
                   description: RealmRetirement names the leftover objects to delete
                     from one realm.
                   properties:
+                    groupRoles:
+                      description: |-
+                        GroupRoles lists the realm roles to take away from groups. Neither the
+                        role nor the group is deleted.
+                      items:
+                        description: GroupRoleRetirement names one realm role granted
+                          by one group.
+                        properties:
+                          group:
+                            description: Group is the full path of the group, such
+                              as /team/legacy.
+                            maxLength: 1024
+                            minLength: 2
+                            pattern: ^(/[^\x00-\x1F\x7F/]+)+$
+                            type: string
+                          realmRole:
+                            description: RealmRole is the exact name of the realm
+                              role to take away.
+                            maxLength: 255
+                            minLength: 1
+                            pattern: ^[^\x00-\x1F\x7F]+$
+                            type: string
+                        required:
+                        - group
+                        - realmRole
+                        type: object
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - group
+                      - realmRole
+                      x-kubernetes-list-type: map
                     groups:
                       description: Groups lists the full paths of the groups to delete,
                         such as /team/legacy.
@@ -129,9 +161,10 @@ spec:
                   - realm
                   type: object
                   x-kubernetes-validations:
-                  - message: name at least one realm role or group
+                  - message: name at least one realm role, group or group role
                     rule: (has(self.realmRoles) && size(self.realmRoles) > 0) || (has(self.groups)
-                      && size(self.groups) > 0)
+                      && size(self.groups) > 0) || (has(self.groupRoles) && size(self.groupRoles)
+                      > 0)
                 maxItems: 8
                 type: array
                 x-kubernetes-list-map-keys:
@@ -480,6 +513,12 @@ spec:
                   description: RetirementStatus reports one named object of a retirement
                     operation.
                   properties:
+                    group:
+                      default: ""
+                      description: Group is the path of the group that loses the role,
+                        for a GroupRole.
+                      maxLength: 1024
+                      type: string
                     holders:
                       description: Holders counts what still uses the object, up to
                         100.
@@ -491,10 +530,11 @@ spec:
                         100 holders.
                       type: boolean
                     kind:
-                      description: Kind is RealmRole or Group.
+                      description: Kind is RealmRole, Group or GroupRole.
                       enum:
                       - RealmRole
                       - Group
+                      - GroupRole
                       type: string
                     message:
                       description: Message explains what to do, without naming any
@@ -533,12 +573,13 @@ spec:
                   - realm
                   - state
                   type: object
-                maxItems: 256
+                maxItems: 384
                 type: array
                 x-kubernetes-list-map-keys:
                 - realm
                 - kind
                 - name
+                - group
                 x-kubernetes-list-type: map
               skipped:
                 description: Skipped holds counts of resources that were not imported

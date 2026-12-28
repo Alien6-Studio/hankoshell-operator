@@ -26,6 +26,7 @@ const (
 	methodsGetPut           = "GET,PUT"
 	methodsPutDelete        = "PUT,DELETE"
 	methodsGetPutDelete     = "GET,PUT,DELETE"
+	methodsGetPostDelete    = "GET,POST,DELETE"
 	pathAdminRealms         = "/admin/realms"
 	pathAdminRealm          = "/admin/realms/{realm}"
 	permViewManageRealm     = "view-realm / manage-realm"
@@ -65,7 +66,7 @@ var adminOperations = []AdminOperation{
 	{opClientRoles, methodsGetPost, "/admin/realms/{realm}/clients/{client}/roles", permViewManageClients},
 	{opClientRoles, methodsGetPutDelete, "/admin/realms/{realm}/clients/{client}/roles/{role}", permViewManageClients},
 	{opClientRoles, "GET", "/admin/realms/{realm}/clients/{client}/roles/{role}/composites", "view-clients"},
-	{"client-scopes", "GET,POST,DELETE", "/admin/realms/{realm}/clients/{client}/scope-mappings/realm", "view-clients / manage-clients and permission to map the realm role"},
+	{"client-scopes", methodsGetPostDelete, "/admin/realms/{realm}/clients/{client}/scope-mappings/realm", "view-clients / manage-clients and permission to map the realm role"},
 	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/default-default-client-scopes", permViewOrManageClients},
 	{opOAuthClientScopes, "GET", "/admin/realms/{realm}/default-optional-client-scopes", permViewOrManageClients},
 	{opOAuthClientScopes, "POST", "/admin/realms/{realm}/client-scopes", permManageClients},
@@ -84,6 +85,7 @@ var adminOperations = []AdminOperation{
 	{"workload-trust-flow", "GET", "/admin/realms/{realm}/authentication/flows", "view-realm"},
 	{"workload-trust-flow", "GET", "/admin/realms/{realm}/authentication/flows/{alias}/executions", "view-realm"},
 	{opIdentityProviders, methodsPutDelete, "/admin/realms/{realm}/identity-provider/instances/{alias}", "manage-identity-providers"},
+	{"identity-provider-cleanup-users", "GET", realmUsersPath, "view-users or manage-users; removal count for one idpAlias only, max=101"},
 	{"identity-provider-mappers", methodsGetPost, "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers", "view-identity-providers / manage-identity-providers"},
 	{"identity-provider-mappers", methodsPutDelete, "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mapper}", "manage-identity-providers"},
 	{"groups", "GET", "/admin/realms/{realm}/group-by-path/{path...}", "view-users or manage-users"},
@@ -92,7 +94,7 @@ var adminOperations = []AdminOperation{
 	{"group-cleanup-members", "GET", "/admin/realms/{realm}/groups/{group}/members", "view-users or manage-users; cleanup count only, max=1 or max=101"},
 	{"groups", methodsGetPost, "/admin/realms/{realm}/groups/{group}/children", permViewManageUsers},
 	{opGroupRoles, "GET", "/admin/realms/{realm}/groups/{group}/role-mappings", "view-users"},
-	{opGroupRoles, methodsGetPost, "/admin/realms/{realm}/groups/{group}/role-mappings/realm", "view-users / manage-users and permission to map the realm role"},
+	{opGroupRoles, methodsGetPostDelete, "/admin/realms/{realm}/groups/{group}/role-mappings/realm", "view-users / manage-users and permission to map the realm role"},
 	{opGroupRoles, methodsGetPost, "/admin/realms/{realm}/groups/{group}/role-mappings/clients/{client}", "view-users / manage-users and permission to map the client role"},
 	{"organizations", methodsGetPost, "/admin/realms/{realm}/organizations", "view-organizations / manage-organizations or manage-realm"},
 	{"organizations", methodsGetPutDelete, "/admin/realms/{realm}/organizations/{organization}", "view-organizations / manage-organizations or manage-realm"},
@@ -120,7 +122,7 @@ var adminOperations = []AdminOperation{
 	{opBoundedDelegation, "GET", "/admin/realms/{realm}/clients/{client}/service-account-user", "view-clients and view-users; UID-verified software client only"},
 	{opBoundedDelegation, "GET", "/admin/realms/{realm}/users/{user}/role-mappings/realm/composite", "view-users; verified software service-account ID only"},
 	{opBoundedDelegation, "GET", "/admin/realms/{realm}/users/{user}/groups", "view-users; verified software service-account ID only, max=129"},
-	{"service-account-roles", "GET,POST,DELETE", "/admin/realms/{realm}/users/{user}/role-mappings/realm", "view-users / manage-users and permission to map the realm role; service account of the owned m2m client only"},
+	{"service-account-roles", methodsGetPostDelete, "/admin/realms/{realm}/users/{user}/role-mappings/realm", "view-users / manage-users and permission to map the realm role; service account of the owned m2m client only"},
 }
 
 // AdminOperations returns an independent copy for documentation and regression
@@ -234,10 +236,8 @@ func (c *Client) responseBudget(req *http.Request) (int64, error) {
 	if isPublicProtocolDocument(req.Method, path) {
 		return publicProtocolResponseBudget(req)
 	}
-	if cleanupMembershipPath(path) {
-		if err := validateCleanupMembershipQuery(req.URL.Query()); err != nil {
-			return 0, err
-		}
+	if err := validateHolderRead(path, req.URL.Query()); err != nil {
+		return 0, err
 	}
 	return c.adminResponseBudget(req.Method, path)
 }
@@ -278,6 +278,7 @@ func boundedDependentQuery(key, value string) bool {
 }
 
 const (
+	realmUsersPath = "/admin/realms/{realm}/users"
 	roleUsersPath  = "/admin/realms/{realm}/roles/{role}/users"
 	roleGroupsPath = "/admin/realms/{realm}/roles/{role}/groups"
 )
@@ -294,6 +295,26 @@ func cleanupMembershipPath(path string) bool {
 		}
 	}
 	return false
+}
+
+func validateHolderRead(path string, query url.Values) error {
+	if matchAdminPath(realmUsersPath, path) {
+		return validateLinkedUsersQuery(query)
+	}
+	if cleanupMembershipPath(path) {
+		return validateCleanupMembershipQuery(query)
+	}
+	return nil
+}
+
+// validateLinkedUsersQuery admits the user list only to count the accounts
+// linked to one identity provider, never to browse people.
+func validateLinkedUsersQuery(query url.Values) error {
+	if alias := query["idpAlias"]; len(alias) != 1 || strings.TrimSpace(alias[0]) == "" {
+		return fmt.Errorf("user reads require one identity provider alias")
+	}
+	query.Del("idpAlias")
+	return validateCleanupMembershipQuery(query)
 }
 
 func validateCleanupMembershipQuery(query url.Values) error {

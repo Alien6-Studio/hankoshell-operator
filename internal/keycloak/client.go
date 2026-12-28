@@ -291,6 +291,8 @@ type RealmSpec struct {
 	LoginTheme  string
 	EmailTheme  *string
 	Enabled     bool
+	// Localization is nil when the languages are not managed.
+	Localization *Localization
 	// OwnerUID identifies the declaring resource. It is stored on the realm.
 	OwnerUID string
 	// SMTP is nil when the mail server is not managed.
@@ -375,6 +377,7 @@ func createRealmPayload(spec RealmSpec) map[string]any {
 	if spec.EmailTheme != nil {
 		payload["emailTheme"] = *spec.EmailTheme
 	}
+	spec.Localization.apply(payload)
 	if attributes := managedRealmAttributes(spec); len(attributes) > 0 {
 		payload["attributes"] = attributes
 	}
@@ -448,6 +451,7 @@ func updateRealmPayload(spec RealmSpec) map[string]any {
 	if spec.EmailTheme != nil {
 		payload["emailTheme"] = *spec.EmailTheme
 	}
+	spec.Localization.apply(payload)
 	if attributes := managedRealmAttributes(spec); len(attributes) > 0 {
 		payload["attributes"] = attributes
 	}

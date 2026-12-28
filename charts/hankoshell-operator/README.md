@@ -15,7 +15,7 @@ for declarations and upgrade guidance.
 Machine-to-machine applications can also grant declared realm roles to their
 service account with `serviceAccountRealmRoles`; this requires `manage-users`.
 
-Chart **1.3.0** uses the published operator **1.3.0** image. See the
+Chart **1.3.1** uses the published operator **1.3.1** image. See the
 [chart release notes](https://github.com/Alien6-Studio/hankoshell-operator/blob/main/CHART_CHANGELOG.md)
 for chart updates.
 
@@ -35,7 +35,7 @@ Install a published chart from GHCR:
 
 ```sh
 helm upgrade --install hankoshell-operator \
-  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.3.0 \
+  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.3.1 \
   --namespace auth --create-namespace \
   --values operator-values.yaml --wait --timeout 5m
 ```

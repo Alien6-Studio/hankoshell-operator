@@ -64,7 +64,7 @@ type HankoImportSpec struct {
 }
 
 // RealmRetirement names the leftover objects to delete from one realm.
-// +kubebuilder:validation:XValidation:rule="(has(self.realmRoles) && size(self.realmRoles) > 0) || (has(self.groups) && size(self.groups) > 0)",message="name at least one realm role or group"
+// +kubebuilder:validation:XValidation:rule="(has(self.realmRoles) && size(self.realmRoles) > 0) || (has(self.groups) && size(self.groups) > 0) || (has(self.groupRoles) && size(self.groupRoles) > 0)",message="name at least one realm role, group or group role"
 type RealmRetirement struct {
 	// Realm is the Keycloak realm name. The master realm is always refused.
 	// +kubebuilder:validation:Required
@@ -88,6 +88,29 @@ type RealmRetirement struct {
 	// +kubebuilder:validation:items:MaxLength=1024
 	// +kubebuilder:validation:items:Pattern=`^(/[^\x00-\x1F\x7F/]+)+$`
 	Groups []string `json:"groups,omitempty"`
+
+	// GroupRoles lists the realm roles to take away from groups. Neither the
+	// role nor the group is deleted.
+	// +listType=map
+	// +listMapKey=group
+	// +listMapKey=realmRole
+	// +kubebuilder:validation:MaxItems=16
+	GroupRoles []GroupRoleRetirement `json:"groupRoles,omitempty"`
+}
+
+// GroupRoleRetirement names one realm role granted by one group.
+type GroupRoleRetirement struct {
+	// Group is the full path of the group, such as /team/legacy.
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=1024
+	// +kubebuilder:validation:Pattern=`^(/[^\x00-\x1F\x7F/]+)+$`
+	Group string `json:"group"`
+
+	// RealmRole is the exact name of the realm role to take away.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^[^\x00-\x1F\x7F]+$`
+	RealmRole string `json:"realmRole"`
 }
 
 // RetirementStatus reports one named object of a retirement operation.
@@ -96,13 +119,18 @@ type RetirementStatus struct {
 	// +kubebuilder:validation:MaxLength=255
 	Realm string `json:"realm"`
 
-	// Kind is RealmRole or Group.
-	// +kubebuilder:validation:Enum=RealmRole;Group
+	// Kind is RealmRole, Group or GroupRole.
+	// +kubebuilder:validation:Enum=RealmRole;Group;GroupRole
 	Kind string `json:"kind"`
 
 	// Name is the role name or the group path.
 	// +kubebuilder:validation:MaxLength=1024
 	Name string `json:"name"`
+
+	// Group is the path of the group that loses the role, for a GroupRole.
+	// +kubebuilder:default=""
+	// +kubebuilder:validation:MaxLength=1024
+	Group string `json:"group,omitempty"`
 
 	// State is Eligible (dry run only), Blocked, Retired or Absent.
 	// +kubebuilder:validation:Enum=Eligible;Blocked;Retired;Absent
@@ -150,7 +178,8 @@ type HankoImportStatus struct {
 	// +listMapKey=realm
 	// +listMapKey=kind
 	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=256
+	// +listMapKey=group
+	// +kubebuilder:validation:MaxItems=384
 	Retirements []RetirementStatus `json:"retirements,omitempty"`
 	// Phase: Pending | Scanning | Applying | Done | Failed
 	// +kubebuilder:validation:Enum=Pending;Scanning;Applying;Done;Failed

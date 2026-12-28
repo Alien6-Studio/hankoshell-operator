@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 )
 
@@ -39,6 +40,30 @@ func TestHolderReadsAreBounded(t *testing.T) {
 	}
 }
 
+func TestUserReadsOnlyCountLinkedAccounts(t *testing.T) {
+	for query, allowed := range map[string]bool{
+		"first=0&max=101&briefRepresentation=true&idpAlias=entra": true,
+		"first=0&max=101": false, "first=0&max=101&idpAlias=": false, "first=0&max=101&idpAlias=a&idpAlias=b": false,
+		"first=0&max=1000&idpAlias=entra": false, "first=0&max=101&idpAlias=entra&search=name": false, "idpAlias=entra": false,
+	} {
+		values, err := url.ParseQuery(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateLinkedUsersQuery(values); (err == nil) != allowed {
+			t.Errorf("%s: allowed %t, got %v", query, allowed, err)
+		}
+	}
+	client := holderServer(t, map[string]string{"/admin/realms/r/users": "[{}]"})
+	if users, err := client.CountIdentityProviderUsers(t.Context(), "r", "a&b"); err != nil || users != (Holders{Count: 1}) {
+		t.Fatalf("linked users: %+v, %v", users, err)
+	}
+	var all []json.RawMessage
+	if err := client.get(t.Context(), "/admin/realms/r/users", &all); err == nil {
+		t.Fatal("the user list was readable without an identity provider alias")
+	}
+}
+
 func holderServer(t *testing.T, responses map[string]string) *Client {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -66,9 +91,10 @@ func TestHolderCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := holderServer(t, map[string]string{
-		"/admin/realms/r/groups/g/members": "[{},{}]",
-		"/admin/realms/r/roles/a/users":    string(many),
-		"/admin/realms/r/roles/a/groups":   "[]",
+		"/admin/realms/r/groups/g/members":  "[{},{}]",
+		"/admin/realms/r/roles/a/users":     string(many),
+		"/admin/realms/r/roles/a/groups":    string(many),
+		"/admin/realms/r/groups/g/children": `[{"id":"id-1","path":"/g/one"},{"id":"id-2"}]`,
 	})
 	members, err := client.CountGroupMembers(t.Context(), "r", "g")
 	if err != nil || members != (Holders{Count: 2}) {
@@ -78,9 +104,15 @@ func TestHolderCounts(t *testing.T) {
 	if err != nil || users != (Holders{Count: MaxReportedHolders, Truncated: true}) {
 		t.Fatalf("users: %+v, %v", users, err)
 	}
-	groups, err := client.CountRealmRoleGroups(t.Context(), "r", "a")
-	if err != nil || groups != (Holders{}) {
-		t.Fatalf("groups: %+v, %v", groups, err)
+	if _, truncated, err := client.RealmRoleGroups(t.Context(), "r", "a"); err != nil || !truncated {
+		t.Fatalf("a partial group list was reported as complete: %v", err)
+	}
+	children, truncated, err := client.GroupChildren(t.Context(), "r", "g")
+	if err != nil || truncated || !slices.Equal(children, []string{"/g/one", "id-2"}) {
+		t.Fatalf("children: %v, %v, %v", children, truncated, err)
+	}
+	if _, _, err := client.GroupChildren(t.Context(), "r", "missing"); err == nil {
+		t.Fatal("unreadable subgroups were reported as absent")
 	}
 	if _, err := client.CountGroupMembers(t.Context(), "r", "missing"); err == nil {
 		t.Fatal("an unreadable group was reported as unused")

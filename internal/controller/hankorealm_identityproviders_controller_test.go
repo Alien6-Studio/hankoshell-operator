@@ -24,6 +24,8 @@ type realmIdentityProviderServer struct {
 	mapperCreates   int
 	mapperUpdates   int
 	providerDeletes []string
+	linkedUsers     map[string]int
+	usersStatus     int
 }
 
 func newRealmIdentityProviderServer(t *testing.T) (*realmIdentityProviderServer, *httptest.Server) {
@@ -118,6 +120,12 @@ func newRealmIdentityProviderServer(t *testing.T) (*realmIdentityProviderServer,
 			state.providers = kept
 			state.providerDeletes = append(state.providerDeletes, alias)
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/realms/alien6/users":
+			if state.usersStatus != 0 {
+				w.WriteHeader(state.usersStatus)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(make([]struct{}, state.linkedUsers[r.URL.Query().Get("idpAlias")]))
 		default:
 			http.NotFound(w, r)
 		}
@@ -194,6 +202,46 @@ func TestRealmIdentityProvidersReconcileFreshRealmIdempotentlyAndCleanOnlyOwned(
 	}
 	if len(state.providers) != 1 || state.providers[0].Alias != "unmanaged" {
 		t.Fatalf("unmanaged provider was changed: %+v", state.providers)
+	}
+}
+
+func TestRealmIdentityProviderRemovalKeepsLinkedAccounts(t *testing.T) {
+	for name, test := range map[string]struct {
+		linked, status int
+		message        string
+		reason         string
+	}{
+		"linked accounts":     {linked: 1, message: "linked accounts: 1)", reason: "UsersRemain"},
+		"many accounts":       {linked: 101, message: "linked accounts: more than 100)", reason: "UsersRemain"},
+		"count refused":       {status: http.StatusForbidden, message: "requires view-users", reason: "ReconcileFailed"},
+		"provider unreadable": {status: http.StatusServiceUnavailable, message: "cannot be counted", reason: "ReconcileFailed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, server := newRealmIdentityProviderServer(t)
+			state.providers = []keycloak.IdentityProvider{{Alias: "entra", ProviderID: "oidc", Enabled: true}}
+			state.linkedUsers = map[string]int{"entra": test.linked}
+			state.usersStatus = test.status
+			r := &HankoRealmReconciler{Client: newThemeClient(t)}
+			realm := &hankoshv1alpha1.HankoRealm{ObjectMeta: metav1.ObjectMeta{Name: "alien6", Namespace: "default"}}
+			realm.Status.ManagedIdentityProviders = []hankoshv1alpha1.ManagedRealmIdentityProviderReference{{Alias: "entra"}}
+			kc := keycloak.New(server.URL, "client", "secret", keycloak.WithInsecureHTTP())
+
+			err := r.reconcileRealmIdentityProviders(context.Background(), realm, kc)
+			if err == nil || !strings.Contains(err.Error(), test.message) || identityProviderFailureReason(err) != test.reason {
+				t.Fatalf("removal error = %v", err)
+			}
+			if len(state.providerDeletes) != 0 || len(realm.Status.ManagedIdentityProviders) != 1 {
+				t.Fatalf("deletes = %v, status = %+v", state.providerDeletes, realm.Status.ManagedIdentityProviders)
+			}
+
+			state.linkedUsers, state.usersStatus = nil, 0
+			if err := r.reconcileRealmIdentityProviders(context.Background(), realm, kc); err != nil {
+				t.Fatalf("removal after unlinking: %v", err)
+			}
+			if len(state.providerDeletes) != 1 || len(realm.Status.ManagedIdentityProviders) != 0 {
+				t.Fatalf("deletes = %v, status = %+v", state.providerDeletes, realm.Status.ManagedIdentityProviders)
+			}
+		})
 	}
 }
 

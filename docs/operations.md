@@ -94,6 +94,14 @@ start changed, and wait for the current `observedGeneration`. Never disable TLS 
 | `WorkloadBindingUnavailable`, `WorkloadTrustNotReady` | Restore the live workload UID, trust and native authentication |
 | `Unsupported`, `ProviderRequestRejected` | Keep the refusal; use a supported configuration |
 
+### Identity provider removal
+
+Deleting an identity provider in Keycloak drops the account links that go with it. When
+a provider leaves `spec.identityProviders` while accounts are linked to it, the operator
+keeps it and sets `IdentityProvidersReady=False` with reason `UsersRemain`. Declare the
+provider again, with `enabled: false` to stop its use, or unlink the accounts first.
+Renaming an alias is a removal. Deleting the realm is not covered by this check.
+
 ## Rotation and audit refusal
 
 `RotationFailed`, `SecretRotationFailed`, `SecretRotationRecoveryRequired`,

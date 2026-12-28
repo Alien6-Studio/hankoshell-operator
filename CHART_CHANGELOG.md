@@ -1,5 +1,10 @@
 # Helm chart changelog
 
+## 1.3.1
+
+hankoShell Helm chart 1.3.1 ships operator 1.3.1 and its updated CRDs. Install the
+CRDs before upgrading. Values and rights are unchanged.
+
 ## 1.3.0
 
 hankoShell Helm chart 1.3.0 ships operator 1.3.0 and its updated CRDs. Install the

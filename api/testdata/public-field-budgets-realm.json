@@ -156,7 +156,7 @@
       "path": "status.retirements",
       "type": "array",
       "bounds": {
-        "maxItems": 256
+        "maxItems": 384
       },
       "object": {
         "spec": {
@@ -195,7 +195,8 @@
       "bounds": {
         "enum": [
           "RealmRole",
-          "Group"
+          "Group",
+          "GroupRole"
         ]
       },
       "object": {
@@ -1005,6 +1006,179 @@
               "clientSecretRevision": "revision"
             }
           ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].groupRoles",
+      "type": "array",
+      "bounds": {
+        "maxItems": 16
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "groupRoles": [
+                {
+                  "group": "/legacy",
+                  "realmRole": "legacy"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].groupRoles[].group",
+      "type": "string",
+      "bounds": {
+        "minLength": 2,
+        "maxLength": 1024,
+        "pattern": "^(/[^\\x00-\\x1F\\x7F/]+)+$"
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "groupRoles": [
+                {
+                  "group": "/legacy",
+                  "realmRole": "legacy"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "spec.retire[].groupRoles[].realmRole",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "groupRoles": [
+                {
+                  "group": "/legacy",
+                  "realmRole": "legacy"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoImport",
+      "path": "status.retirements[].group",
+      "type": "string",
+      "bounds": {
+        "maxLength": 1024
+      },
+      "object": {
+        "spec": {
+          "sourceRef": "source",
+          "retire": [
+            {
+              "realm": "shared",
+              "realmRoles": [
+                "legacy"
+              ],
+              "groups": [
+                "/legacy"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "retirements": [
+            {
+              "realm": "shared",
+              "kind": "GroupRole",
+              "name": "legacy",
+              "state": "Retired",
+              "reason": "Deleted",
+              "message": "deleted",
+              "retiredAt": "2026-01-01T00:00:00Z",
+              "group": "/legacy"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.localization.defaultLocale",
+      "type": "string",
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 35
+      },
+      "object": {
+        "spec": {
+          "localization": {
+            "enabled": false,
+            "supportedLocales": [
+              "en"
+            ],
+            "defaultLocale": "en"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.localization.supportedLocales",
+      "type": "array",
+      "bounds": {
+        "maxItems": 64
+      },
+      "object": {
+        "spec": {
+          "localization": {
+            "enabled": false,
+            "supportedLocales": [
+              "en"
+            ],
+            "defaultLocale": "en"
+          }
+        }
+      }
+    },
+    {
+      "kind": "HankoRealm",
+      "path": "spec.localization.supportedLocales[]",
+      "type": "string",
+      "bounds": {
+        "maxLength": 35,
+        "pattern": "^[A-Za-z]{2,8}([-_][A-Za-z0-9]{1,8})*$"
+      },
+      "object": {
+        "spec": {
+          "localization": {
+            "enabled": false,
+            "supportedLocales": [
+              "en"
+            ],
+            "defaultLocale": "en"
+          }
         }
       }
     }

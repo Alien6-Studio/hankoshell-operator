@@ -28,6 +28,27 @@ type RealmOAuthConsentScope struct {
 	ClientID string `json:"clientID"`
 }
 
+// RealmLocalization declares the languages offered by a realm.
+// +kubebuilder:validation:XValidation:rule="!self.enabled || (has(self.supportedLocales) && size(self.supportedLocales) > 0 && has(self.defaultLocale))",message="supportedLocales and defaultLocale are required when localization is enabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultLocale) || (has(self.supportedLocales) && self.defaultLocale in self.supportedLocales)",message="defaultLocale must be one of supportedLocales"
+type RealmLocalization struct {
+	// Enabled turns Keycloak internationalization on or off.
+	Enabled bool `json:"enabled"`
+
+	// SupportedLocales lists the offered languages, such as en, fr or pt-BR.
+	// The installed themes must provide them.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=35
+	// +kubebuilder:validation:items:Pattern=`^[A-Za-z]{2,8}([-_][A-Za-z0-9]{1,8})*$`
+	SupportedLocales []string `json:"supportedLocales,omitempty"`
+
+	// DefaultLocale is used when the browser asks for no supported language.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=35
+	DefaultLocale string `json:"defaultLocale,omitempty"`
+}
+
 // HankoRealmSpec defines the desired state of a Keycloak realm.
 // +kubebuilder:validation:XValidation:rule="!(has(self.iamProfileRef) && has(self.securityProfile))",message="iamProfileRef and securityProfile are mutually exclusive"
 type HankoRealmSpec struct {
@@ -58,6 +79,10 @@ type HankoRealmSpec struct {
 	// the existing Keycloak setting; an explicit empty string restores its default.
 	// +kubebuilder:validation:MaxLength=255
 	EmailTheme *string `json:"emailTheme,omitempty"`
+
+	// Localization declares the languages of the realm. When omitted, the
+	// existing Keycloak settings are left untouched.
+	Localization *RealmLocalization `json:"localization,omitempty"`
 
 	// Roles lists realm-scoped roles managed additively by the operator.
 	// Existing roles not declared here are preserved.

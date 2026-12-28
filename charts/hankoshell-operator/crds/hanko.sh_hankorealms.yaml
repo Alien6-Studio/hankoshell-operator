@@ -257,6 +257,43 @@ spec:
                 x-kubernetes-list-map-keys:
                 - alias
                 x-kubernetes-list-type: map
+              localization:
+                description: |-
+                  Localization declares the languages of the realm. When omitted, the
+                  existing Keycloak settings are left untouched.
+                properties:
+                  defaultLocale:
+                    description: DefaultLocale is used when the browser asks for no
+                      supported language.
+                    maxLength: 35
+                    minLength: 1
+                    type: string
+                  enabled:
+                    description: Enabled turns Keycloak internationalization on or
+                      off.
+                    type: boolean
+                  supportedLocales:
+                    description: |-
+                      SupportedLocales lists the offered languages, such as en, fr or pt-BR.
+                      The installed themes must provide them.
+                    items:
+                      maxLength: 35
+                      pattern: ^[A-Za-z]{2,8}([-_][A-Za-z0-9]{1,8})*$
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - enabled
+                type: object
+                x-kubernetes-validations:
+                - message: supportedLocales and defaultLocale are required when localization
+                    is enabled
+                  rule: '!self.enabled || (has(self.supportedLocales) && size(self.supportedLocales)
+                    > 0 && has(self.defaultLocale))'
+                - message: defaultLocale must be one of supportedLocales
+                  rule: '!has(self.defaultLocale) || (has(self.supportedLocales) &&
+                    self.defaultLocale in self.supportedLocales)'
               loginTheme:
                 description: LoginTheme is the Keycloak theme applied to the realm
                   login page.
