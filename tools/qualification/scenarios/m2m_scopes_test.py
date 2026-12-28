@@ -154,7 +154,8 @@ def qualify(args, predecessor):
             reconciled = {name: fixture.get("hankoserviceaccount", name).get("status", {}).get("lastReconciled") for name in before}
             if scopes.READ in {s["name"] for s in before["scope-reader"]["defaults"]}:
                 raise ValueError("Predecessor did not reproduce the missing scope behavior")
-            values = json.loads(system.run([args.helm, "get", "values", "system", "-n", "auth", "--kubeconfig", fixture.config, "-o", "json"]))
+            # Every grant approved so far: the chart refuses to revoke a credential Secret still in use.
+            values = yaml.safe_load(fixture.sensitive_write_values.read_text())
             args.digest, fixture.chart_path = candidate, ROOT / "charts/hankoshell-operator"
             transition(fixture, fixture.chart_path, candidate, [("auth", "system-operator", "system", values)])
             for name in before:
