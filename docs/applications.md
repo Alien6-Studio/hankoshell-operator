@@ -149,3 +149,16 @@ Omit `authentication` for an open relay; credentials require TLS. For OAuth2 rep
 `secretRef` is read from the realm namespace and re-sent when the Secret changes;
 `vaultKey` makes Keycloak read its own vault. Values are never accepted inline. `EmailDeliveryReady=True` means Keycloak accepted the settings, not
 that mail is delivered: send a test. `SMTPSecretUnavailable` means a missing or empty Secret.
+
+## Realm languages
+
+`spec.localization` on a HankoRealm sets the languages of the sign-in pages and mail;
+without it, existing Keycloak settings are untouched. The themes must provide them.
+
+```yaml
+spec:
+  localization:
+    enabled: true
+    supportedLocales: [en, fr]
+    defaultLocale: en
+```

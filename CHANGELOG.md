@@ -1,8 +1,38 @@
 # Changelog
 
-## 1.3.0
+## 1.3.1
 
 <!-- release-notes:start -->
+### Release overview
+
+hankoShell Operator 1.3.1 protects sign-in links when an identity provider leaves a
+realm declaration, completes the retirement of leftover roles and groups, and
+declares realm languages.
+
+### Before you upgrade
+
+- Install the CRDs of this version first: Helm does not upgrade them.
+
+### Realms
+
+- An identity provider removed from a HankoRealm stays in Keycloak while users are
+  still linked to it. `IdentityProvidersReady` reports `UsersRemain`. Deleting it
+  would have permanently removed the links those users sign in with.
+- `spec.localization` declares the [languages of a realm](docs/applications.md#realm-languages).
+  Realms that do not use it keep their settings.
+
+### Cleanup
+
+- `spec.retire` works with the rights granted by the chart: it reads declarations in
+  the namespace of the operation. When it cannot read them, it deletes nothing and
+  reports `DeclarationsUnavailable`.
+- `spec.retire[].groupRoles` takes a realm role away from a group and deletes neither.
+- A dry run counts the groups and grants removed by the same operation, and a blocked
+  role names the groups that still grant it.
+<!-- release-notes:end -->
+
+## 1.3.0
+
 ### Release overview
 
 hankoShell Operator 1.3.0 stops rewriting unchanged Keycloak configuration,
@@ -71,7 +101,6 @@ the bounded-delegation extension 0.1.3.
 - Refreshed reviewed Go dependencies.
 
 The documentation is shorter and organized by task.
-<!-- release-notes:end -->
 
 ## 1.2.5
 

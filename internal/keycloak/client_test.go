@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -697,6 +698,57 @@ func TestUpdateRealmOptionalMFAReconcilesOTP(t *testing.T) {
 			}
 			if action["enabled"] != true || action["defaultAction"] != false {
 				t.Errorf("optional MFA must remain available without forced enrollment: %#v", action)
+			}
+		})
+	}
+}
+
+func TestUpdateRealmWritesDeclaredLanguagesOnce(t *testing.T) {
+	for name, test := range map[string]struct {
+		languages *keycloak.Localization
+		want      map[string]any
+	}{
+		"unmanaged": {nil, map[string]any{"internationalizationEnabled": true, "supportedLocales": []any{"en", "fr"}, "defaultLocale": "en"}},
+		"changed": {
+			&keycloak.Localization{Enabled: true, SupportedLocales: []string{"en", "de"}, DefaultLocale: "de"},
+			map[string]any{"internationalizationEnabled": true, "supportedLocales": []any{"en", "de"}, "defaultLocale": "de"},
+		},
+		"disabled": {
+			&keycloak.Localization{},
+			map[string]any{"internationalizationEnabled": false, "supportedLocales": []any{"en", "fr"}, "defaultLocale": "en"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			realm := map[string]any{"realm": "shared", "internationalizationEnabled": true, "supportedLocales": []any{"en", "fr"}, "defaultLocale": "en"}
+			writes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/realms/master/protocol/openid-connect/token":
+					_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":60}`))
+				case r.Method == http.MethodPut:
+					writes++
+					if err := json.NewDecoder(r.Body).Decode(&realm); err != nil {
+						t.Error(err)
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					_ = json.NewEncoder(w).Encode(realm)
+				}
+			}))
+			defer server.Close()
+			client := keycloak.New(server.URL, "client", "secret", keycloak.WithInsecureHTTP())
+			for range 2 {
+				if err := client.UpdateRealm(t.Context(), "shared", keycloak.RealmSpec{Enabled: true, Localization: test.languages}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if writes != 1 {
+				t.Fatalf("the same declaration was written %d times", writes)
+			}
+			for key, want := range test.want {
+				if !reflect.DeepEqual(realm[key], want) {
+					t.Fatalf("%s = %v, want %v", key, realm[key], want)
+				}
 			}
 		})
 	}

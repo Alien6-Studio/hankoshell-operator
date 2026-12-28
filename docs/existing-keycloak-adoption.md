@@ -98,9 +98,12 @@ spec:
     - realm: customers
       realmRoles: [legacy-admin]
       groups: [/team/legacy]
+      groupRoles:          # takes the role away; deletes neither
+        - {group: /team/active, realmRole: legacy-admin}
 ```
 
-Read `status.retirements`: each object is `Eligible`, `Absent` or `Blocked`. Then create a
+Read `status.retirements`: each object is `Eligible`, `Absent` or `Blocked`. The dry run
+counts the groups and grants that the same operation removes. Then create a
 new HankoImport without `dryRun` (a completed one never runs again). **Deletion in Keycloak
 is permanent.**
 
@@ -111,5 +114,8 @@ is permanent.**
 | `ProtectedRealm`, `ProtectedRole` | None: master, Keycloak and platform roles are never deleted |
 | `RealmNotFound` | Correct the realm name |
 
+The condition `RetirementReady` reports `DeclarationsUnavailable` when the operator cannot
+read the Hanko resources of its namespace: nothing is deleted until its rights are restored.
+
 Group names containing `/` are not supported. A HankoImport deletes with its instance's
-credentials (`manage-realm` for roles, `manage-users` for groups): limit who can create one.
+credentials (`manage-realm` for roles, `manage-users` for groups and their roles): limit who can create one.

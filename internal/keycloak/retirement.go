@@ -1,14 +1,19 @@
 package keycloak
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 )
 
 // MaxReportedHolders bounds how many holders of an object are counted.
 const MaxReportedHolders = 100
+
+// boundedHolderQuery reads one more holder than reported, to detect truncation.
+const boundedHolderQuery = "?first=0&max=101&briefRepresentation=true"
 
 // Holders counts what still uses a provider object. It carries no identity.
 type Holders struct {
@@ -26,15 +31,49 @@ func (c *Client) CountRealmRoleUsers(ctx context.Context, realm, role string) (H
 	return c.countHolders(ctx, adminRealmsPath+url.PathEscape(realm)+rolesSegment+url.PathEscape(role)+"/users")
 }
 
-// CountRealmRoleGroups counts the groups directly holding a realm role.
-func (c *Client) CountRealmRoleGroups(ctx context.Context, realm, role string) (Holders, error) {
-	return c.countHolders(ctx, adminRealmsPath+url.PathEscape(realm)+rolesSegment+url.PathEscape(role)+"/groups")
+// RealmRoleGroups lists the paths of the groups directly holding a realm role.
+// The second result is true when there are more than MaxReportedHolders.
+func (c *Client) RealmRoleGroups(ctx context.Context, realm, role string) ([]string, bool, error) {
+	return c.groupPaths(ctx, adminRealmsPath+url.PathEscape(realm)+rolesSegment+url.PathEscape(role)+"/groups")
+}
+
+// GroupChildren lists the paths of the direct subgroups of a group, with the
+// same bound as RealmRoleGroups.
+func (c *Client) GroupChildren(ctx context.Context, realm, groupID string) ([]string, bool, error) {
+	return c.groupPaths(ctx, adminRealmsPath+url.PathEscape(realm)+groupsSegment+url.PathEscape(groupID)+childrenSegment)
+}
+
+func (c *Client) groupPaths(ctx context.Context, path string) ([]string, bool, error) {
+	var groups []Group
+	if err := c.get(ctx, path+boundedHolderQuery, &groups); err != nil {
+		return nil, false, fmt.Errorf("list groups: %w", err)
+	}
+	paths := make([]string, 0, len(groups))
+	for _, group := range groups {
+		paths = append(paths, cmp.Or(group.Path, group.ID))
+	}
+	return paths, len(paths) > MaxReportedHolders, nil
+}
+
+// RemoveRealmRoleFromGroup takes one realm role away from a group.
+func (c *Client) RemoveRealmRoleFromGroup(ctx context.Context, realm, groupID string, role RealmRole) error {
+	path := adminRealmsPath + url.PathEscape(realm) + groupsSegment + url.PathEscape(groupID) + realmRoleMapSeg
+	return c.writeRealmRoleMappings(ctx, http.MethodDelete, path, []RealmRole{{ID: role.ID, Name: role.Name}})
+}
+
+// CountIdentityProviderUsers counts the users linked to an identity provider.
+// Keycloak drops these links when the provider is deleted.
+func (c *Client) CountIdentityProviderUsers(ctx context.Context, realm, alias string) (Holders, error) {
+	return c.countMatchingHolders(ctx, adminRealmsPath+url.PathEscape(realm)+"/users", "&idpAlias="+url.QueryEscape(alias))
 }
 
 func (c *Client) countHolders(ctx context.Context, path string) (Holders, error) {
+	return c.countMatchingHolders(ctx, path, "")
+}
+
+func (c *Client) countMatchingHolders(ctx context.Context, path, filter string) (Holders, error) {
 	var entries []json.RawMessage
-	query := fmt.Sprintf("?first=0&max=%d&briefRepresentation=true", MaxReportedHolders+1)
-	if err := c.get(ctx, path+query, &entries); err != nil {
+	if err := c.get(ctx, path+boundedHolderQuery+filter, &entries); err != nil {
 		return Holders{}, fmt.Errorf("count holders: %w", err)
 	}
 	return Holders{Count: min(len(entries), MaxReportedHolders), Truncated: len(entries) > MaxReportedHolders}, nil

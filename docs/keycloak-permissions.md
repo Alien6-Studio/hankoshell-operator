@@ -54,7 +54,7 @@ set the realm attribute `allowedProtocolMapperTypesForClientAdministrators` to
 | `serviceAccountRealmRoles` | `manage-users` plus permission to map the role; only when used |
 | Authorization services | `manage-clients` (referenced realm roles need `view-realm`) |
 | Organization principals in permissions | `manage-clients` plus `view-users` |
-| Identity providers, mappers, organization broker links | `manage-identity-providers` |
+| Identity providers, mappers, organization broker links | `manage-identity-providers`; removing a provider also needs `view-users` |
 | Organization groups and role mappings | `manage-users` plus readable referenced roles |
 | Native organizations | `manage-realm`, or `manage-organizations` |
 | Read-only import and Observe | `view-realm`, `view-clients`, `view-identity-providers`; add `view-users`, `view-authorization`, `view-organizations` for those surfaces |
@@ -235,6 +235,7 @@ with the executable catalog. Placeholders match one escaped path segment and
 | workload-trust-flow | GET | `/admin/realms/{realm}/authentication/flows` | view-realm |
 | workload-trust-flow | GET | `/admin/realms/{realm}/authentication/flows/{alias}/executions` | view-realm |
 | identity-providers | PUT,DELETE | `/admin/realms/{realm}/identity-provider/instances/{alias}` | manage-identity-providers |
+| identity-provider-cleanup-users | GET | `/admin/realms/{realm}/users` | view-users or manage-users; removal count for one idpAlias only, max=101 |
 | identity-provider-mappers | GET,POST | `/admin/realms/{realm}/identity-provider/instances/{alias}/mappers` | view-identity-providers / manage-identity-providers |
 | identity-provider-mappers | PUT,DELETE | `/admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mapper}` | manage-identity-providers |
 | groups | GET | `/admin/realms/{realm}/group-by-path/{path...}` | view-users or manage-users |
@@ -243,7 +244,7 @@ with the executable catalog. Placeholders match one escaped path segment and
 | group-cleanup-members | GET | `/admin/realms/{realm}/groups/{group}/members` | view-users or manage-users; cleanup count only, max=1 or max=101 |
 | groups | GET,POST | `/admin/realms/{realm}/groups/{group}/children` | view-users / manage-users |
 | group-roles | GET | `/admin/realms/{realm}/groups/{group}/role-mappings` | view-users |
-| group-roles | GET,POST | `/admin/realms/{realm}/groups/{group}/role-mappings/realm` | view-users / manage-users and permission to map the realm role |
+| group-roles | GET,POST,DELETE | `/admin/realms/{realm}/groups/{group}/role-mappings/realm` | view-users / manage-users and permission to map the realm role |
 | group-roles | GET,POST | `/admin/realms/{realm}/groups/{group}/role-mappings/clients/{client}` | view-users / manage-users and permission to map the client role |
 | organizations | GET,POST | `/admin/realms/{realm}/organizations` | view-organizations / manage-organizations or manage-realm |
 | organizations | GET,PUT,DELETE | `/admin/realms/{realm}/organizations/{organization}` | view-organizations / manage-organizations or manage-realm |

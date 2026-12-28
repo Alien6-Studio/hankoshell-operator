@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,8 +21,9 @@ import (
 )
 
 const (
-	retirementRole  = "RealmRole"
-	retirementGroup = "Group"
+	retirementRole      = "RealmRole"
+	retirementGroup     = "Group"
+	retirementGroupRole = "GroupRole"
 
 	retirementEligible = "Eligible"
 	retirementBlocked  = "Blocked"
@@ -28,7 +31,13 @@ const (
 	retirementAbsent   = "Absent"
 
 	retirementReady = "RetirementReady"
+
+	// maxRetirementMessage is the schema limit of a status message.
+	maxRetirementMessage = 512
 )
+
+// errDeclarationsUnavailable stops a retirement before anything is deleted.
+var errDeclarationsUnavailable = errors.New("declared roles and groups cannot be read")
 
 // retirementDeclarations indexes what live resources still declare.
 type retirementDeclarations struct {
@@ -52,6 +61,20 @@ type retirementPass struct {
 	kc       *keycloak.Client
 	declared retirementDeclarations
 	dryRun   bool
+	// planned holds what a dry run found eligible, so that the next objects are
+	// examined as if it were already gone. A real run reads the provider instead.
+	planned map[retirementKey]bool
+}
+
+type retirementKey struct{ realm, kind, name, group string }
+
+func keyOf(target *hankoshv1alpha1.RetirementStatus) retirementKey {
+	return retirementKey{target.Realm, target.Kind, target.Name, target.Group}
+}
+
+func (p *retirementPass) eligible(target *hankoshv1alpha1.RetirementStatus, message string) {
+	settle(target, retirementEligible, message)
+	p.planned[keyOf(target)] = true
 }
 
 // reconcileRetirement deletes the named leftover roles and groups once nothing
@@ -70,11 +93,12 @@ func (r *HankoImportReconciler) reconcileRetirement(ctx context.Context, operati
 	}
 	patch = client.MergeFromWithOptions(operation.DeepCopy(), client.MergeFromWithOptimisticLock{})
 
-	declared, err := r.retirementDeclarations(ctx)
+	declared, err := r.retirementDeclarations(ctx, operation.Namespace)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("list declared roles and groups: %w", err)
+		operation.Status.Retirements = retirementTargets(operation)
+		return r.recordRetirement(ctx, operation, patch, fmt.Errorf("%w: %w", errDeclarationsUnavailable, err))
 	}
-	pass := retirementPass{kc: kc, declared: declared, dryRun: operation.Spec.DryRun}
+	pass := retirementPass{kc: kc, declared: declared, dryRun: operation.Spec.DryRun, planned: map[retirementKey]bool{}}
 	results, passErr := pass.run(ctx, operation)
 	operation.Status.Retirements = results
 	return r.recordRetirement(ctx, operation, patch, passErr)
@@ -90,6 +114,10 @@ func (r *HankoImportReconciler) recordRetirement(ctx context.Context, operation 
 	result := ctrl.Result{}
 	conditions := &operation.Status.Conditions
 	switch {
+	case errors.Is(passErr, errDeclarationsUnavailable):
+		log.FromContext(ctx).Error(passErr, "retirement not started")
+		setCondition(conditions, retirementReady, metav1.ConditionFalse, "DeclarationsUnavailable", "the operator cannot read the resources of this namespace, so nothing is deleted; check its rights on Hanko resources")
+		result.RequeueAfter = requeueOnError
 	case passErr != nil:
 		log.FromContext(ctx).Error(iamcontract.SafeError(passErr), "retirement pass interrupted")
 		setCondition(conditions, retirementReady, metav1.ConditionFalse, "ProviderUnavailable", "Keycloak refused or failed a call; nothing further is deleted until the next attempt")
@@ -116,8 +144,8 @@ func (r *HankoImportReconciler) recordRetirement(ctx context.Context, operation 
 	return result, nil
 }
 
-// run handles groups before roles, and children before parents, so that one
-// operation can retire a whole leftover branch. On error it returns what is
+// run handles group roles, then groups, then roles, and children before parents,
+// so that one operation can retire a whole leftover branch. On error it returns what is
 // known so far, including deletions already made.
 func (p *retirementPass) run(ctx context.Context, operation *hankoshv1alpha1.HankoImport) ([]hankoshv1alpha1.RetirementStatus, error) {
 	results := retirementTargets(operation)
@@ -134,23 +162,26 @@ func (p *retirementPass) run(ctx context.Context, operation *hankoshv1alpha1.Han
 
 func retirementTargets(operation *hankoshv1alpha1.HankoImport) []hankoshv1alpha1.RetirementStatus {
 	var targets []hankoshv1alpha1.RetirementStatus
-	add := func(realm, kind, name string) {
-		target := hankoshv1alpha1.RetirementStatus{Realm: realm, Kind: kind, Name: name, State: retirementBlocked, Reason: "NotEvaluated", Message: "not evaluated yet"}
+	add := func(realm, kind, name, group string) {
+		target := hankoshv1alpha1.RetirementStatus{Realm: realm, Kind: kind, Name: name, Group: group, State: retirementBlocked, Reason: "NotEvaluated", Message: "not evaluated yet"}
 		for _, previous := range operation.Status.Retirements {
-			if previous.Realm == realm && previous.Kind == kind && previous.Name == name {
+			if keyOf(&previous) == keyOf(&target) {
 				target = previous
 			}
 		}
 		targets = append(targets, target)
 	}
 	for _, entry := range operation.Spec.Retire {
+		for _, grant := range entry.GroupRoles {
+			add(entry.Realm, retirementGroupRole, grant.RealmRole, grant.Group)
+		}
 		groups := slices.Clone(entry.Groups)
 		slices.SortStableFunc(groups, func(a, b string) int { return strings.Count(b, "/") - strings.Count(a, "/") })
 		for _, path := range groups {
-			add(entry.Realm, retirementGroup, path)
+			add(entry.Realm, retirementGroup, path, "")
 		}
 		for _, role := range entry.RealmRoles {
-			add(entry.Realm, retirementRole, role)
+			add(entry.Realm, retirementRole, role, "")
 		}
 	}
 	return targets
@@ -161,19 +192,60 @@ func (p *retirementPass) retire(ctx context.Context, target *hankoshv1alpha1.Ret
 		block(target, "ProtectedRealm", "the master realm is never modified by a retirement")
 		return nil
 	}
-	if target.Kind == retirementGroup {
+	switch target.Kind {
+	case retirementGroupRole:
+		return p.retireGroupRole(ctx, target)
+	case retirementGroup:
 		return p.retireGroup(ctx, target)
+	default:
+		return p.retireRole(ctx, target)
 	}
-	return p.retireRole(ctx, target)
+}
+
+// blockedRole keeps a role that is protected or that a live resource declares.
+func (p *retirementPass) blockedRole(target *hankoshv1alpha1.RetirementStatus) bool {
+	switch {
+	case isProviderManagedRole(target.Name) || isReservedAuthorityRole(target.Name):
+		block(target, "ProtectedRole", "this role belongs to Keycloak or to the platform")
+	case p.declared.roles[target.Realm][target.Name]:
+		block(target, "StillDeclared", "a live resource still declares or references this role; remove it first")
+	default:
+		return false
+	}
+	return true
+}
+
+// retireGroupRole takes a role away from a group and deletes neither.
+func (p *retirementPass) retireGroupRole(ctx context.Context, target *hankoshv1alpha1.RetirementStatus) error {
+	if p.blockedRole(target) {
+		return nil
+	}
+	group, err := p.namedGroup(ctx, target, target.Group)
+	if err != nil || group == nil {
+		return err
+	}
+	granted, blocked, err := p.blockedByAuthority(ctx, target, group)
+	if blocked || err != nil {
+		return err
+	}
+	index := slices.IndexFunc(granted, func(role keycloak.RealmRole) bool { return !role.ClientRole && role.Name == target.Name })
+	if index < 0 {
+		settle(target, retirementAbsent, "this group does not grant this role")
+		return nil
+	}
+	if p.dryRun {
+		p.eligible(target, "this group would lose this role; neither would be deleted")
+		return nil
+	}
+	if err := p.kc.RemoveRealmRoleFromGroup(ctx, target.Realm, group.ID, granted[index]); err != nil {
+		return fmt.Errorf("remove realm role from group: %w", err)
+	}
+	retired(target, "this group no longer grants this role")
+	return nil
 }
 
 func (p *retirementPass) retireRole(ctx context.Context, target *hankoshv1alpha1.RetirementStatus) error {
-	if isProviderManagedRole(target.Name) || isReservedAuthorityRole(target.Name) {
-		block(target, "ProtectedRole", "this role belongs to Keycloak or to the platform")
-		return nil
-	}
-	if p.declared.roles[target.Realm][target.Name] {
-		block(target, "StillDeclared", "a live resource still declares or references this role; remove it first")
+	if p.blockedRole(target) {
 		return nil
 	}
 	role, err := p.kc.GetRealmRole(ctx, target.Realm, target.Name)
@@ -184,22 +256,11 @@ func (p *retirementPass) retireRole(ctx context.Context, target *hankoshv1alpha1
 		block(target, "IdentityMismatch", "Keycloak returned another role for this name")
 		return nil
 	}
-	checks := []retirementCheck{
-		{"UsersRemain", "user(s) still hold this role", func() (keycloak.Holders, error) {
-			return p.kc.CountRealmRoleUsers(ctx, target.Realm, target.Name)
-		}},
-		{"GroupsRemain", "group(s) still grant this role", func() (keycloak.Holders, error) {
-			return p.kc.CountRealmRoleGroups(ctx, target.Realm, target.Name)
-		}},
-		{"CompositeRemain", "composite role(s) still include this role", func() (keycloak.Holders, error) {
-			return p.kc.CountCompositeParents(ctx, target.Realm, *role)
-		}},
-	}
-	if blocked, err := blockedByHolders(target, checks); blocked || err != nil {
+	if blocked, err := p.blockedByRoleHolders(ctx, target, *role); blocked || err != nil {
 		return err
 	}
 	if p.dryRun {
-		settle(target, retirementEligible, "nothing uses this role; it would be deleted")
+		p.eligible(target, "nothing uses this role once this operation is applied; it would be deleted")
 		return nil
 	}
 	// The checks take time: delete only the role that was examined.
@@ -214,98 +275,142 @@ func (p *retirementPass) retireRole(ctx context.Context, target *hankoshv1alpha1
 	if err := p.kc.DeleteRealmRole(ctx, target.Realm, target.Name); err != nil {
 		return fmt.Errorf("retire realm role: %w", err)
 	}
-	retired(target)
+	retired(target, "deleted from Keycloak")
 	return nil
 }
 
-func (p *retirementPass) retireGroup(ctx context.Context, target *hankoshv1alpha1.RetirementStatus) error {
-	group, err := p.kc.GetGroupByPath(ctx, target.Realm, target.Name)
-	if err != nil {
-		return p.missing(ctx, target, err)
+func (p *retirementPass) blockedByRoleHolders(ctx context.Context, target *hankoshv1alpha1.RetirementStatus, role keycloak.RealmRole) (bool, error) {
+	users, err := p.kc.CountRealmRoleUsers(ctx, target.Realm, target.Name)
+	if err != nil || blockedByCount(target, "UsersRemain", "user(s) still hold this role", users) {
+		return err == nil, err
 	}
-	if group.ID == "" || group.Path != target.Name {
+	groups, truncated, err := p.kc.RealmRoleGroups(ctx, target.Realm, target.Name)
+	if err != nil {
+		return false, err
+	}
+	groups = slices.DeleteFunc(groups, func(path string) bool {
+		return p.planned[retirementKey{target.Realm, retirementGroup, path, ""}] ||
+			p.planned[retirementKey{target.Realm, retirementGroupRole, target.Name, path}]
+	})
+	if blockedByGroups(target, "GroupsRemain", "group(s) still grant this role", groups, truncated) {
+		return true, nil
+	}
+	composites, err := p.kc.CountCompositeParents(ctx, target.Realm, role)
+	if err != nil {
+		return false, err
+	}
+	return blockedByCount(target, "CompositeRemain", "composite role(s) still include this role", composites), nil
+}
+
+// namedGroup resolves a group from its exact path. It returns nil once target
+// says why there is no group to examine.
+func (p *retirementPass) namedGroup(ctx context.Context, target *hankoshv1alpha1.RetirementStatus, path string) (*keycloak.Group, error) {
+	group, err := p.kc.GetGroupByPath(ctx, target.Realm, path)
+	if err != nil {
+		return nil, p.missing(ctx, target, err)
+	}
+	if group.ID == "" || group.Path != path {
 		block(target, "IdentityMismatch", "Keycloak returned another group for this path")
-		return nil
+		return nil, nil
 	}
 	// The path lookup may omit attributes; ownership needs the full object.
 	group, err = p.kc.GetGroup(ctx, target.Realm, group.ID)
 	if err != nil {
-		return p.missing(ctx, target, err)
+		return nil, p.missing(ctx, target, err)
 	}
-	if blocked, err := p.blockedByAuthority(ctx, target, group); blocked || err != nil {
+	return group, nil
+}
+
+func (p *retirementPass) retireGroup(ctx context.Context, target *hankoshv1alpha1.RetirementStatus) error {
+	group, err := p.namedGroup(ctx, target, target.Name)
+	if err != nil || group == nil {
 		return err
 	}
-	children, err := p.kc.HasGroupChildren(ctx, target.Realm, group.ID)
+	if _, blocked, err := p.blockedByAuthority(ctx, target, group); blocked || err != nil {
+		return err
+	}
+	children, truncated, err := p.kc.GroupChildren(ctx, target.Realm, group.ID)
 	if err != nil {
 		return fmt.Errorf("read subgroups: %w", err)
 	}
-	if children {
-		block(target, "SubgroupsRemain", "this group still has subgroups; retire them first or in the same operation")
+	children = slices.DeleteFunc(children, func(path string) bool {
+		return p.planned[retirementKey{target.Realm, retirementGroup, path, ""}]
+	})
+	if blockedByGroups(target, "SubgroupsRemain", "subgroup(s) must be retired first or in the same operation", children, truncated) {
 		return nil
 	}
-	checks := []retirementCheck{{"UsersRemain", "user(s) still belong to this group", func() (keycloak.Holders, error) {
-		return p.kc.CountGroupMembers(ctx, target.Realm, group.ID)
-	}}}
-	if blocked, err := blockedByHolders(target, checks); blocked || err != nil {
+	members, err := p.kc.CountGroupMembers(ctx, target.Realm, group.ID)
+	if err != nil {
 		return err
 	}
+	if blockedByCount(target, "UsersRemain", "user(s) still belong to this group", members) {
+		return nil
+	}
 	if p.dryRun {
-		settle(target, retirementEligible, "nothing uses this group; it would be deleted")
+		p.eligible(target, "nothing uses this group; it would be deleted")
 		return nil
 	}
 	if err := p.kc.DeleteGroup(ctx, target.Realm, group.ID); err != nil {
 		return fmt.Errorf("retire group: %w", err)
 	}
-	retired(target)
+	retired(target, "deleted from Keycloak")
 	return nil
 }
 
 // blockedByAuthority keeps a group that a live organization owns or that grants
-// a platform role.
-func (p *retirementPass) blockedByAuthority(ctx context.Context, target *hankoshv1alpha1.RetirementStatus, group *keycloak.Group) (bool, error) {
+// a platform role. It also returns the roles the group grants.
+func (p *retirementPass) blockedByAuthority(ctx context.Context, target *hankoshv1alpha1.RetirementStatus, group *keycloak.Group) ([]keycloak.RealmRole, bool, error) {
 	for _, uid := range group.Attributes[organization.OwnerUID] {
 		if p.declared.organizations[uid] {
-			block(target, "StillDeclared", "a live HankoOrganization owns this group; delete that resource instead")
-			return true, nil
+			block(target, "StillDeclared", "a live HankoOrganization owns this group; change that resource instead")
+			return nil, true, nil
 		}
 	}
 	granted, err := p.kc.InventoryGroupRoles(ctx, target.Realm, group.ID)
 	if err != nil {
-		return false, fmt.Errorf("read group roles: %w", err)
+		return nil, false, fmt.Errorf("read group roles: %w", err)
 	}
 	for _, role := range granted {
 		if !role.ClientRole && isReservedAuthorityRole(role.Name) {
 			block(target, "ProtectedRole", "this group grants a platform role")
-			return true, nil
+			return nil, true, nil
 		}
 	}
-	return false, nil
+	return granted, false, nil
 }
 
-type retirementCheck struct {
-	reason string
-	noun   string
-	count  func() (keycloak.Holders, error)
-}
-
-func blockedByHolders(target *hankoshv1alpha1.RetirementStatus, checks []retirementCheck) (bool, error) {
-	for _, check := range checks {
-		holders, err := check.count()
-		if err != nil {
-			return false, err
-		}
-		if holders.Count == 0 {
-			continue
-		}
-		prefix := ""
-		if holders.Truncated {
-			prefix = "more than "
-		}
-		block(target, check.reason, fmt.Sprintf("%s%d %s", prefix, holders.Count, check.noun))
-		target.Holders, target.HoldersTruncated = holders.Count, holders.Truncated
-		return true, nil
+func blockedByCount(target *hankoshv1alpha1.RetirementStatus, reason, noun string, holders keycloak.Holders) bool {
+	if holders.Count == 0 {
+		return false
 	}
-	return false, nil
+	block(target, reason, holderCount(holders)+" "+noun)
+	target.Holders, target.HoldersTruncated = holders.Count, holders.Truncated
+	return true
+}
+
+func holderCount(holders keycloak.Holders) string {
+	if holders.Truncated {
+		return fmt.Sprintf("more than %d", holders.Count)
+	}
+	return strconv.Itoa(holders.Count)
+}
+
+// blockedByGroups names the remaining groups, as far as the status field allows.
+// A truncated list always blocks: the groups it leaves out are unknown.
+func blockedByGroups(target *hankoshv1alpha1.RetirementStatus, reason, noun string, paths []string, truncated bool) bool {
+	count := min(len(paths), keycloak.MaxReportedHolders)
+	if truncated {
+		count = keycloak.MaxReportedHolders
+	}
+	if !blockedByCount(target, reason, noun, keycloak.Holders{Count: count, Truncated: truncated}) {
+		return false
+	}
+	message := []rune(target.Message + ": " + strings.Join(paths, ", "))
+	if len(message) > maxRetirementMessage {
+		message = append(message[:maxRetirementMessage-1], '…')
+	}
+	target.Message = string(message)
+	return true
 }
 
 // missing separates an absent object from an absent realm, so that a misspelled
@@ -331,11 +436,11 @@ func block(target *hankoshv1alpha1.RetirementStatus, reason, message string) {
 }
 
 func settle(target *hankoshv1alpha1.RetirementStatus, state, message string) {
-	*target = hankoshv1alpha1.RetirementStatus{Realm: target.Realm, Kind: target.Kind, Name: target.Name, State: state, Message: message}
+	*target = hankoshv1alpha1.RetirementStatus{Realm: target.Realm, Kind: target.Kind, Name: target.Name, Group: target.Group, State: state, Message: message}
 }
 
-func retired(target *hankoshv1alpha1.RetirementStatus) {
-	settle(target, retirementRetired, "deleted from Keycloak")
+func retired(target *hankoshv1alpha1.RetirementStatus, message string) {
+	settle(target, retirementRetired, message)
 	now := metav1.Now()
 	target.RetiredAt = &now
 }
@@ -344,17 +449,18 @@ func isProviderManagedRole(name string) bool {
 	return strings.HasPrefix(name, "default-roles-") || name == "offline_access" || name == "uma_authorization"
 }
 
-// retirementDeclarations reads every namespace: realms are shared between them.
+// retirementDeclarations reads the namespace of the operation, the only one the
+// operator watches and has rights on.
 // A resource being deleted no longer counts, so that a retirement can release a
 // HankoRole whose own cleanup is stuck on a remaining provider role.
-func (r *HankoImportReconciler) retirementDeclarations(ctx context.Context) (retirementDeclarations, error) {
+func (r *HankoImportReconciler) retirementDeclarations(ctx context.Context, namespace string) (retirementDeclarations, error) {
 	declared := retirementDeclarations{roles: map[string]map[string]bool{}, organizations: map[string]bool{}}
 	var roles hankoshv1alpha1.HankoRoleList
 	var realms hankoshv1alpha1.HankoRealmList
 	var applications hankoshv1alpha1.HankoApplicationList
 	var organizations hankoshv1alpha1.HankoOrganizationList
 	for _, list := range []client.ObjectList{&roles, &realms, &applications, &organizations} {
-		if err := r.importReader().List(ctx, list); err != nil {
+		if err := r.importReader().List(ctx, list, client.InNamespace(namespace)); err != nil {
 			return declared, err
 		}
 	}

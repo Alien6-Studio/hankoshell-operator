@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -9,12 +11,15 @@ import (
 	"sync"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/Alien6-Studio/hankoshell-operator/api/v1alpha1"
 )
@@ -26,6 +31,7 @@ type retirementProvider struct {
 	mu      sync.Mutex
 	routes  map[string]string
 	deleted []string
+	body    string
 }
 
 func newRetirementProvider(t *testing.T) (*retirementProvider, string) {
@@ -66,6 +72,8 @@ func (p *retirementProvider) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	case !found:
 		w.WriteHeader(http.StatusNotFound)
 	case req.Method == http.MethodDelete:
+		sent, _ := io.ReadAll(req.Body)
+		p.body = string(sent)
 		p.deleted = append(p.deleted, strings.TrimPrefix(path, retirementRealm))
 		delete(p.routes, path)
 		w.WriteHeader(http.StatusNoContent)
@@ -83,10 +91,38 @@ func retirementOperation(entry api.RealmRetirement) *api.HankoImport {
 
 func reconcileRetirementOnce(t *testing.T, url string, op *api.HankoImport, objects ...client.Object) (ctrl.Result, *HankoImportReconciler) {
 	t.Helper()
-	kube := fake.NewClientBuilder().WithScheme(controllerTestScheme(t)).WithStatusSubresource(op).WithObjects(append(objects, op)...).Build()
+	kube := fake.NewClientBuilder().WithScheme(controllerTestScheme(t)).WithStatusSubresource(op).WithObjects(append(objects, op)...).
+		WithInterceptorFuncs(namespacedListsOnly).Build()
 	provisionImportTestSource(t, kube, op, url)
 	r := &HankoImportReconciler{Client: kube, APIReader: kube}
 	return retirementReconcile(t, r, op), r
+}
+
+// namespacedListsOnly refuses what the chart does not grant: cluster-wide lists.
+var namespacedListsOnly = interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+	options := (&client.ListOptions{}).ApplyOptions(opts)
+	if options.Namespace == "" {
+		return apierrors.NewForbidden(schema.GroupResource{Group: "hanko.sh"}, "", errors.New("cluster-wide list"))
+	}
+	return c.List(ctx, list, opts...)
+}}
+
+func TestRetirementStopsWhenDeclarationsCannotBeRead(t *testing.T) {
+	provider, url := newRetirementProvider(t)
+	op := retirementOperation(api.RealmRetirement{Realm: "shared", RealmRoles: []string{"LEGACY"}, Groups: []string{"/old"}})
+	kube := fake.NewClientBuilder().WithScheme(controllerTestScheme(t)).WithStatusSubresource(op).WithObjects(op).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("no rights")
+		}}).Build()
+	provisionImportTestSource(t, kube, op, url)
+	result := retirementReconcile(t, &HankoImportReconciler{Client: kube, APIReader: kube}, op)
+	condition := meta.FindStatusCondition(op.Status.Conditions, retirementReady)
+	if condition == nil || condition.Reason != "DeclarationsUnavailable" || result.RequeueAfter != requeueOnError {
+		t.Fatalf("the refusal is not reported: %+v", op.Status)
+	}
+	if len(provider.deleted) != 0 || len(op.Status.Retirements) != 2 {
+		t.Fatalf("deleted %v, status %+v", provider.deleted, op.Status.Retirements)
+	}
 }
 
 func retirementReconcile(t *testing.T, r *HankoImportReconciler, op *api.HankoImport) ctrl.Result {
@@ -128,6 +164,86 @@ func TestRetirementDeletesOnlyNamedUnusedObjects(t *testing.T) {
 	}
 }
 
+const (
+	oldGroupGrants = `{"realmMappings":[{"id":"r-1","name":"LEGACY"}]}`
+	oldGroup       = `{"id":"g-1","path":"/old"}`
+	teamGroup      = `{"id":"g-2","path":"/old/team"}`
+)
+
+func TestRetirementRemovesRoleFromGroup(t *testing.T) {
+	provider, url := newRetirementProvider(t)
+	provider.routes[retirementRealm+"/groups/g-1/role-mappings"] = oldGroupGrants
+	provider.routes[retirementRealm+"/groups/g-1/role-mappings/realm"] = "[]"
+	op := retirementOperation(api.RealmRetirement{Realm: "shared", GroupRoles: []api.GroupRoleRetirement{
+		{Group: "/old", RealmRole: "LEGACY"}, {Group: "/old/team", RealmRole: "LEGACY"}, {Group: "/gone", RealmRole: "LEGACY"},
+	}})
+	reconcileRetirementOnce(t, url, op)
+	if want := []string{"/groups/g-1/role-mappings/realm"}; !slices.Equal(provider.deleted, want) {
+		t.Fatalf("deleted %v, want only the grant %v", provider.deleted, want)
+	}
+	if want := `[{"id":"r-1","name":"LEGACY"}]`; !strings.Contains(provider.body, want) {
+		t.Fatalf("removed %s, want %s", provider.body, want)
+	}
+	var states []string
+	for _, item := range op.Status.Retirements {
+		states = append(states, item.Group+" "+item.State)
+	}
+	if want := []string{"/old Retired", "/old/team Absent", "/gone Absent"}; !slices.Equal(states, want) || op.Status.Phase != "Done" {
+		t.Fatalf("states %v, want %v", states, want)
+	}
+}
+
+func TestRetirementDryRunReportsTheRealOutcome(t *testing.T) {
+	grant := []api.GroupRoleRetirement{{Group: "/old", RealmRole: "LEGACY"}}
+	for name, test := range map[string]struct {
+		entry   api.RealmRetirement
+		granted string
+		reason  string
+		message string
+	}{
+		"group retired too": {api.RealmRetirement{Groups: []string{"/old", "/old/team"}}, "[" + oldGroup + "," + teamGroup + "]", "", ""},
+		"grant retired too": {api.RealmRetirement{GroupRoles: grant}, "[" + oldGroup + "]", "", ""},
+		"other group":       {api.RealmRetirement{GroupRoles: grant}, "[" + oldGroup + "," + teamGroup + "]", "GroupsRemain", "1 group(s) still grant this role: /old/team"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider, url := newRetirementProvider(t)
+			provider.routes[retirementRealm+"/groups/g-1/role-mappings"] = oldGroupGrants
+			provider.routes[retirementRealm+"/groups/g-1/children"] = "[" + teamGroup + "]"
+			provider.routes[retirementRealm+"/roles/LEGACY/groups"] = test.granted
+			test.entry.Realm, test.entry.RealmRoles = "shared", []string{"LEGACY"}
+			op := retirementOperation(test.entry)
+			op.Spec.DryRun = true
+			reconcileRetirementOnce(t, url, op)
+			last := op.Status.Retirements[len(op.Status.Retirements)-1]
+			if last.Kind != retirementRole || last.Reason != test.reason || test.message != "" && last.Message != test.message {
+				t.Fatalf("role: %+v", last)
+			}
+			for _, item := range op.Status.Retirements[:len(op.Status.Retirements)-1] {
+				if item.State != retirementEligible {
+					t.Fatalf("not eligible: %+v", item)
+				}
+			}
+			if len(provider.deleted) != 0 {
+				t.Fatalf("dry run deleted %v", provider.deleted)
+			}
+		})
+	}
+}
+
+func TestRemainingGroupsFitTheStatus(t *testing.T) {
+	target := api.RetirementStatus{Realm: "shared", Kind: retirementRole, Name: "LEGACY"}
+	if blockedByGroups(&target, "GroupsRemain", "group(s)", nil, false) {
+		t.Fatal("blocked without a group")
+	}
+	if !blockedByGroups(&target, "GroupsRemain", "group(s)", nil, true) || !target.HoldersTruncated {
+		t.Fatalf("a partial list was treated as complete: %+v", target)
+	}
+	blockedByGroups(&target, "GroupsRemain", "group(s)", slices.Repeat([]string{"/équipe"}, 100), false)
+	if length := len([]rune(target.Message)); length != maxRetirementMessage {
+		t.Fatalf("message has %d characters", length)
+	}
+}
+
 func TestRetirementDryRunDeletesNothing(t *testing.T) {
 	provider, url := newRetirementProvider(t)
 	provider.routes[retirementRealm+"/groups/g-1/members"] = `[{"id":"private-user"}]`
@@ -165,9 +281,14 @@ func TestRetirementBlocksWhatIsStillUsed(t *testing.T) {
 			"/clients/c-1/roles":                  `[{"id":"cr-1","name":"admin","composite":true}]`,
 			"/clients/c-1/roles/admin/composites": `[{"id":"r-1","name":"LEGACY"}]`,
 		}, "CompositeRemain", 1},
+		"grant of a platform role": {api.RealmRetirement{Realm: "shared", GroupRoles: []api.GroupRoleRetirement{{Group: "/old", RealmRole: "HANKO_FLEET_ADMIN"}}}, nil, "ProtectedRole", 0},
+		"grant of a platform group": {
+			api.RealmRetirement{Realm: "shared", GroupRoles: []api.GroupRoleRetirement{{Group: "/old", RealmRole: "LEGACY"}}},
+			map[string]string{"/groups/g-1/role-mappings": `{"realmMappings":[{"id":"r-3","name":"HANKO_PLATFORM_ADMIN"}]}`}, "ProtectedRole", 0,
+		},
 		"other role":     {role, map[string]string{"/roles/LEGACY": `{"id":"r-9","name":"legacy"}`}, "IdentityMismatch", 0},
 		"members":        {group, map[string]string{"/groups/g-1/members": `[{"id":"private-user"}]`}, "UsersRemain", 1},
-		"subgroups":      {group, map[string]string{"/groups/g-1/children": `[{"id":"g-2"}]`}, "SubgroupsRemain", 0},
+		"subgroups":      {group, map[string]string{"/groups/g-1/children": `[{"id":"g-2","path":"/old/team"}]`}, "SubgroupsRemain", 1},
 		"platform grant": {group, map[string]string{"/groups/g-1/role-mappings": `{"realmMappings":[{"id":"r-3","name":"HANKO_PLATFORM_ADMIN"}]}`}, "ProtectedRole", 0},
 		"other group":    {group, map[string]string{"/group-by-path/old": `{"id":"g-1","path":"/Old"}`}, "IdentityMismatch", 0},
 		"master":         {api.RealmRetirement{Realm: "master", RealmRoles: []string{"admin"}}, nil, "ProtectedRealm", 0},
@@ -197,7 +318,7 @@ func TestRetirementBlocksWhatIsStillUsed(t *testing.T) {
 }
 
 func TestRetirementKeepsDeclaredObjects(t *testing.T) {
-	object := func(name string) metav1.ObjectMeta { return metav1.ObjectMeta{Name: name, Namespace: "other"} }
+	object := func(name string) metav1.ObjectMeta { return metav1.ObjectMeta{Name: name, Namespace: "test"} }
 	for name, declaring := range map[string]client.Object{
 		"role":         &api.HankoRole{ObjectMeta: object("r"), Spec: api.HankoRoleSpec{RealmRef: "shared", Name: "LEGACY"}},
 		"composite":    &api.HankoRole{ObjectMeta: object("r"), Spec: api.HankoRoleSpec{RealmRef: "shared", Name: "X", Composites: []string{"LEGACY"}}},
@@ -234,7 +355,7 @@ func TestRetirementReleasesRoleBeingDeletedAndResumes(t *testing.T) {
 	provider.routes[retirementRealm+"/roles/LEGACY/users"] = "!"
 	now := metav1.Now()
 	stuck := &api.HankoRole{
-		ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "other", DeletionTimestamp: &now, Finalizers: []string{"hanko.sh/fixture"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "test", DeletionTimestamp: &now, Finalizers: []string{"hanko.sh/fixture"}},
 		Spec:       api.HankoRoleSpec{RealmRef: "shared", Name: "LEGACY"},
 	}
 	op := retirementOperation(api.RealmRetirement{Realm: "shared", RealmRoles: []string{"LEGACY"}, Groups: []string{"/old"}})

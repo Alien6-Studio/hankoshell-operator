@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -457,7 +458,7 @@ func (r *HankoRealmReconciler) reconcileManagedRealmChildrenWithSecurity(ctx con
 	setRealmCollectionCondition(&realm.Status.Conditions, "RolesReady", "NoRolesDeclared", "no realm roles requested", "realm role", len(realm.Spec.Roles))
 	if err := r.reconcileRealmIdentityProvidersWithSecurity(ctx, realm, security, kc); err != nil {
 		realm.Status.Phase = "Error"
-		setCondition(&realm.Status.Conditions, "IdentityProvidersReady", metav1.ConditionFalse, "ReconcileFailed", err.Error())
+		setCondition(&realm.Status.Conditions, "IdentityProvidersReady", metav1.ConditionFalse, identityProviderFailureReason(err), err.Error())
 		_ = r.Status().Patch(ctx, realm, patch)
 		return fmt.Errorf("reconcile realm identity providers: %w", err)
 	}
@@ -692,11 +693,40 @@ func deleteStaleRealmIdentityProviders(ctx context.Context, realmName string, kc
 		if _, keep := seen[oldProvider.Alias]; keep {
 			continue
 		}
+		if err := checkIdentityProviderUnused(ctx, realmName, kc, oldProvider.Alias); err != nil {
+			return err
+		}
 		if err := kc.DeleteIdentityProvider(ctx, realmName, oldProvider.Alias); err != nil {
 			return fmt.Errorf("delete stale identity provider %q: %w", oldProvider.Alias, err)
 		}
 	}
 	return nil
+}
+
+var errIdentityProviderInUse = errors.New("accounts still sign in through it")
+
+// checkIdentityProviderUnused refuses a removal that would drop account links.
+// Keycloak cannot restore them, so an unreadable count refuses as well.
+func checkIdentityProviderUnused(ctx context.Context, realmName string, kc *keycloak.Client, alias string) error {
+	users, err := kc.CountIdentityProviderUsers(ctx, realmName, alias)
+	if err != nil {
+		return fmt.Errorf("identity provider %q is kept: its linked accounts cannot be counted (requires view-users): %w", alias, err)
+	}
+	if users.Count == 0 {
+		return nil
+	}
+	count := strconv.Itoa(users.Count)
+	if users.Truncated {
+		count = "more than " + count
+	}
+	return fmt.Errorf("identity provider %q is kept: %w (linked accounts: %s); declare it again, with enabled: false to stop its use, or unlink the accounts first", alias, errIdentityProviderInUse, count)
+}
+
+func identityProviderFailureReason(err error) string {
+	if errors.Is(err, errIdentityProviderInUse) {
+		return "UsersRemain"
+	}
+	return "ReconcileFailed"
 }
 
 func (r *HankoRealmReconciler) identityProviderForRealm(ctx context.Context, realm *hankoshv1alpha1.HankoRealm, spec hankoshv1alpha1.RealmIdentityProvider) (keycloak.IdentityProvider, error) {
@@ -971,6 +1001,11 @@ func realmSpecWithSecurity(realm *hankoshv1alpha1.HankoRealm, profile *hankoshv1
 		EmailTheme:  realm.Spec.EmailTheme,
 		Enabled:     true,
 		OwnerUID:    string(realm.UID),
+	}
+	if languages := realm.Spec.Localization; languages != nil {
+		rs.Localization = &keycloak.Localization{
+			Enabled: languages.Enabled, SupportedLocales: languages.SupportedLocales, DefaultLocale: languages.DefaultLocale,
+		}
 	}
 	if profile != nil {
 		applyRealmSecurityProfile(&rs, profile)

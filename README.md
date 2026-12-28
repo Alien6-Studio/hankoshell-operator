@@ -35,7 +35,7 @@ Install the versioned OCI chart:
 
 ```sh
 helm upgrade --install hankoshell-operator \
-  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.3.0 \
+  oci://ghcr.io/alien6-studio/charts/hankoshell-operator --version 1.3.1 \
   --namespace auth --create-namespace \
   --values operator-values.yaml --wait --timeout 5m
 ```
@@ -49,7 +49,7 @@ Install through the [OperatorHub alpha channel](docs/operatorhub.md) for an exis
 Keycloak deployment in one namespace. Check the guide for catalogue availability
 and the required administrator preparation.
 
-Operator **1.3.0** applies desired state only when it differs from Keycloak and
+Operator **1.3.1** applies desired state only when it differs from Keycloak and
 manages only the realms it created or that an administrator explicitly handed
 over. Read the [changelog](CHANGELOG.md) before upgrading, prepare the
 [Keycloak permissions](docs/keycloak-permissions.md), and install the matching

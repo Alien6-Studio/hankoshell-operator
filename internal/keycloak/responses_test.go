@@ -86,6 +86,9 @@ func TestAllKeycloakOperationsBoundNetworkReadsAndCloseBodies(t *testing.T) {
 					if strings.HasSuffix(operation.Capability, "cleanup-members") {
 						request.URL.RawQuery = "first=0&max=1"
 					}
+					if operation.Capability == "identity-provider-cleanup-users" {
+						request.URL.RawQuery = "first=0&max=1&idpAlias=fixture"
+					}
 					if operation.Capability == "bounded-delegation" {
 						request = request.WithContext(context.WithValue(request.Context(), boundedDelegationReadKey{},
 							boundedDelegationRead{realm: "fixture", clientID: "fixture", userID: "fixture"}))

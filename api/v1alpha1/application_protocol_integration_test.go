@@ -24,6 +24,7 @@ func checkApplicationProtocols(t *testing.T, ctx context.Context, kube client.Cl
 		t.Fatal("legacy protocol was not defaulted to oidc")
 	}
 	checkApplicationWebOrigins(t, ctx, kube)
+	checkLocalizationAndRetirementAdmission(t, ctx, kube)
 	saml := &api.HankoApplication{ObjectMeta: metav1.ObjectMeta{Name: "protocol-saml", Namespace: "auth"}, Spec: api.HankoApplicationSpec{RealmRef: "example", ClientID: "https://sp.test/entity", Protocol: "saml", SAML: &api.ApplicationSAML{AssertionConsumerServices: []string{"https://sp.test/acs"}}}}
 	if err := kube.Create(ctx, saml); err != nil {
 		t.Fatal(err)
