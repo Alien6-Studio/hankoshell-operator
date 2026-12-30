@@ -176,6 +176,31 @@ jobs:
       - name: Remove temporary signing material
         if: always()
         run: rm -f "$RUNNER_TEMP/hankoshell-attest-delivery/.attest/keys/"*.key
+      - name: Send the signed receipt to Attest Enterprise
+        if: steps.checkpoint.outputs.restored != 'true'
+        continue-on-error: true
+        env:
+          TOKEN: ${{ secrets.ATTEST_ENTERPRISE_TOKEN }}
+          ENDPOINT: ${{ vars.ATTEST_ENTERPRISE_URL }}
+          ORGANIZATION: ${{ vars.ATTEST_ENTERPRISE_ORGANIZATION }}
+          SOURCE_REF: refs/tags/${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ] || [ -z "$ENDPOINT" ] || [ -z "$ORGANIZATION" ]; then
+            echo "Attest Enterprise is not configured; nothing sent."
+            exit 0
+          fi
+          release=()
+          case "$SOURCE_REF" in
+            refs/tags/*) release=(-H "X-Attest-Release: ${SOURCE_REF#refs/tags/}") ;;
+          esac
+          for receipt in "$RUNNER_TEMP/hankoshell-attest-delivery/receipt.yaml"; do
+            printf 'Authorization: Bearer %s\n' "$TOKEN" | curl --fail-with-body --silent --show-error \
+              --proto '=https' --retry 3 --max-time 60 -H @- \
+              -H "X-Attest-Organization: $ORGANIZATION" -H "X-Attest-Project: github.com/$GITHUB_REPOSITORY" "${release[@]}" \
+              -H 'Content-Type: application/octet-stream' --data-binary "@$receipt" --output /dev/null \
+              "${ENDPOINT%/}/api/v1/receipts"
+          done
       - name: Prepare the local checkpoint manifest
         if: steps.checkpoint.outputs.restored != 'true'
         run: |
